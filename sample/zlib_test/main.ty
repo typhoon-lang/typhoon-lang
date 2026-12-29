@@ -1,0 +1,363 @@
+namespace main
+
+use std::io::Stdout;
+use std::buf::Buf;
+use std::option::Some;
+
+// zlib decoder: stored, fixed and dynamic blocks, with the Adler-32 checked.
+// The inputs are hex dumps of real zlib output, plus damaged streams that must
+// be rejected. expected.txt comes from Python's zlib; see
+// script/gen_compute_expected.py.
+//
+// Positions are in bits. A result of -1 means damaged input.
+
+struct Bits { value: Int32, pos: Int32 }
+struct Table { counts: [Int32], symbols: [Int32] }
+
+fn hex_digit(c: Int8) -> Int8 {
+  if c >= 97 as Int8 { return c - 87 as Int8; }
+  return c - 48 as Int8;
+}
+
+fn unhex(hex: Str) -> Str {
+  let mut raw = Buf{}
+  let mut i = 0 as Int64
+  while i < hex.length() {
+    raw.push_byte(hex_digit(hex.at(i)) * 16 as Int8 + hex_digit(hex.at(i + 1 as Int64)))
+    i = i + 2 as Int64
+  }
+  return raw.toStr();
+}
+
+fn byte(s: Str, i: Int64) -> Int64 {
+  return s.at(i) as Int64 & 255 as Int64;
+}
+
+fn adler32(s: Str) -> Int64 {
+  let mut a = 1 as Int64
+  let mut b = 0 as Int64
+  let mut i = 0 as Int64
+  while i < s.length() {
+    a = (a + byte(s, i)) % 65521 as Int64
+    b = (b + a) % 65521 as Int64
+    i = i + 1 as Int64
+  }
+  return b * 65536 as Int64 + a;
+}
+
+fn at(xs: [Int32], i: Int32) -> Int32 {
+  let Some(v) = xs[i] else { return -1; };
+  return v;
+}
+
+fn bits(src: Str, pos: Int32, count: Int32) -> Bits {
+  if pos + count > src.length() as Int32 * 8 { return Bits { value: -1, pos: pos }; }
+  let mut value = 0
+  let mut weight = 1
+  let mut i = pos
+  while i < pos + count {
+    let b: Int32 = byte(src, (i / 8) as Int64) as Int32
+    value += (b >> (i % 8) & 1) * weight
+    weight *= 2
+    i += 1
+  }
+  return Bits { value: value, pos: i };
+}
+
+fn zeros(n: Int32) -> [Int32] {
+  let mut xs: [Int32] = []
+  while xs.len() < n { xs += 0 }
+  return xs;
+}
+
+// Canonical Huffman table for lengths[from..from + n]: how many codes have each
+// length, and the symbols ordered by code.
+fn build(all: [Int32], from: Int32, n: Int32) -> Table {
+  let mut lengths = all
+  let mut counts = zeros(16)
+  let mut i = 0
+  while i < n {
+    let len: Int32 = at(lengths, from + i)
+    counts[len] = at(counts, len) + 1
+    i += 1
+  }
+  let mut next = zeros(16)
+  i = 1
+  while i < 15 {
+    next[i + 1] = at(next, i) + at(counts, i)
+    i += 1
+  }
+  let mut symbols = zeros(n)
+  i = 0
+  while i < n {
+    let len: Int32 = at(lengths, from + i)
+    if len != 0 {
+      let slot: Int32 = at(next, len)
+      symbols[slot] = i
+      next[len] = slot + 1
+    }
+    i += 1
+  }
+  return Table { counts: counts, symbols: symbols };
+}
+
+// zlib's rule: the codes must fill the space exactly, except that a table with
+// at most one 1-bit code may be incomplete.
+fn complete(table: Table, allow_single: Bool) -> Bool {
+  let mut left = 1
+  let mut longest = 0
+  let mut len = 1
+  while len < 16 {
+    let count: Int32 = at(table.counts, len)
+    left = left * 2 - count
+    if left < 0 { return false; }
+    if count > 0 { longest = len }
+    len += 1
+  }
+  if left == 0 { return true; }
+  if allow_single { return longest < 2; }
+  return false;
+}
+
+fn decode(src: Str, start: Int32, table: Table) -> Bits {
+  let mut pos = start
+  let mut code = 0
+  let mut first = 0
+  let mut index = 0
+  let mut len = 1
+  while len < 16 {
+    let bit = bits(src, pos, 1)
+    if bit.value < 0 { return Bits { value: -1, pos: pos }; }
+    pos = bit.pos
+    code += bit.value
+    let count: Int32 = at(table.counts, len)
+    if code - first < count {
+      return Bits { value: at(table.symbols, index + code - first), pos: pos };
+    }
+    index += count
+    first = (first + count) * 2
+    code *= 2
+    len += 1
+  }
+  return Bits { value: -1, pos: pos };
+}
+
+fn next_byte(pos: Int32) -> Int32 {
+  return (pos + 7) / 8 * 8;
+}
+
+// Each block function appends to `dst` and returns the position after the block.
+fn stored(src: Str, start: Int32, dst: Buf) -> Int32 {
+  let size = bits(src, next_byte(start), 16)
+  let check = bits(src, size.pos, 16)
+  if check.value < 0 { return -1; }
+  if size.value + check.value != 65535 { return -1; }
+  let mut pos = check.pos
+  let mut left = size.value
+  while left > 0 {
+    let b = bits(src, pos, 8)
+    if b.value < 0 { return -1; }
+    dst.push_byte(b.value as Int8)
+    pos = b.pos
+    left -= 1
+  }
+  return pos;
+}
+
+// Literals and matches up to the end-of-block symbol.
+fn codes(src: Str, start: Int32, dst: Buf, literals: Table, distances: Table) -> Int32 {
+  let mut lbase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+  let mut lextra = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+  let mut dbase = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+  let mut pos = start
+  let mut lit = literals
+  let mut dist = distances
+  while true {
+    let symbol = decode(src, pos, lit)
+    if symbol.value < 0 { return -1; }
+    pos = symbol.pos
+    if symbol.value == 256 { return pos; }
+    if symbol.value < 256 {
+      dst.push_byte(symbol.value as Int8)
+      continue;
+    }
+    if symbol.value > 285 { return -1; }
+    let lmore = bits(src, pos, at(lextra, symbol.value - 257))
+    if lmore.value < 0 { return -1; }
+    let mut len = at(lbase, symbol.value - 257) + lmore.value
+
+    let dsymbol = decode(src, lmore.pos, dist)
+    if dsymbol.value < 0 { return -1; }
+    if dsymbol.value > 29 { return -1; }
+    let mut dextra = 0
+    if dsymbol.value > 3 { dextra = dsymbol.value / 2 - 1 }
+    let dmore = bits(src, dsymbol.pos, dextra)
+    if dmore.value < 0 { return -1; }
+    pos = dmore.pos
+    let distance: Int64 = (at(dbase, dsymbol.value) + dmore.value) as Int64
+    if distance > dst.length() { return -1; }
+    while len > 0 {
+      dst.push_byte(dst.at(dst.length() - distance))
+      len -= 1
+    }
+  }
+  return -1;
+}
+
+fn fixed(src: Str, pos: Int32, dst: Buf) -> Int32 {
+  let mut lengths: [Int32] = []
+  while lengths.len() < 144 { lengths += 8 }
+  while lengths.len() < 256 { lengths += 9 }
+  while lengths.len() < 280 { lengths += 7 }
+  while lengths.len() < 288 { lengths += 8 }
+  while lengths.len() < 320 { lengths += 5 }
+  return codes(src, pos, dst, build(lengths, 0, 288), build(lengths, 288, 32));
+}
+
+fn dynamic(src: Str, start: Int32, dst: Buf) -> Int32 {
+  let hlit = bits(src, start, 5)
+  let hdist = bits(src, hlit.pos, 5)
+  let hclen = bits(src, hdist.pos, 4)
+  if hclen.value < 0 { return -1; }
+  let nlen: Int32 = hlit.value + 257
+  let ndist: Int32 = hdist.value + 1
+  if nlen > 286 { return -1; }
+  if ndist > 30 { return -1; }
+
+  let mut pos = hclen.pos
+  let mut order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+  let mut clengths = zeros(19)
+  let mut i = 0
+  while i < hclen.value + 4 {
+    let len = bits(src, pos, 3)
+    if len.value < 0 { return -1; }
+    pos = len.pos
+    clengths[at(order, i)] = len.value
+    i += 1
+  }
+  let mut ctable = build(clengths, 0, 19)
+  if !complete(ctable, false) { return -1; }
+
+  let mut lengths: [Int32] = []
+  while lengths.len() < nlen + ndist {
+    let symbol = decode(src, pos, ctable)
+    if symbol.value < 0 { return -1; }
+    pos = symbol.pos
+    if symbol.value < 16 {
+      lengths += symbol.value
+      continue;
+    }
+    // 16 repeats the last length 3-6 times; 17 and 18 are runs of zeros.
+    let mut value = 0
+    let mut least = 3
+    let mut extra = 3
+    if symbol.value == 16 {
+      if lengths.len() == 0 { return -1; }
+      value = at(lengths, lengths.len() - 1)
+      extra = 2
+    }
+    if symbol.value == 18 {
+      least = 11
+      extra = 7
+    }
+    let more = bits(src, pos, extra)
+    if more.value < 0 { return -1; }
+    pos = more.pos
+    let mut repeat = least + more.value
+    if lengths.len() + repeat > nlen + ndist { return -1; }
+    while repeat > 0 {
+      lengths += value
+      repeat -= 1
+    }
+  }
+  if at(lengths, 256) == 0 { return -1; }
+
+  let mut literals = build(lengths, 0, nlen)
+  let mut distances = build(lengths, nlen, ndist)
+  if !complete(literals, true) { return -1; }
+  if !complete(distances, true) { return -1; }
+  return codes(src, pos, dst, literals, distances);
+}
+
+// Decodes the deflate data into `dst` and returns the Adler-32 stored after it,
+// or -1 if the stream is damaged.
+fn inflate(src: Str, dst: Buf) -> Int64 {
+  let method = bits(src, 0, 8)
+  let flags = bits(src, 8, 8)
+  if flags.value < 0 { return -1 as Int64; }
+  if (method.value * 256 + flags.value) % 31 != 0 { return -1 as Int64; }
+  if method.value % 16 != 8 { return -1 as Int64; }
+  if method.value / 16 > 7 { return -1 as Int64; }
+  if flags.value & 32 != 0 { return -1 as Int64; }
+
+  let mut pos = 16
+  let mut last = 0
+  while last == 0 {
+    let final_bit = bits(src, pos, 1)
+    let kind = bits(src, final_bit.pos, 2)
+    if kind.value < 0 { return -1 as Int64; }
+    if kind.value == 3 { return -1 as Int64; }
+    last = final_bit.value
+    pos = kind.pos
+    if kind.value == 0 {
+      pos = stored(src, pos, dst)
+    } else {
+      if kind.value == 1 { pos = fixed(src, pos, dst) } else { pos = dynamic(src, pos, dst) }
+    }
+    if pos < 0 { return -1 as Int64; }
+  }
+
+  pos = next_byte(pos)
+  let mut sum = 0 as Int64
+  let mut i = 0
+  while i < 4 {
+    let b = bits(src, pos, 8)
+    if b.value < 0 { return -1 as Int64; }
+    sum = sum * 256 as Int64 + b.value as Int64
+    pos = b.pos
+    i += 1
+  }
+  return sum;
+}
+
+fn show(out: Stdout, name: Str, hex: Str) {
+  let mut line = Buf{}
+  let mut dst = Buf{}
+  line.push_str(name)
+  let stored_sum: Int64 = inflate(unhex(hex), dst)
+  let mut text = dst.toStr()
+  if stored_sum == adler32(text) {
+    line.push_str(" ")
+    line.push_int(text.length())
+    line.push_str(" ")
+    line.push_int(stored_sum)
+    if text.length() < 1500 as Int64 {
+      line.push_str("\n")
+      line.push_str(text)
+    }
+  } else {
+    line.push_str(" rejected")
+  }
+  out.println(line.toStr())
+}
+
+fn main() -> Int32 {
+  let out = Stdout{}
+  show(out, "empty", "78da030000000001")
+  show(out, "fixed", "78dacb48cdc9c9d75128a92cc8c8cfcf030027e00572")
+  show(out, "overlap", "78da4b4c1c05a360140c770000f9d87af8")
+  show(out, "stored", "7801011600e9ff73746f7265642c206e6f7420636f6d7072657373656460a80884")
+  show(out, "dynamic", "78da7591410e82301444f79ea237b09d52a007306e5de80dc48418e806ee6f031adf3771c94ce7cf7f7cefbdbbdcaeee382ec3748cc9cd65718fb2cef783f78196dc324e4359976ac89d4f1f2304189189eccab36a0d1eab37050956c298167ab491ce367c333d33efea4c6d9382e7eae8ac185833b333889ddd3e27728e593134868a4ec220b5282770fd60a623838c45e406d388adb4ed2b9e59cdae11d9ef92cc1f4399785a192c1138024bbc6f0561c6109bdf2d12d777db5efd9fb329ff32bc009727cec6")
+  show(out, "words", "78da6554597683300cbc8aaf961637380b4e818434a7ef93c6b246f0819f654b33a3c50cf5bca4afb99cc7350dd8d76d4a5bf99ce66149db586e39fdd4372eddbc97b78521e276fafcf530357e9fe5fb8aad2e12b68e395d9ef7c7921e752d75eadc4b7ee5a95d89933813b079c3cd686081478210d0d53a5a20a9af3c7740f8905e5e0529325a0e84a40b6c2a201d44edb8b633258e2587055d4217c3adf65e1fb18eed0a9d50195c2c3d953c385bb101e0e4022e9f0650ada228aa36005c19a0778d8193498c582cd3759816d74c6214d33ae373000f6d0f08b90100d14b1c28089c9b2ecbfd188cbdb179a478fbd0f99c182248d51f5b0f2025dc132a5767105cd3866728516dc47d240160d4446af5decda0860bb69dd3d41c53f167bdf7383ea3983e354ed4abd66ec94733e58b89422d1a6e9b35550ec3ff2f2c4611ecafd2a7f21fff0edc85")
+  show(out, "one_distance", "78010dc1010100000802a0ad69fdbf103084b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cb3184b21c4328cbf1ac78d020")
+  show(out, "huffman_only", "780105c10b02c4100c05c0abbcab5151d992a8f8d5e97726e86df08defd411f436f8a64bb0f8b8160c2b712644dd087a1b56e24c88ba5178c337be53876fba04d99d0f8b8f6bc190ddf9f00ebe1e64773e64773e44dde889f01ba51aaa765631f8c677ea309a24f88d520d3d11a26ef8a64b90ddf950b5b38ac1689260f1712d188c2609dec1d7839e08bee91244dd087a1b7ea354434f04dff84e1d4693043aa9a16a6715c36f946ac8ee7c78075f0fdec1d78377f0f520ea86d124c1e2e35a3044dde889603449a0931a745283d12441d0dbe09b2e81d12441d0db50b5b38ac16892c0375d82aa9d550cd99d0fbee9122c3eae05836fba04bf51aa21ea46d5ce2a06a34982a81b8537a26ef8a64b507863f1712d1856e24c88bab1f8b8160cd99d0f416f83d124c13bf87a90ddf9d013e11d7c3d78075f0f7a22acc499f01ba51aa26e14de28bc91ddf9f01ba51ab23b1faa765631184d1204bd0dbf51aa6125ce04df74090a6fbc83af07bee91244dd087a1b56e24c587c5c0b86aa9d550c469304469304efe0ebc16f946a88ba1175a3f0464f8477f0f5e037ca1fc49a0694")
+  show(out, "two_blocks", "78da64515b1283200cbc0a57b3956a5a152b2ad6d377921548da0f1917b20f963674d1dd16eafad5b5f80f697289ce6669a34b3d0dde3dc281c30a473a320d8ca1393f8526e0bdd1fd855f5998b6f6de3db7718e6e0e2b85a97847bffbe93ae2211e56c2791a63d906083e4c02a1a4ad6ac624ec7e2982985179f5ca4ad631df4129c902ac0a541b363b8ef39e18dbca81908bed2c3d775ffb61f4ff5ce62524862e4b76f91efab68c2150cd599c3f21a8ae6c28d536046a3248ff3c0c86127d010000ffff65944112c0200c02ffffeb4ed820580fed549b90d5a020de5a8d190eb384b960a4e9cec40744a83d14ec0620a29f4c4884e0e5f2dadf64be5d2d99131dd3c52756a4a8e2f94c4291744f6abb4e85d1351bc770b2d6e2b124022e5d45bddf3f0f2a7db43d5fae79979263fd8f788fd1bdfc6adcd08bf58ce6294fe56528f66275d76b226790fba561a4e05be5b8f203ff0edc85")
+  show(out, "large", "78daedd5cb811c390c444187706802e84ff9ef9892e382ae71c7aea47cd58c579dea9ada7ad7a7bef5aba7ceabcea9d375a6ced679d7f9d4f9d6f9d579aa5fd5f96fba7aaab7fa5dfda9fe56ffaa9f9a57cda9c9ff726ab6e65df3a9f9d6fc6a9eda57eda9eddafc895bfbaefdd47e6b7fb54fbd5ff53ef5ee7a4fbdf3177ad7fb53ef6fbd7ff57eeaf3aacfa94fd767eab3f5c9dff7539f6f7d7ef579eafbaaefa96fd777eabbf57dd737ff9c6f7d7ff57deaf7aadfa95fd76feab7f57bd7ef53bffc6b7ff57bea79d573eae97aa69eade75dcfa79e6f3d19e3ae91395ed9e395415e59e495495ed9e495515e59e595595eb9fb9b2d7777b8bbdc9dee6e77c7bbebddf9b2dfc980a7efbeb9cb8627239eac7832e3c98e27439e2c7932e5c996676e88dc65ce933d4f063d59f464d2934d4f463d59f564d6b3b758eeb2ecc9b427db9e8c7bb2eec9bc27fb9e0c7cb2f079dfb4b9cbc8272b9fcc7cb2f3c9d0274b9f4c7db2f5c9d8e773bf81dc65ef93c14f163f99fc64f393d14f563f99fd64f7f3bd1f4bee32fdc9f627e39fac7f32ffc9fe27014e0a9c2438bffb55e52e154e329c7438097152e224c5498b93182735ce733fbffbfde5034c8f4e8f4e8f4e8f4e8f4e8f4e8f4e8f4e8f3ef743cd5d7a747a747a747a747a747a747af4fd9eef07fdf745e7ee7ed3f7a3be5ff5fdacef777d3fecf4e8f4e8f4e8b99f7eeed2a3d3a3d3a3d3a3d3a3d3a3d3a3d3a3d3a3f7fe4672971e9d1e9d1e9d1e9d1e9d1e9d1e9d1e9d1efdbe3fa6dca547a747a747a747a747a747a747a747a7477feeaf2e77e9d1e9d1e9d1e9d1e9d1e9d1e9d1e9d1e9d1dffbf3cc5d7a747a747a747a747a747a747a747a747af4effe8e73971e9d1e9d1e9d1e9d1e9d1e9d1e9d1e9d1efddc1ffcfdc5e7279f1e931e931e931e931e931e931e931e931e73eed390bbf498f498f498f498f498f498f498f498f498be6f48eed263d263d263d263d263d263ee4b739f9afbd6fc3d36b9bbcfcd7d6fee83735f9cfbe4a4c7a4c7a4c7a4c7ec7d9572971e931e931e931e931e931e931e931e931ef3becf57eed263d263d263d263d263d263d263d263d2633ef79dcb5d7a4c7a4c7a4c7a4c7a4c7a4c7a4c7a4c7accf73e88b94b8f498f498f498f498f498f498f498f498ff9dd973377e931e931e931e931e931e931e931e931e931cf7d62ef1b9b47363d363d363d363d363d363d363d363d363df6dcc73877e9b1e9b1e9b1e9b1e9b1e9b1e9b1e9b1e9b17d5feddca5c7a6c7a6c7a6c7a6c7a6c7a6c7a6c7a6c7ce7dde73971e9b1e9b1e9b1e9b1e7b0db8085c052e037f0ee4ee4a7029b8165c0cd263d363d363d363d363df178cdca5c7a6c7a6c7a6c7a6c7a6c7a6c7a6c7a6c77eae2cb94b8f4d8f4d8f4d8f4d8f4d8f4d8f4d8f4d8ffd5e8272971e9b1e9b1e9b1e9b1e9b1e9b1e9b1e9b1efbbb56e52e3d363d363d363d363d363d363d363d363df6b9a83df5222c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c21296b084252c61094b58c2fe87b0ff00ca1dcd12")
+  show(out, "truncated", "78da7591410e82301444f79ea237b09d52a007306e5de80dc48418e806ee6f031adf3771c94ce7cf7f7cefbdbbdcaeee382ec3748cc9cd65718fb2cef783f78196dc324e4359976ac89d4f1f2304189189eccab36a0d1eab37050956c298167ab491ce367c333d33efea4c6d9382e7eae8ac185833b333889ddd3e27728e593134868a4ec220b5282770fd60a623838c45e406d388adb4ed2b9e59cdae11d9ef92cc1f4399785a192c1138024bbc6f0561c6109bdf2d12d777db5e")
+  show(out, "flipped_bit", "78da7591410e82301444f79ea237b09d52a007306e5de80dc48418e806ee6f031adf3771c94ce7cf7f7cefbdbbdcaeee382ec3748cc9cd65718fb2cef783f78196dc324e4359976ac89d4f1f2304189189eccab36a0d1eab37050956c298167ab491ce267c333d33efea4c6d9382e7eae8ac185833b333889ddd3e27728e593134868a4ec220b5282770fd60a623838c45e406d388adb4ed2b9e59cdae11d9ef92cc1f4399785a192c1138024bbc6f0561c6109bdf2d12d777db5efd9fb329ff32bc009727cec6")
+  show(out, "bad_checksum", "78da7591410e82301444f79ea237b09d52a007306e5de80dc48418e806ee6f031adf3771c94ce7cf7f7cefbdbbdcaeee382ec3748cc9cd65718fb2cef783f78196dc324e4359976ac89d4f1f2304189189eccab36a0d1eab37050956c298167ab491ce367c333d33efea4c6d9382e7eae8ac185833b333889ddd3e27728e593134868a4ec220b5282770fd60a623838c45e406d388adb4ed2b9e59cdae11d9ef92cc1f4399785a192c1138024bbc6f0561c6109bdf2d12d777db5efd9fb329ff32bc009727cec7")
+  show(out, "bad_header", "79da7591410e82301444f79ea237b09d52a007306e5de80dc48418e806ee6f031adf3771c94ce7cf7f7cefbdbbdcaeee382ec3748cc9cd65718fb2cef783f78196dc324e4359976ac89d4f1f2304189189eccab36a0d1eab37050956c298167ab491ce367c333d33efea4c6d9382e7eae8ac185833b333889ddd3e27728e593134868a4ec220b5282770fd60a623838c45e406d388adb4ed2b9e59cdae11d9ef92cc1f4399785a192c1138024bbc6f0561c6109bdf2d12d777db5efd9fb329ff32bc009727cec6")
+  show(out, "bad_block_type", "789c070000000000000000")
+  show(out, "far_distance", "789c7304120000000000")
+  return 0;
+}

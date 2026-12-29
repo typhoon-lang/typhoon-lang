@@ -40,7 +40,18 @@ pub enum InferType {
     Con(String),
     App(String, Vec<InferType>),
     Fn(Vec<InferType>, Box<InferType>),
-    FixedArray(Box<InferType>, usize),
+}
+
+impl InferType {
+    /// How many arrays are nested: 0 for Int32, 2 for [[Int32]].
+    pub fn array_depth(&self) -> usize {
+        match self {
+            InferType::App(name, args) if name == "Array" && args.len() == 1 => {
+                1 + args[0].array_depth()
+            }
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,7 +136,6 @@ impl Solver {
                 params.iter().map(|p| self.apply(p)).collect(),
                 Box::new(self.apply(ret)),
             ),
-            InferType::FixedArray(elem, n) => InferType::FixedArray(Box::new(self.apply(elem)), *n),
         }
     }
 
@@ -181,21 +191,6 @@ impl Solver {
                     context: "unification".into(),
                     span,
                 })
-            }
-            (InferType::FixedArray(a_elem, a_len), InferType::FixedArray(b_elem, b_len))
-                if a_len == b_len =>
-            {
-                self.unify(&a_elem, &b_elem, span)
-            }
-            (InferType::FixedArray(a_elem, _), InferType::App(name, args))
-                if name == "Array" && args.len() == 1 =>
-            {
-                self.unify(&a_elem, &args[0], span)
-            }
-            (InferType::App(name, args), InferType::FixedArray(b_elem, _))
-                if name == "Array" && args.len() == 1 =>
-            {
-                self.unify(&args[0], &b_elem, span)
             }
             (InferType::App(a, a_args), InferType::App(b, b_args))
                 if a == b && a_args.len() == b_args.len() =>
@@ -263,7 +258,6 @@ impl Solver {
             InferType::Fn(params, ret) => {
                 params.iter().any(|param| self.occurs_in(var, &param)) || self.occurs_in(var, &ret)
             }
-            InferType::FixedArray(elem, _) => self.occurs_in(var, &elem),
         }
     }
 }
@@ -277,14 +271,14 @@ impl InferType {
             InferType::Con(name) => name.clone(),
             InferType::App(name, args) => {
                 let names: Vec<String> = args.iter().map(|a| a.display(solver)).collect();
+                if name == "Array" {
+                    return format!("[{}]", names.join(", "));
+                }
                 format!("{}<{}>", name, names.join(", "))
             }
             InferType::Fn(params, ret) => {
                 let p: Vec<String> = params.iter().map(|p| p.display(solver)).collect();
                 format!("fn({}) -> {}", p.join(", "), ret.display(solver))
-            }
-            InferType::FixedArray(elem, n) => {
-                format!("[{}; {}]", elem.display(solver), n)
             }
         }
     }
@@ -784,7 +778,6 @@ impl TypeChecker {
             InferType::App(name, args) if name == "Array" && args.len() == 1 => {
                 Some(args[0].clone())
             }
-            InferType::FixedArray(elem, _) => Some(*elem),
             _ => None,
         }
     }
@@ -874,7 +867,7 @@ impl TypeChecker {
                     let item_ty = self.infer_expression(item)?;
                     self.solver.unify(&item_ty, &elem, Some(item.span))?;
                 }
-                Ok(InferType::FixedArray(Box::new(elem), elements.len()))
+                Ok(InferType::App("Array".into(), vec![elem]))
             }
         }
     }
@@ -889,6 +882,27 @@ impl TypeChecker {
         let left_ty = self.infer_expression(left)?;
         let right_ty = self.infer_expression(right)?;
         match op {
+            // `xs + ys` joins two arrays, `xs + z` appends one element.
+            Operator::Add if self.array_elem_type(&left_ty).is_some() => {
+                let elem = self.array_elem_type(&left_ty).unwrap();
+                let joins = self.solver.apply(&right_ty).array_depth()
+                    >= self.solver.apply(&left_ty).array_depth();
+                let added = match self.array_elem_type(&right_ty) {
+                    Some(right_elem) if joins => right_elem,
+                    _ => right_ty,
+                };
+                self.solver.unify(&elem, &added, Some(right.span))?;
+                Ok(InferType::App("Array".into(), vec![elem]))
+            }
+            // Reading `xs[i]` gives an Option, but it is assigned a plain element.
+            Operator::Assign if matches!(left.node, ExpressionKind::IndexAccess { .. }) => {
+                if let InferType::App(name, args) = self.solver.apply(&left_ty) {
+                    if name == "Option" && args.len() == 1 {
+                        self.solver.unify(&args[0], &right_ty, Some(right.span))?;
+                    }
+                }
+                Ok(InferType::Con("Unit".into()))
+            }
             Operator::Assign => {
                 self.solver.unify(&left_ty, &right_ty, Some(span))?;
                 Ok(left_ty)
@@ -902,11 +916,7 @@ impl TypeChecker {
             | Operator::Shr
             | Operator::BitAnd
             | Operator::BitOr
-            | Operator::BitXor
-            | Operator::AddAssign
-            | Operator::SubAssign
-            | Operator::MulAssign
-            | Operator::DivAssign => {
+            | Operator::BitXor => {
                 let result_ty = match (&left_ty, &right_ty) {
                     (InferType::Con(l), InferType::Con(r)) => {
                         match (numeric_rank(l), numeric_rank(r)) {
@@ -996,9 +1006,6 @@ impl TypeChecker {
                     .collect(),
                 Box::new(self.instantiate_ty(ret, mapping)),
             ),
-            InferType::FixedArray(elem, n) => {
-                InferType::FixedArray(Box::new(self.instantiate_ty(elem, mapping)), *n)
-            }
         }
     }
 
@@ -1050,9 +1057,6 @@ impl TypeChecker {
                     .collect(),
                 Box::new(Self::substitute_ty(ret, mapping)),
             ),
-            InferType::FixedArray(elem, n) => {
-                InferType::FixedArray(Box::new(Self::substitute_ty(elem, mapping)), *n)
-            }
         }
     }
 
@@ -1070,7 +1074,7 @@ impl TypeChecker {
                 mutable,
             } => {
                 let init_ty = self.infer_expression(initializer)?;
-                let mut ty = if let Some(annotation) = type_annotation {
+                let ty = if let Some(annotation) = type_annotation {
                     let annotated = self.lower_type(annotation, &HashMap::new())?;
                     self.solver
                         .unify(&init_ty, &annotated, Some(initializer.span))?;
@@ -1078,11 +1082,6 @@ impl TypeChecker {
                 } else {
                     init_ty
                 };
-                if *mutable {
-                    if let InferType::FixedArray(elem, _) = self.solver.apply(&ty) {
-                        ty = InferType::App("Array".into(), vec![*elem]);
-                    }
-                }
                 if let Some(id) = pattern.get_identifier() {
                     let scheme = if *mutable {
                         Scheme::mono(self.solver.apply(&ty))
@@ -1357,12 +1356,8 @@ impl TypeChecker {
 
                     return Ok(match inner_ty {
                         InferType::App(name, mut ty_args) => {
-                            if name == "Array" && ty_args.len() == 1 && field.name == "push" {
-                                let elem = ty_args.remove(0);
-                                if let Some(first) = arg_tys.first().cloned() {
-                                    self.solver.unify(&first, &elem, Some(expr.span))?;
-                                }
-                                InferType::Con("Unit".into())
+                            if name == "Array" && field.name == "len" && arg_tys.is_empty() {
+                                InferType::Con("Int32".into())
                             } else if name == "Chan" && ty_args.len() == 1 {
                                 let elem = ty_args.remove(0);
                                 match field.name.as_str() {
@@ -1738,7 +1733,6 @@ impl TypeChecker {
                 vars.extend(self.free_type_vars(&ret));
                 vars
             }
-            InferType::FixedArray(elem, _) => self.free_type_vars(&elem),
         }
     }
 }

@@ -560,6 +560,7 @@ TyArray* ty_array_from_fixed(SlabArena* arena, void* data, int64_t len,
     arr->cap = len;
     arr->elem_size = elem_size;
     arr->elem_align = elem_align;
+    atomic_init(&arr->shared, 0);
 
     if (len == 0) {
         arr->data = NULL;
@@ -579,11 +580,37 @@ void* ty_array_get_ptr(TyArray* arr, int64_t idx) {
     return (void*)((uint8_t*)arr->data + (size_t)(idx * arr->elem_size));
 }
 
-void ty_array_push(SlabArena* arena, TyArray* arr, void* elem_bytes) {
-    if (!arr || arr->elem_size <= 0) ty_abort();
+TyArray* ty_array_share(TyArray* arr) {
+    if (arr) atomic_store_explicit(&arr->shared, 1, memory_order_relaxed);
+    return arr;
+}
 
-    if (arr->len == arr->cap) {
+TyArray* ty_array_copy(SlabArena* arena, TyArray* arr) {
+    if (!arr) ty_abort();
+    return ty_array_from_fixed(arena, arr->data, arr->len, arr->elem_size, arr->elem_align);
+}
+
+TyArray* ty_array_own(SlabArena* arena, TyArray* arr) {
+    if (!arr) ty_abort();
+    if (!atomic_load_explicit(&arr->shared, memory_order_relaxed)) return arr;
+    return ty_array_copy(arena, arr);
+}
+
+void ty_array_set(TyArray* arr, int64_t idx, void* elem_bytes) {
+    void* slot = ty_array_get_ptr(arr, idx);
+    if (!slot) {
+        fprintf(stderr, "array assignment: index %lld is out of range for length %lld\n",
+            (long long)idx, arr ? (long long)arr->len : 0LL);
+        ty_abort();
+    }
+    memcpy(slot, elem_bytes, (size_t)arr->elem_size);
+}
+
+/* Adds `count` elements from `src`, or from the array itself when src is NULL. */
+static void array_append(SlabArena* arena, TyArray* arr, const void* src, int64_t count) {
+    if (arr->len + count > arr->cap) {
         int64_t new_cap = arr->cap ? arr->cap * 2 : 8;
+        if (new_cap < arr->len + count) new_cap = arr->len + count;
         size_t old_bytes = (size_t)(arr->cap * arr->elem_size);
         size_t new_bytes = (size_t)(new_cap * arr->elem_size);
 
@@ -592,7 +619,19 @@ void ty_array_push(SlabArena* arena, TyArray* arr, void* elem_bytes) {
         arr->cap = new_cap;
     }
 
-    memcpy((uint8_t*)arr->data + (size_t)(arr->len * arr->elem_size), elem_bytes,
-        (size_t)arr->elem_size);
-    arr->len++;
+    memcpy((uint8_t*)arr->data + (size_t)(arr->len * arr->elem_size),
+        src ? src : arr->data, (size_t)(count * arr->elem_size));
+    arr->len += count;
+}
+
+void ty_array_push(SlabArena* arena, TyArray* arr, void* elem_bytes) {
+    if (!arr || arr->elem_size <= 0) ty_abort();
+    array_append(arena, arr, elem_bytes, 1);
+}
+
+void ty_array_extend(SlabArena* arena, TyArray* arr, TyArray* other) {
+    if (!arr || !other) ty_abort();
+    if (other->len == 0) return;
+    if (arr->elem_size != other->elem_size) ty_abort();
+    array_append(arena, arr, other == arr ? NULL : other->data, other->len);
 }

@@ -474,6 +474,40 @@ impl LiveAnalyzer {
         }
     }
 
+    /// Assignment needs a `let mut` variable on the left.
+    fn check_assignable(&self, op: &Operator, target: &Expression) -> Result<(), String> {
+        if *op != Operator::Assign {
+            return Ok(());
+        }
+        let mut root = target;
+        while let ExpressionKind::FieldAccess { base, .. } = &root.node {
+            root = base;
+        }
+        if let ExpressionKind::IndexAccess { base, .. } = &target.node {
+            root = base;
+        }
+        let ExpressionKind::Identifier(id) = &root.node else {
+            return Err(format!(
+                "Only a `let mut` variable can be assigned to (span {})",
+                format_span(target.span)
+            ));
+        };
+        // The innermost scope that knows the name decides.
+        let owner = self.stack.iter().rev().find(|set| {
+            set.bindings.contains_key(&id.name)
+                || set.mutables.contains(&id.name)
+                || set.shared.contains(&id.name)
+        });
+        match owner {
+            Some(set) if !set.mutables.contains(&id.name) => Err(format!(
+                "Cannot assign to '{}': it is not declared with `let mut` (span {})",
+                id.name,
+                format_span(target.span)
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn analyze_expression(&mut self, expr: &Expression) -> Result<(), String> {
         match &expr.node {
             ExpressionKind::Identifier(_id) => Ok(()),
@@ -508,7 +542,8 @@ impl LiveAnalyzer {
                 }
                 Ok(())
             }
-            ExpressionKind::BinaryOp { left, right, .. } => {
+            ExpressionKind::BinaryOp { op, left, right } => {
+                self.check_assignable(op, left)?;
                 self.analyze_expression(left)?;
                 self.analyze_expression(right)?;
                 Ok(())
@@ -641,7 +676,8 @@ impl LiveAnalyzer {
                 }
                 Ok(())
             }
-            ExpressionKind::BinaryOp { left, right, .. } => {
+            ExpressionKind::BinaryOp { op, left, right } => {
+                self.check_assignable(op, left)?;
                 self.consume_identifiers_in_expression(left)?;
                 self.consume_identifiers_in_expression(right)?;
                 Ok(())
@@ -1200,6 +1236,25 @@ mod tests {
 
     fn dummy_span() -> Span {
         Span::new(0, 0, 0, 0)
+    }
+
+    #[test]
+    fn only_let_mut_variables_can_be_assigned() {
+        let errors = |src: &str| {
+            let src = format!("namespace main\n{}", src);
+            let module = Parser::new(Lexer::new(src).tokenize()).parse_module().unwrap();
+            LiveAnalyzer::new().analyze_module(&module).err().unwrap_or_default()
+        };
+        for body in ["xs[0] = 2", "xs += 2", "xs = xs + 2"] {
+            let mutable = format!("fn f() -> Int32 {{ let mut xs = [1]; {body}; return 0; }}");
+            assert!(errors(&mutable).is_empty(), "{mutable}");
+            for rejected in [
+                format!("fn f() -> Int32 {{ let xs = [1]; {body}; return 0; }}"),
+                format!("fn f(xs: [Int32]) -> Int32 {{ {body}; return 0; }}"),
+            ] {
+                assert!(errors(&rejected)[0].contains("let mut"), "{rejected}");
+            }
+        }
     }
 
     fn mk_ident(name: &str) -> Identifier {

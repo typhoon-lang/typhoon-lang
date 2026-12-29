@@ -12,6 +12,27 @@ use crate::codegen::{
 };
 use crate::type_inference::InferType;
 
+/// Whether evaluating `expr` could assign to a variable of this function.
+fn may_assign(expr: &Expression) -> bool {
+    match &expr.node {
+        ExpressionKind::Identifier(_) => false,
+        ExpressionKind::Literal(literal) => match &literal.kind {
+            LiteralKind::Array(items) => items.iter().any(may_assign),
+            _ => false,
+        },
+        ExpressionKind::BinaryOp { op, left, right } => {
+            *op == Operator::Assign || may_assign(left) || may_assign(right)
+        }
+        ExpressionKind::UnaryOp { expr, .. } | ExpressionKind::Cast { expr, .. } => {
+            may_assign(expr)
+        }
+        ExpressionKind::FieldAccess { base, .. } => may_assign(base),
+        ExpressionKind::IndexAccess { base, index } => may_assign(base) || may_assign(index),
+        ExpressionKind::Call { func, args } => may_assign(func) || args.iter().any(may_assign),
+        _ => true,
+    }
+}
+
 impl<'a> IrBuilder<'a> {
     // ── Expression emission ───────────────────────────────────────────────────
 
@@ -33,7 +54,7 @@ impl<'a> IrBuilder<'a> {
                 kind: LiteralKind::Array(elems),
                 ..
             }) => {
-                let elem_ty = self.array_literal_elem_ty(elems);
+                let elem_ty = self.array_literal_elem_ty(expr, elems);
                 let array_ty = format!("[{} x {}]", elems.len(), elem_ty);
                 let alloca = self.tmp();
                 self.emit_alloca(&alloca, &array_ty);
@@ -69,7 +90,7 @@ impl<'a> IrBuilder<'a> {
                         .unwrap_or_else(|| "i32".to_string());
                     let tmp = self.tmp();
                     self.emit(format!("  {} = load {}, {}* {}", tmp, ty, ty, slot));
-                    return tmp;
+                    return self.share_if_array(tmp, &ty);
                 }
                 "0".to_string()
             }
@@ -142,13 +163,13 @@ impl<'a> IrBuilder<'a> {
                 let base_val = self.emit_expr(base);
                 let base_ty = self.expr_llvm_type(base);
                 let struct_name = base_ty.trim_start_matches("%struct.").to_string();
-                let (idx, _) = self.reg.struct_field_info(&struct_name, &field.name);
+                let (idx, field_ty) = self.reg.struct_field_info(&struct_name, &field.name);
                 let tmp = self.tmp();
                 self.emit(format!(
                     "  {} = extractvalue {} {}, {}",
                     tmp, base_ty, base_val, idx
                 ));
-                tmp
+                self.share_if_array(tmp, &field_ty)
             }
             ExpressionKind::IndexAccess { base, index } => self.emit_index(expr, base, index),
             ExpressionKind::Call { func, args } => self.emit_call(expr, func, args),
@@ -217,7 +238,8 @@ impl<'a> IrBuilder<'a> {
                         if let Some(rest) = after_eq.strip_prefix("load ") {
                             return rest.split(',').next().map(|s| s.trim().to_string());
                         }
-                        return after_eq.split_whitespace().next().map(|s| s.to_string());
+                        // Any other instruction starts with an opcode, not a type.
+                        return Some(src_ty.clone());
                     }
                     None
                 })
@@ -326,21 +348,19 @@ impl<'a> IrBuilder<'a> {
     // ── Binary operations ─────────────────────────────────────────────────────
 
     fn emit_binop(&mut self, op: &Operator, left: &Expression, right: &Expression) -> String {
+        if let Some(result) = self.emit_array_op(op, left, right) {
+            return result;
+        }
         if *op == Operator::Assign {
             let (slot, lval_ty) = self.resolve_lvalue(left);
             let rhs_val = self.emit_expr(right);
+            let rhs_ty = self.expr_llvm_type(right);
+            let rhs_val = self.emit_widen(&rhs_val, &rhs_ty, &lval_ty);
             self.emit(format!(
                 "  store {} {}, {}* {}",
                 lval_ty, rhs_val, lval_ty, slot
             ));
             return rhs_val;
-        }
-
-        if matches!(
-            op,
-            Operator::AddAssign | Operator::SubAssign | Operator::MulAssign | Operator::DivAssign
-        ) {
-            return self.emit_assign_op(op, left, right);
         }
 
         if *op == Operator::Pipe {
@@ -365,16 +385,16 @@ impl<'a> IrBuilder<'a> {
         let is_bool = ty == "i1";
         if is_float {
             match op {
-                Operator::Add | Operator::AddAssign => {
+                Operator::Add => {
                     format!("  {} = fadd {} {}, {}", dst, ty, lhs, rhs)
                 }
-                Operator::Sub | Operator::SubAssign => {
+                Operator::Sub => {
                     format!("  {} = fsub {} {}, {}", dst, ty, lhs, rhs)
                 }
-                Operator::Mul | Operator::MulAssign => {
+                Operator::Mul => {
                     format!("  {} = fmul {} {}, {}", dst, ty, lhs, rhs)
                 }
-                Operator::Div | Operator::DivAssign => {
+                Operator::Div => {
                     format!("  {} = fdiv {} {}, {}", dst, ty, lhs, rhs)
                 }
                 Operator::Mod => format!("  {} = frem {} {}, {}", dst, ty, lhs, rhs),
@@ -396,16 +416,16 @@ impl<'a> IrBuilder<'a> {
             }
         } else {
             match op {
-                Operator::Add | Operator::AddAssign => {
+                Operator::Add => {
                     format!("  {} = add {} {}, {}", dst, ty, lhs, rhs)
                 }
-                Operator::Sub | Operator::SubAssign => {
+                Operator::Sub => {
                     format!("  {} = sub {} {}, {}", dst, ty, lhs, rhs)
                 }
-                Operator::Mul | Operator::MulAssign => {
+                Operator::Mul => {
                     format!("  {} = mul {} {}, {}", dst, ty, lhs, rhs)
                 }
-                Operator::Div | Operator::DivAssign => {
+                Operator::Div => {
                     format!("  {} = sdiv {} {}, {}", dst, ty, lhs, rhs)
                 }
                 Operator::Mod => format!("  {} = srem {} {}, {}", dst, ty, lhs, rhs),
@@ -425,27 +445,6 @@ impl<'a> IrBuilder<'a> {
                 _ => format!("  {} = add {} {}, {}", dst, ty, lhs, rhs),
             }
         }
-    }
-
-    fn emit_assign_op(&mut self, op: &Operator, left: &Expression, right: &Expression) -> String {
-        let (slot, lval_ty) = self.resolve_lvalue(left);
-        let lhs_raw = self.tmp();
-        self.emit(format!(
-            "  {} = load {}, {}* {}",
-            lhs_raw, lval_ty, lval_ty, slot
-        ));
-        let lhs_val = self.emit_widen(&lhs_raw, &lval_ty, &lval_ty);
-        let rhs_raw = self.emit_expr(right);
-        let rhs_ty = self.expr_llvm_type(right);
-        let rhs_val = self.emit_widen(&rhs_raw, &rhs_ty, &lval_ty);
-        let res = self.tmp();
-        let instr = self.arith_instr(op, &lval_ty, &lhs_val, &rhs_val, &res);
-        self.emit(instr);
-        self.emit(format!(
-            "  store {} {}, {}* {}",
-            lval_ty, res, lval_ty, slot
-        ));
-        res
     }
 
     /// Resolve an lvalue expression to its (alloca_slot, element_type).
@@ -575,7 +574,7 @@ impl<'a> IrBuilder<'a> {
     // ── Index access ──────────────────────────────────────────────────────────
 
     fn emit_index(&mut self, expr: &Expression, base: &Expression, index: &Expression) -> String {
-        let base_val = self.emit_expr(base);
+        let base_val = self.emit_borrowed(base);
         let base_ty = self.expr_llvm_type(base);
         let idx_val = self.emit_expr(index);
 
@@ -677,7 +676,7 @@ impl<'a> IrBuilder<'a> {
         field: &Identifier,
         args: &[Expression],
     ) -> String {
-        let base_val = self.emit_expr(base);
+        let base_val = self.emit_borrowed(base);
         let base_ty = self.expr_llvm_type(base);
 
         if base_ty == "i8*" {
@@ -697,8 +696,11 @@ impl<'a> IrBuilder<'a> {
             }
         }
 
-        if base_ty == "%struct.TyArray*" && field.name == "push" {
-            return self.emit_array_push(&base_val, args);
+        if base_ty == "%struct.TyArray*" {
+            match (field.name.as_str(), args) {
+                ("len", []) => return self.emit_array_len(&base_val),
+                _ => {}
+            }
         }
 
         if let Some(method_sym) = self.reg.method_symbol_for_call(&base_ty, &field.name) {
@@ -953,22 +955,156 @@ impl<'a> IrBuilder<'a> {
         phi
     }
 
-    fn emit_array_push(&mut self, base_val: &str, args: &[Expression]) -> String {
-        if let Some(arg0) = args.first() {
-            let val = self.emit_expr(arg0);
-            let val_ty = self.expr_llvm_type(arg0);
-            let slot = self.tmp();
-            self.emit_alloca(&slot, &val_ty);
-            self.emit(format!("  store {} {}, {}* {}", val_ty, val, val_ty, slot));
-            let raw = self.tmp();
-            self.emit(format!("  {} = bitcast {}* {} to i8*", raw, val_ty, slot));
-            let tv = self.emit_task_load();
+    /// Stores `val` in a slot of the array's element type; returns it as i8*.
+    fn emit_array_elem_slot(&mut self, array: &Expression, val: &Expression) -> String {
+        let val_reg = self.emit_expr(val);
+        let val_ty = self.expr_llvm_type(val);
+        let elem_ty = self
+            .array_elem_llvm_type(array)
+            .unwrap_or_else(|| val_ty.clone());
+        let val_reg = self.emit_widen(&val_reg, &val_ty, &elem_ty);
+        let slot = self.tmp();
+        self.emit_alloca(&slot, &elem_ty);
+        self.emit(format!("  store {} {}, {}* {}", elem_ty, val_reg, elem_ty, slot));
+        let raw = self.tmp();
+        self.emit(format!("  {} = bitcast {}* {} to i8*", raw, elem_ty, slot));
+        raw
+    }
+
+    /// Arrays are values: `xs + ys`, `xs + z` and `xs[i] = y`. A variable is
+    /// changed in place unless its array is shared, when it gets a copy first.
+    /// None if this is not an array operation.
+    fn emit_array_op(
+        &mut self,
+        op: &Operator,
+        left: &Expression,
+        right: &Expression,
+    ) -> Option<String> {
+        const ARRAY: &str = "%struct.TyArray*";
+        match (op, &left.node) {
+            (Operator::Assign, ExpressionKind::IndexAccess { base, index }) => {
+                if self.expr_llvm_type(base) != ARRAY {
+                    return None;
+                }
+                let idx = self.emit_expr(index);
+                let idx_ty = self.expr_llvm_type(index);
+                let idx = self.emit_widen(&idx, &idx_ty, "i64");
+                let elem = self.emit_array_elem_slot(base, right);
+                let arr = self.emit_array_own(base);
+                self.emit(format!(
+                    "  call void @ty_array_set(%struct.TyArray* {}, i64 {}, i8* {})",
+                    arr, idx, elem
+                ));
+                Some("0".to_string())
+            }
+            // `xs = xs + z` can reuse the memory of `xs`.
+            (Operator::Assign, ExpressionKind::Identifier(target)) => match &right.node {
+                ExpressionKind::BinaryOp { op: Operator::Add, left: source, right: val }
+                    if matches!(&source.node, ExpressionKind::Identifier(id) if id.name == target.name)
+                        && self.expr_llvm_type(left) == ARRAY
+                        && !may_assign(val) =>
+                {
+                    // The added value first: it may read the array it is added to.
+                    let added = self.emit_array_addend(source, val);
+                    let arr = self.emit_array_own(left);
+                    self.emit_array_grow(&arr, added);
+                    Some(arr)
+                }
+                _ => None,
+            },
+            (Operator::Add, _) if self.expr_llvm_type(left) == ARRAY => {
+                let source = self.emit_borrowed_before(left, std::slice::from_ref(right));
+                let added = self.emit_array_addend(left, right);
+                let arr = self.emit_array_call("ty_array_copy", &source);
+                self.emit_array_grow(&arr, added);
+                Some(arr)
+            }
+            _ => None,
+        }
+    }
+
+    /// Marks an array that is about to get a second name.
+    pub fn share_if_array(&mut self, val: String, ty: &str) -> String {
+        if ty == "%struct.TyArray*" {
             self.emit(format!(
-                "  call void @ty_array_push(i8* {}, %struct.TyArray* {}, i8* {})",
-                tv, base_val, raw
+                "  call %struct.TyArray* @ty_array_share(%struct.TyArray* {})",
+                val
             ));
         }
-        "0".to_string()
+        val
+    }
+
+    /// Like emit_expr, for a use that does not keep the value.
+    fn emit_borrowed(&mut self, expr: &Expression) -> String {
+        if matches!(&expr.node, ExpressionKind::Identifier(id) if self.locals.contains_key(&id.name)) {
+            let (slot, ty) = self.resolve_lvalue(expr);
+            let tmp = self.tmp();
+            self.emit(format!("  {} = load {}, {}* {}", tmp, ty, ty, slot));
+            return tmp;
+        }
+        self.emit_expr(expr)
+    }
+
+    /// Borrows `expr`, unless evaluating `later` could change it first.
+    fn emit_borrowed_before(&mut self, expr: &Expression, later: &[Expression]) -> String {
+        if later.iter().any(may_assign) {
+            self.emit_expr(expr)
+        } else {
+            self.emit_borrowed(expr)
+        }
+    }
+
+    /// The array in variable `var`, made safe to change in place.
+    fn emit_array_own(&mut self, var: &Expression) -> String {
+        let (slot, ty) = self.resolve_lvalue(var);
+        let current = self.emit_borrowed(var);
+        let arr = self.emit_array_call("ty_array_own", &current);
+        self.emit(format!("  store {} {}, {}* {}", ty, arr, ty, slot));
+        arr
+    }
+
+    fn emit_array_call(&mut self, func: &str, arr: &str) -> String {
+        let tv = self.emit_task_load();
+        let out = self.tmp();
+        self.emit(format!(
+            "  {} = call %struct.TyArray* @{}(i8* {}, %struct.TyArray* {})",
+            out, func, tv, arr
+        ));
+        out
+    }
+
+    /// The right side of `array + val`: the runtime function that adds it, and
+    /// its argument.
+    fn emit_array_addend(&mut self, array: &Expression, val: &Expression) -> (&'static str, String) {
+        let depth = |ty: Option<&InferType>| ty.map_or(0, InferType::array_depth);
+        let val_depth = depth(self.inferred_expr_type(val));
+        if val_depth > 0 && val_depth >= depth(self.inferred_expr_type(array)) {
+            let other = self.emit_borrowed(val);
+            ("ty_array_extend", format!("%struct.TyArray* {}", other))
+        } else {
+            ("ty_array_push", format!("i8* {}", self.emit_array_elem_slot(array, val)))
+        }
+    }
+
+    fn emit_array_grow(&mut self, arr: &str, (func, added): (&str, String)) {
+        let tv = self.emit_task_load();
+        self.emit(format!(
+            "  call void @{}(i8* {}, %struct.TyArray* {}, {})",
+            func, tv, arr, added
+        ));
+    }
+
+    fn emit_array_len(&mut self, base_val: &str) -> String {
+        let len_ptr = self.tmp();
+        self.emit(format!(
+            "  {} = getelementptr inbounds %struct.TyArray, %struct.TyArray* {}, i32 0, i32 1",
+            len_ptr, base_val
+        ));
+        let len = self.tmp();
+        self.emit(format!("  {} = load i64, i64* {}", len, len_ptr));
+        let len32 = self.tmp();
+        self.emit(format!("  {} = trunc i64 {} to i32", len32, len));
+        len32
     }
 
     fn emit_user_method_call(
@@ -1122,7 +1258,8 @@ impl<'a> IrBuilder<'a> {
         }
         let param_offset = if no_task { 0 } else { 1 };
         for (i, arg) in args.iter().enumerate() {
-            let v = self.emit_expr(arg);
+            // A function cannot change its parameters, so it only borrows them.
+            let v = self.emit_borrowed_before(arg, &args[i + 1..]);
             let actual_ty = self.expr_llvm_type(arg);
             let t = param_types
                 .get(i + param_offset)

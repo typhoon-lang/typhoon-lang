@@ -111,33 +111,9 @@ impl<'a> IrBuilder<'a> {
                 }
             })
             .collect();
-        // Compute struct-like size with alignment/padding so it matches C sizeof(struct).
-        let mut offset: i64 = 0;
-        let mut max_align: i64 = 1;
-        for ty in &closure_field_tys {
-            let sz = self.reg.llvm_const_sizeof(ty);
-            let al = self.reg.llvm_const_alignof(ty);
-            if al > max_align {
-                max_align = al;
-            }
-            let pad = if offset % al == 0 {
-                0
-            } else {
-                al - (offset % al)
-            };
-            offset += pad;
-            offset += sz;
-        }
-        let closure_size: i64 = if max_align > 1 {
-            let rem = offset % max_align;
-            if rem == 0 {
-                offset
-            } else {
-                offset + (max_align - rem)
-            }
-        } else {
-            offset
-        };
+        let (closure_size, _) = self
+            .reg
+            .fields_size_align(closure_field_tys.iter().map(String::as_str));
         let class_id = get_size_class(closure_size);
 
         self.reg.type_decls.push(format!(
@@ -176,6 +152,7 @@ impl<'a> IrBuilder<'a> {
             } else {
                 let loaded = self.tmp();
                 self.emit(format!("  {} = load {}, {}* {}", loaded, ty, ty, slot));
+                let loaded = self.share_if_array(loaded, ty);
                 self.emit(format!("  store {} {}, {}* {}", ty, loaded, ty, gep));
             }
         }

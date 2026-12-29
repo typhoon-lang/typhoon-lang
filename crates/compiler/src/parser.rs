@@ -472,34 +472,27 @@ impl Parser {
                 left: Box::new(expr),
                 right: Box::new(value),
             }));
-        } else if self.match_token(TokenType::PlusAssign) {
-            let value = self.assignment()?;
-            return Ok(self.make_expr(ExpressionKind::BinaryOp {
-                op: Operator::AddAssign,
-                left: Box::new(expr),
-                right: Box::new(value),
-            }));
-        } else if self.match_token(TokenType::MinusAssign) {
-            let value = self.assignment()?;
-            return Ok(self.make_expr(ExpressionKind::BinaryOp {
-                op: Operator::SubAssign,
-                left: Box::new(expr),
-                right: Box::new(value),
-            }));
-        } else if self.match_token(TokenType::StarAssign) {
-            let value = self.assignment()?;
-            return Ok(self.make_expr(ExpressionKind::BinaryOp {
-                op: Operator::MulAssign,
-                left: Box::new(expr),
-                right: Box::new(value),
-            }));
-        } else if self.match_token(TokenType::SlashAssign) {
-            let value = self.assignment()?;
-            return Ok(self.make_expr(ExpressionKind::BinaryOp {
-                op: Operator::DivAssign,
-                left: Box::new(expr),
-                right: Box::new(value),
-            }));
+        }
+        // `x += y` is only shorthand for `x = x + y`.
+        for (token, op) in [
+            (TokenType::PlusAssign, Operator::Add),
+            (TokenType::MinusAssign, Operator::Sub),
+            (TokenType::StarAssign, Operator::Mul),
+            (TokenType::SlashAssign, Operator::Div),
+        ] {
+            if self.match_token(token) {
+                let value = self.assignment()?;
+                let result = self.make_expr(ExpressionKind::BinaryOp {
+                    op,
+                    left: Box::new(expr.clone()),
+                    right: Box::new(value),
+                });
+                return Ok(self.make_expr(ExpressionKind::BinaryOp {
+                    op: Operator::Assign,
+                    left: Box::new(expr),
+                    right: Box::new(result),
+                }));
+            }
         }
         Ok(expr)
     }

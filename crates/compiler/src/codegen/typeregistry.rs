@@ -368,8 +368,6 @@ impl TypeRegistry {
                 self.ensure_enum_layout_for_infer(ty);
                 Self::mangle_app_struct_name(name, &llvm_args)
             }
-            // Array literals are always built as TyArray values.
-            InferType::FixedArray(..) => "%struct.TyArray*".to_string(),
             _ => "i32".to_string(),
         }
     }
@@ -510,13 +508,43 @@ impl TypeRegistry {
     }
 
     pub fn llvm_const_sizeof(&self, ty: &str) -> i64 {
+        self.size_align(ty).0
+    }
+
+    fn size_align(&self, ty: &str) -> (i64, i64) {
         match ty {
-            "i1" | "i8" => 1,
-            "i16" => 2,
-            "i32" | "float" => 4,
-            "i64" | "double" => 8,
-            _ => 8,
+            "i1" | "i8" => return (1, 1),
+            "i16" => return (2, 2),
+            "i32" | "float" => return (4, 4),
+            "%struct.Str" => return self.fields_size_align(["i8*", "i32"]),
+            _ => {}
         }
+        if let Some(layout) = self.enum_layouts.get(ty) {
+            let mut payloads: Vec<_> = layout
+                .variants
+                .values()
+                .filter_map(|v| Some((v.payload_index?, v.payload_ty.as_deref()?)))
+                .collect();
+            payloads.sort_unstable();
+            let tag = std::iter::once(layout.tag_ty.as_str());
+            return self.fields_size_align(tag.chain(payloads.into_iter().map(|(_, ty)| ty)));
+        }
+        // Pointers never match a struct name: they end in `*`.
+        match ty.strip_prefix("%struct.").and_then(|n| self.struct_fields.get(n)) {
+            Some(fields) => self.fields_size_align(fields.iter().map(|(_, ty)| ty.as_str())),
+            None => (8, 8),
+        }
+    }
+
+    /// Size and alignment of a struct with these fields, laid out as in C.
+    pub fn fields_size_align<'t>(&self, fields: impl IntoIterator<Item = &'t str>) -> (i64, i64) {
+        let (mut size, mut align) = (0i64, 1i64);
+        for ty in fields {
+            let (field_size, field_align) = self.size_align(ty);
+            size = (size + field_align - 1) / field_align * field_align + field_size;
+            align = align.max(field_align);
+        }
+        ((size + align - 1) / align * align, align)
     }
 
     pub fn llvm_ty_to_infer_name(llvm_ty: &str) -> String {
@@ -538,7 +566,7 @@ impl TypeRegistry {
     }
 
     pub fn llvm_const_alignof(&self, ty: &str) -> i64 {
-        self.llvm_const_sizeof(ty)
+        self.size_align(ty).1
     }
 
     pub fn zero_value(&self, ty: &str) -> String {

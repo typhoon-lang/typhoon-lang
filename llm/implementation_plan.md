@@ -47,7 +47,7 @@ This document outlines the step-by-step implementation of the Typhoon language a
     - [x] Struct field access typing (`x.field`) from declared struct field types
     - [x] Array indexing typing `a[i] -> Option<T>` for both fixed arrays and `Array<T>`
     - [x] Method-call typing `x.method(args...)` via mangled function symbols (`__ty_method__Type__method`)
-    - [x] Built-in `Array<T>.push(val) -> Unit` typing (in-place)
+    - [x] Array append `xs + z`, join `xs + ys` and element assignment `xs[i] = y` (`let mut` only)
     - [x] Channel typing: `chan<T>()` constructor and methods
       - [x] `send`
       - [x] `recv`
@@ -150,7 +150,7 @@ A few catches / limitations right now:
 - Control flow: `if`/`else`, `if let`, and `while` now emit labeled basic blocks with conditional `br`, and `match` lowers to real branch trees with payload binding.
 - Values/ABI: size-stable locals use `alloca`, struct/ADT values lower through SSA aggregates, constructors emit `insertvalue`, and call lowering now honors the declared symbol names and return conventions.
 - Codegen binary: `src/main.rs` now drives lexing → parsing → resolution → typing → liveness → codegen, writes `.ll`, invokes `clang` with separate IR/C modes, and links `main` correctly on Windows.
-- Methods/arrays: method calls `x.method(...)` lower to `@__ty_method__Type__method(...)`, `Array<T>.push` lowers to runtime `ty_array_push`, and indexing `a[i]` lowers to `ty_array_get_ptr` plus LLVM `Option<T>` construction.
+- Methods/arrays: method calls `x.method(...)` lower to `@__ty_method__Type__method(...)`, `xs + z` lowers to `ty_array_push` and `xs + ys` to `ty_array_extend` (in place, or on a copy when the array is shared), `xs[i] = y` lowers to `ty_array_set`, and indexing `a[i]` lowers to `ty_array_get_ptr` plus LLVM `Option<T>` construction.
 - Tests: `cargo test` passes, and a smoke compile of a minimal Typhoon program reaches a native executable.
 
 ## Phase 5: Slab Allocator and Scheduler

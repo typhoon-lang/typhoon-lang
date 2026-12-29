@@ -73,7 +73,11 @@ pub fn get_size_class(size: i64) -> u32 {
         17..=32 => 2,
         33..=64 => 3,
         65..=128 => 4,
-        _ => 5,
+        129..=256 => 5,
+        257..=512 => 6,
+        513..=1024 => 7,
+        // shortcut: the runtime gives 2048 bytes here, use slab_alloc_sized for more.
+        _ => 8,
     }
 }
 
@@ -372,6 +376,36 @@ mod tests {
     }
 
     #[test]
+    fn casts_a_method_result_by_its_type() {
+        let text = compile("fn f(s: Str) -> Int32 { return s.length() as Int32; } fn main() -> Int32 { return f(\"a\"); }");
+        assert!(text.contains("= trunc i64 "));
+    }
+
+    #[test]
+    fn empty_arrays_use_the_annotated_element_size() {
+        let text = compile("fn main() -> Int32 { let mut xs: [Int64] = []; xs += 1 as Int64; return xs.len(); }");
+        assert!(text.contains("i64 0, i64 8, i64 8)"), "8-byte elements");
+    }
+
+    #[test]
+    fn mutable_structs_get_room_for_all_their_fields() {
+        // Three 8-byte fields after padding: size class 2 (17 to 32 bytes).
+        let text = compile("struct S { a: Int32, b: Int64, c: [Int32] } fn main() -> Int32 { let mut s = S { a: 1, b: 2, c: [3] }; return s.a; }");
+        assert!(text.contains("@slab_alloc(i8* %t") && text.contains(", i32 2)"));
+    }
+
+    #[test]
+    fn arrays_change_in_place_only_through_their_own_variable() {
+        let text = compile("fn main() -> Int32 { let mut xs = [1]; xs = xs + 2; xs[0] = 9; return 0; }");
+        assert!(text.contains("call void @ty_array_set("));
+        assert_eq!(text.matches("= call %struct.TyArray* @ty_array_own(").count(), 2);
+        assert!(!text.contains("= call %struct.TyArray* @ty_array_copy("));
+
+        let text = compile("fn main() -> Int32 { let mut xs = [1]; let ys = xs + 2; return 0; }");
+        assert!(text.contains("= call %struct.TyArray* @ty_array_copy("));
+    }
+
+    #[test]
     fn recv_builds_some_or_none_from_the_status() {
         let text = compile("enum Option<T> { Some(T) None } fn main() -> Int32 { let ch: ref chan<Int32> = chan<Int32>(); match ch.recv() { Some(v) => { return v; } None => { return 0; } } }");
         assert!(text.contains("= call i32 @ty_chan_recv("));
@@ -424,7 +458,7 @@ mod tests {
 
     #[test]
     fn lowers_array_push_and_index_to_runtime_calls() {
-        let text = compile("enum Option<T> { Some(T) None } fn main() -> Int32 { let mut xs: Array<Int32> = [1,2]; xs.push(3); let v: Option<Int32> = xs[0]; return 0; }");
+        let text = compile("enum Option<T> { Some(T) None } fn main() -> Int32 { let mut xs: Array<Int32> = [1,2]; xs = xs + 3; let v: Option<Int32> = xs[0]; return 0; }");
         assert!(text.contains("@ty_array_push"));
         assert!(text.contains("@ty_array_get_ptr"));
     }

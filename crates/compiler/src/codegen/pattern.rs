@@ -168,6 +168,7 @@ impl<'a> IrBuilder<'a> {
                 }
                 let slot = self.tmp();
                 self.emit_alloca(&slot, ty);
+                let val = self.share_if_array(val.to_string(), ty);
                 self.emit(format!("  store {} {}, {}* {}", ty, val, ty, slot));
                 self.locals.insert(id.name.clone(), slot);
                 self.locals_type.insert(id.name.clone(), ty.to_string());

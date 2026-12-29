@@ -10,6 +10,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "atomic.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -105,12 +106,20 @@ typedef struct TyArray {
     int64_t cap;
     int64_t elem_size;
     int64_t elem_align;
+    /* Set once another name may refer to this array. Arrays are values in the
+     * language, so a shared one is copied before it is changed. */
+    _Atomic(int32_t) shared;
 } TyArray;
 
 TyArray* ty_array_from_fixed(SlabArena* arena, void* data,
                               int64_t len, int64_t elem_size, int64_t elem_align);
 void*    ty_array_get_ptr(TyArray* arr, int64_t idx);
 void     ty_array_push(SlabArena* arena, TyArray* arr, void* elem_bytes);
+void     ty_array_extend(SlabArena* arena, TyArray* arr, TyArray* other);
+TyArray* ty_array_share(TyArray* arr);
+TyArray* ty_array_copy(SlabArena* arena, TyArray* arr);
+TyArray* ty_array_own(SlabArena* arena, TyArray* arr); /* arr, or a copy if shared */
+void     ty_array_set(TyArray* arr, int64_t idx, void* elem_bytes); /* aborts when out of range */
 
 #ifdef __cplusplus
 }

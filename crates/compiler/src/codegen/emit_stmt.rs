@@ -81,12 +81,20 @@ impl<'a> IrBuilder<'a> {
 
     // ── Conc emission is handled by the pattern module
 
-    /// LLVM type of an array literal's elements, from its first element.
-    pub fn array_literal_elem_ty(&mut self, elems: &[Expression]) -> String {
-        elems
-            .first()
-            .map(|e| self.expr_llvm_type(e))
+    /// LLVM type of an array literal's elements, from its first element. An
+    /// empty literal takes it from the inferred type.
+    pub fn array_literal_elem_ty(&mut self, literal: &Expression, elems: &[Expression]) -> String {
+        if let Some(first) = elems.first() {
+            return self.expr_llvm_type(first);
+        }
+        self.array_elem_llvm_type(literal)
             .unwrap_or_else(|| "i32".to_string())
+    }
+
+    /// LLVM type of the elements of an array-typed expression.
+    pub fn array_elem_llvm_type(&mut self, array: &Expression) -> Option<String> {
+        let ty = self.inferred_expr_type(array).cloned()?;
+        self.array_elem_type_from_infertype(&ty)
     }
 
     // ── Let binding ───────────────────────────────────────────────────────────

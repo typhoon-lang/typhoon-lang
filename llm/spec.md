@@ -161,7 +161,7 @@ Buf  =  { ptr: *mut Byte, len: Int32, cap: Int32 }  — heap allocated
 
 | Syntax     | Full Name      | Allocation | Notes                            |
 |------------|----------------|------------|----------------------------------|
-| `[T]`      | Array of T     | see §4     | grows with `push`, `prepend`     |
+| `[T]`      | Array of T     | see §4     | grows with `+`                   |
 | `Map<K,V>` | Hash map       | heap       | open-addressing, power-of-2 size |
 | `Set<T>`   | Hash set       | heap       | implemented as `Map<T, ()>`      |
 
@@ -243,8 +243,8 @@ The compiler decides allocation based on two rules. The programmer does not choo
 A `let` binding is immutable. A `let mut` binding is mutable.
 
 **Rule 2 — size stability.**
-A type is *size-stable* if its size is fully known at compile time and cannot change (all primitive types, structs containing only size-stable fields, fixed-length arrays).
-A type is *size-dynamic* if it can grow at runtime (growable arrays `[T]` with `push`/`prepend`, `Buf`, `Map`, `Set`).
+A type is *size-stable* if its size is fully known at compile time and cannot change (all primitive types, structs containing only size-stable fields).
+A type is *size-dynamic* if it can grow at runtime (growable arrays `[T]` with `+`, `Buf`, `Map`, `Set`).
 
 | Binding   | Type           | Allocation |
 |-----------|----------------|------------|
@@ -258,10 +258,12 @@ The programmer never writes `new`, `Box`, `alloc`, or `free`. Deallocation is in
 ```typhoon
 let point  = Point { x: 1.0, y: 2.0 }  // stack — immutable, size-stable
 let mut p  = Point { x: 1.0, y: 2.0 }  // heap  — mutable
-let nums   = [1, 2, 3]                  // stack — immutable, size-stable (fixed at construction)
-let mut v  = [1, 2, 3]                  // heap  — mutable (can push)
-v.push(4)                               // legal — v is mut
-// nums.push(4)                         // compile error — nums is not mut
+let nums   = [1, 2, 3]                  // heap  — immutable
+let mut v  = [1, 2, 3]                  // heap  — mutable
+v = v + 4                               // legal — v is mut, same as v += 4
+v[0] = 9                                // legal — v is mut
+let more = nums + 4                     // legal — a new array, nums is unchanged
+// nums[0] = 9                          // compile error — nums is not mut
 ```
 
 ### The Slab Allocator
@@ -464,7 +466,24 @@ count = count + 1
 count += 1
 ```
 
-Assigning to a `let` binding is a compile error.
+`x += y` is only shorthand for `x = x + y`; `-=`, `*=` and `/=` work the same way.
+
+Assigning to a `let` binding or a parameter is a compile error.
+
+Elements of a `let mut` array are assigned by index:
+
+```typhoon
+let mut xs = [1, 2, 3]
+xs[0] = 9
+```
+
+An index outside the array aborts the program.
+
+### Arrays Are Values
+
+Arrays behave like numbers: `xs + z` is a new array with `z` at the end, `xs + ys` is a new array with the elements of both, and neither changes `xs`. When both sides have the same array type `+` joins them, so for `grid: [[Int32]]`, `grid + [1, 2]` adds one row and `grid + [[1, 2]]` joins. After `let mut ys = xs`, changing `ys` never changes `xs`, and the same holds for arrays passed to functions, stored in structs or captured by `conc`.
+
+The compiler appends, joins and assigns in place when no other name can see the array, and copies it first otherwise.
 
 ### For Loop
 
@@ -500,7 +519,6 @@ Any expression can be used as a statement for its side effect:
 ```typhoon
 println("Hello")
 ch.send(result)
-list.push(item)
 ```
 
 ---
@@ -1225,11 +1243,12 @@ Buf::from(s: Str) -> Buf
 .len() -> Int32
 .is_empty() -> Bool
 [i]  -> Option<T>
+[i] = val            // `let mut` only
++ val: T -> [T]      // append one element
++ other: [T] -> [T]  // join
 
 // Positional mutation (return new array, consume self)
-.push(val: T) -> [T]
 .prepend(val: T) -> [T]
-.set_at(i: Int32, val: T) -> [T]
 .map_at(i: Int32, fn: T -> T) -> [T]
 .remove_at(i: Int32) -> [T]
 .insert_at(i: Int32, val: T) -> [T]

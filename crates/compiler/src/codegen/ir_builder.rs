@@ -585,8 +585,11 @@ impl<'a> IrBuilder<'a> {
             ExpressionKind::Call { func, .. } => {
                 if let ExpressionKind::FieldAccess { base, field } = &func.node {
                     let base_ty = self.expr_llvm_type(base);
-                    if base_ty == "%struct.TyArray*" && field.name == "push" {
-                        return "void".to_string();
+                    if base_ty == "%struct.TyArray*" {
+                        match field.name.as_str() {
+                            "len" => return "i32".to_string(),
+                            _ => {}
+                        }
                     }
                     if let Some(sym) = self.method_symbol_for_call(&base_ty, &field.name) {
                         return self
@@ -786,9 +789,6 @@ impl<'a> IrBuilder<'a> {
             if name == "Array" && args.len() == 1 {
                 return Some(self.lower_infer_type(&args[0]));
             }
-        }
-        if let InferType::FixedArray(elem, _) = ty {
-            return Some(self.lower_infer_type(elem));
         }
         None
     }

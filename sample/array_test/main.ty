@@ -1,0 +1,197 @@
+namespace main
+use std::option::Some;
+
+// Arrays are values: changing one never changes another that was copied from it.
+// Exits with the number of the first check that fails.
+
+struct Bag { items: [Int32], tag: Int32 }
+
+fn at(xs: [Int32], i: Int32) -> Int32 {
+  let Some(v) = xs[i] else { return -1; };
+  return v;
+}
+fn same(xs: [Int32]) -> [Int32] { return xs; }
+fn grown(xs: [Int32]) -> Int32 {
+  let mut mine = xs
+  mine += 100
+  mine[0] = 50
+  return mine.len() * 1000 + at(mine, 0);
+}
+fn values() -> Int32 {
+  let mut a = [1, 2]
+  a = a + 3
+  a += 4
+  if a.len() != 4 { return 1; }
+  if at(a, 3) != 4 { return 2; }
+
+  let mut b = a
+  b[0] = 9
+  b += 5
+  if at(a, 0) != 1 { return 3; }
+  if a.len() != 4 { return 4; }
+  a[1] = 8
+  if at(b, 1) != 2 { return 5; }
+
+  if grown(a) != 5050 { return 6; }
+  if a.len() != 4 { return 7; }
+  if at(a, 0) != 1 { return 8; }
+
+  let mut c = same(a)
+  c[2] = 0
+  if at(a, 2) != 3 { return 9; }
+  a[3] = 44
+  if at(c, 3) != 4 { return 10; }
+
+  let kept = a
+  a[0] = 77
+  if at(kept, 0) != 1 { return 11; }
+
+  let bag = Bag { items: a, tag: 1 }
+  a += 6
+  a[0] = 78
+  let mut d = bag.items
+  d[1] = 0
+  let e: [Int32] = bag.items
+  if at(e, 0) != 77 { return 12; }
+
+  let fresh = [7, 7] + 7
+  if fresh.len() != 3 { return 13; }
+
+  let mut n = 0
+  let mut loop_over = [1, 2, 3]
+  for x in loop_over {
+    loop_over += x
+    loop_over[2] = 100
+    n += x
+  }
+  if n != 6 { return 14; }
+  if loop_over.len() != 6 { return 15; }
+
+  let mut grid = [[1, 2], [3, 4]]
+  let Some(row) = grid[0] else { return 16; };
+  let mut r = row
+  r[0] = 5
+  let Some(again) = grid[0] else { return 17; };
+  if at(again, 0) != 1 { return 18; }
+
+  let mut own = [3]
+  own = own + own.len()
+  own = own + at(own, 0)
+  if at(own, 1) != 1 { return 19; }
+  if at(own, 2) != 3 { return 20; }
+  return 0;
+}
+
+struct Wide { a: Int32, b: Int64, c: [Int32], d: Int64, e: Int32 }
+
+fn make(n: Int32) -> Wide {
+  return Wide { a: n, b: n as Int64 * 3000000000, c: [n, n + 1], d: 7 as Int64, e: n * 2 };
+}
+fn ok(w: Wide, n: Int32) -> Bool {
+  if w.a != n { return false; }
+  if w.b != n as Int64 * 3000000000 { return false; }
+  if at(w.c, 1) != n + 1 { return false; }
+  if w.d != 7 as Int64 { return false; }
+  return w.e == n * 2;
+}
+// Structs need room for all their fields, in variables and in arrays.
+fn structs() -> Int32 {
+  let mut one = make(1)
+  let mut two = make(2)
+  let mut three = make(3)
+  if !ok(one, 1) { return 31; }
+  if !ok(two, 2) { return 32; }
+  if !ok(three, 3) { return 33; }
+
+  let mut all = [make(4), make(5)]
+  all += make(6)
+  all[0] = make(9)
+  let Some(x) = all[0] else { return 34; };
+  let Some(y) = all[1] else { return 35; };
+  let Some(z) = all[2] else { return 36; };
+  if !ok(x, 9) { return 37; }
+  if !ok(y, 5) { return 38; }
+  if !ok(z, 6) { return 39; }
+  return 0;
+}
+
+fn captured() -> Int32 {
+  let ch: ref chan<Int32> = chan<Int32>();
+  let mut xs = [1, 2, 3]
+  let ys = xs
+  conc {
+    let mut mine = ys
+    mine[0] = 40
+    ch.send(at(mine, 0) + mine.len());
+  }
+  let Some(v) = ch.recv() else { return 51; };
+  if v != 43 { return 52; }
+  if at(xs, 0) != 1 { return 53; }
+  return 0;
+}
+
+// `+` joins two arrays of the same type, and appends anything else.
+fn joined() -> Int32 {
+  let mut a = [1, 2]
+  let b = [3, 4]
+  let mut c = a + b
+  if c.len() != 4 { return 61; }
+  if at(c, 3) != 4 { return 62; }
+  if a.len() != 2 { return 63; }
+
+  c += a
+  c += 9
+  if c.len() != 7 { return 64; }
+  if at(c, 5) != 2 { return 65; }
+  if at(c, 6) != 9 { return 66; }
+
+  c += c
+  if c.len() != 14 { return 67; }
+  if at(c, 7) != 1 { return 68; }
+  if at(c, 13) != 9 { return 69; }
+
+  let mut kept = c
+  c = c + c + 5 + [6, 7]
+  if kept.len() != 14 { return 70; }
+  if c.len() != 31 { return 71; }
+  if at(c, 28) != 5 { return 72; }
+  if at(c, 30) != 7 { return 73; }
+
+  let mut none: [Int64] = []
+  none += none
+  if none.len() != 0 { return 74; }
+  none += [5000000000 as Int64, 1 as Int64]
+  let Some(big) = none[0] else { return 75; };
+  if big != 5000000000 as Int64 { return 76; }
+
+  let mut grid = [[1, 2]]
+  grid += [3]
+  grid += [[4, 5], [6]]
+  if grid.len() != 4 { return 77; }
+  let Some(row) = grid[3] else { return 78; };
+  if at(row, 0) != 6 { return 79; }
+
+  let twice = grid + grid
+  let Some(first) = twice[4] else { return 80; };
+  let mut changed = first
+  changed[0] = 100
+  let Some(before) = grid[0] else { return 81; };
+  if at(before, 0) != 1 { return 82; }
+
+  let mut n = 10
+  n -= 2 + 3
+  n *= 4
+  n /= 2
+  if n != 10 { return 86; }
+  return 0;
+}
+
+fn main() -> Int32 {
+  let a: Int32 = values()
+  if a != 0 { return a; }
+  let b: Int32 = structs()
+  if b != 0 { return b; }
+  let c: Int32 = joined()
+  if c != 0 { return c; }
+  return captured();
+}

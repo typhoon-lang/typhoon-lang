@@ -45,8 +45,30 @@
 # endif
 #endif
 
+/* Sanitizer builds need to be told about every stack switch (scheduler.c:
+ * ctx_switch). The fields sit after regs[], so ty_ctx.S is unaffected. */
+#if defined(__has_feature)
+# if __has_feature(address_sanitizer)
+#  define TY_ASAN 1
+# endif
+# if __has_feature(thread_sanitizer)
+#  define TY_TSAN 1
+# endif
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+# define TY_ASAN 1
+#endif
+#if defined(__SANITIZE_THREAD__)
+# define TY_TSAN 1
+#endif
+#if defined(TY_ASAN) || defined(TY_TSAN)
+# define TY_CTX_SAN_FIELDS const void* san_bottom; size_t san_size; void* tsan_fiber;
+#else
+# define TY_CTX_SAN_FIELDS
+#endif
+
 #ifndef TY_ASSERT
-# if defined(TY_DEBUG_ENABLED) && TY_DEBUG_ENABLED
+# if (defined(TY_DEBUG_ENABLED) && TY_DEBUG_ENABLED) || defined(TY_ASSERT_ENABLED)
 // Prints the assertion failure, file, line number, and custom message, then aborts
 # define TY_ASSERT(cond, fmt, ...) \
 do { \
@@ -150,6 +172,7 @@ static inline void ty_mutex_destroy(TyMutex* m) { pthread_mutex_destroy(m); }
  */
 typedef struct {
 	uint64_t regs[8];
+	TY_CTX_SAN_FIELDS
 } __attribute__((aligned(16))) TyCtx;
 
 /* Implemented in ty_ctx.S — one translation unit only. */
@@ -180,6 +203,7 @@ static inline void ty_ctx_init(TyCtx* ctx, void* stack_bottom, size_t stack_size
 typedef struct {
 	uint64_t regs[22];
 	/* x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29,x30(lr),sp,pad,d8-d15 */
+	TY_CTX_SAN_FIELDS
 } __attribute__((aligned(16))) TyCtx;
 
 /* Implemented in ty_ctx.S — one translation unit only. */

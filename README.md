@@ -15,7 +15,7 @@ The compiler logic is organized into discrete, public modules. Each stage consum
 7.  **Linker**: Link the LLVM IR and internal runtime to generate complete executable binary.
 
 ## Requirements
-- **Rust Toolchain**: (Stable or Nightly)
+- **Rust Toolchain**: pinned in `rust-toolchain.toml` (rustup picks it up automatically)
 - **Clang**: Must be in your `PATH` (used to link `.ll` files into native binaries).
 
 ## Getting Started

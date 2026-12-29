@@ -222,39 +222,29 @@ void slab_arena_free(SlabArena* arena) {
 /* ── internal allocator ───────────────────────────────────────────────────────
  */
 
-static void* arena_bump_raw(SlabArena* arena, size_t size, size_t align) {
-    BumpPage* pg = arena->current_page;
-    /* Account for cookie: align the cookie, then user pointer follows */
-    size_t cookie_off = align_up(pg->bump_ptr, COOKIE_ALIGN) - pg->bump_ptr;
-    uint8_t* cookie_ptr = pg->bump_ptr + cookie_off;
-    uint8_t* user_ptr = cookie_ptr + COOKIE_SIZE;
-    user_ptr = align_up(user_ptr, align);
+/* The cookie must sit directly below the user pointer, where cookie_of() looks:
+ * align the user pointer first, then place the cookie. `align` must be >= 8. */
+static void* bump_take(BumpPage* pg, uint64_t generation, size_t size, size_t align) {
+    uint8_t* user_ptr = align_up(pg->bump_ptr + COOKIE_SIZE, align);
+    if (user_ptr + size > pg->end) return NULL;
+    cookie_of(user_ptr)->generation = generation;
+    pg->bump_ptr = user_ptr + size;
+    return user_ptr;
+}
 
-    if (user_ptr + size <= pg->end) {
-        SlotCookie* cookie = (SlotCookie*)cookie_ptr;
-        cookie->generation = arena->generation;
-        pg->bump_ptr = user_ptr + size;
-        return user_ptr;
-    }
+static void* arena_bump_raw(SlabArena* arena, size_t size, size_t align) {
+    void* p = bump_take(arena->current_page, arena->generation, size, align);
+    if (p) return p;
 
     /* page full — chain a new one */
     size_t new_cap = ARENA_PAGE_SIZE - sizeof(BumpPage);
-    if (size + align + COOKIE_SIZE + COOKIE_ALIGN > new_cap)
-        new_cap = size + align + COOKIE_SIZE + COOKIE_ALIGN;
+    if (size + align + COOKIE_SIZE > new_cap)
+        new_cap = size + align + COOKIE_SIZE;
 
     BumpPage* np = bump_page_new(new_cap);
     np->next = arena->current_page;
     arena->current_page = np;
-
-    cookie_off = align_up(np->bump_ptr, COOKIE_ALIGN) - np->bump_ptr;
-    cookie_ptr = np->bump_ptr + cookie_off;
-    user_ptr = cookie_ptr + COOKIE_SIZE;
-    user_ptr = align_up(user_ptr, align);
-
-    SlotCookie* cookie = (SlotCookie*)cookie_ptr;
-    cookie->generation = arena->generation;
-    np->bump_ptr = user_ptr + size;
-    return user_ptr;
+    return bump_take(np, arena->generation, size, align);
 }
 
 static void* arena_alloc(SlabArena* arena, size_t size, size_t align) {

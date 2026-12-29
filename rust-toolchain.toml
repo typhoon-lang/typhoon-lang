@@ -1,0 +1,3 @@
+# CI (moonrepo/setup-rust) and rustup both read this. Bump it deliberately.
+[toolchain]
+channel = "1.101.0"

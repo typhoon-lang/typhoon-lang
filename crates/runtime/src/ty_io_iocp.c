@@ -197,6 +197,12 @@ static int post_acceptex(TyIocpBackend* b, SOCKET listen_sock, void* coro) {
     }
     CreateIoCompletionPort((HANDLE)listen_sock, b->iocp, 0, 0);
 
+    /* Fill req before posting: another worker can complete and free it before
+     * AcceptEx even returns here. */
+    req->listen_sock = listen_sock;
+    req->accept_sock = accept_sock;
+    req->coro = coro;
+
     /* Post AcceptEx */
     DWORD received = 0;
 
@@ -223,9 +229,6 @@ static int post_acceptex(TyIocpBackend* b, SOCKET listen_sock, void* coro) {
         /* ERROR_IO_PENDING is normal — the operation is in progress */
     }
 
-    req->listen_sock = listen_sock;
-    req->accept_sock = accept_sock;
-    req->coro = coro;
     return 0;
 }
 

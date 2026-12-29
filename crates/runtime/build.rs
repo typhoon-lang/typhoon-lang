@@ -9,14 +9,16 @@ fn main() {
         .define("BUILD_TESTS", "ON") // Enable the test option we added
         .build();
 
-    // 1. Define the "pretty" path: target/lib/
-    // We navigate up from the hashed build dir to the general target dir
-    let out_dir = env::var("OUT_DIR").unwrap();
-    let mut pretty_path = PathBuf::from(out_dir);
-    pretty_path.pop(); // pop 'out'
-    pretty_path.pop(); // pop the 'hash' dir
-    pretty_path.pop(); // pop 'build'
-    pretty_path.push("lib"); // This puts it in target/debug/lib (or release)
+    // 1. Define the "pretty" path: target/<profile>/lib, where tyc looks for it.
+    // The depth of OUT_DIR below target/<profile>/build depends on the Cargo
+    // version (<pkg>-<hash>/out or <pkg>/<hash>/out), so search, don't count.
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let pretty_path = out_dir
+        .ancestors()
+        .find(|p| p.ends_with("build"))
+        .and_then(|build| build.parent())
+        .expect("OUT_DIR is not inside target/<profile>/build")
+        .join("lib");
 
     // 2. Create the directory if it doesn't exist
     fs::create_dir_all(&pretty_path).unwrap();

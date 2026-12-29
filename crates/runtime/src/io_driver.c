@@ -23,7 +23,7 @@
  * 3. ty_io_park_coro() sets co->state = CORO_BLOCKED and swaps to sched_ctx.
  * 4. Poll thread detects completion, calls ty_io_wake_coro(coro, result):
  *    a. Stores result in io_result_table.
- *    b. Calls sched_enqueue_from_external(coro) → pushes onto run-queue.
+ *    b. Calls sched_enqueue_wake(coro) → pushes onto run-queue.
  * 5. Coroutine resumes; ty_io_take_result() retrieves the stored result.
  *
  * Blocking fallback

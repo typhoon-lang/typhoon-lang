@@ -84,6 +84,8 @@ mod c_tests {
         "C_TEST_PATH_TEST_TASK03_DOUBLE_CLOSE"
     );
 
+    c_test!(test_sched_races, "C_TEST_PATH_TEST_SCHED_RACES");
+
     // Phase 2 — socket architecture rewrite
     c_test!(
         test_phase2_listener_close,

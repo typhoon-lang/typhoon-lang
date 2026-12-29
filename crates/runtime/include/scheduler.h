@@ -39,7 +39,8 @@ typedef enum {
 	CORO_RUNNABLE = 0,
 	CORO_RUNNING,
 	CORO_BLOCKED,
-	CORO_DONE
+	CORO_DONE,
+	CORO_PARKING /* wants to block, but its context is not saved yet */
 } CoroState;
 
 typedef struct TyCoro {
@@ -111,6 +112,7 @@ typedef struct Worker {
 	WSDeque deque;
 	TyCoro* current;
 	TyCtx sched_ctx; /* scheduler's saved context */
+	uint32_t sched_tick; /* picks made by this worker, see sched_next_coro */
 	_Atomic(int) preempt_flag;
 	_Atomic(int) running;
 	_Atomic(int) last_phase; /* debug-only observability */
@@ -136,6 +138,7 @@ typedef struct WaitNode {
 	TyCoro* coro;
 	void* elem;
 	struct WaitNode* next;
+	int ok; /* receiver only: 1 = a sender filled elem, 0 = woken by close */
 } WaitNode;
 
 struct TyChan {
@@ -148,6 +151,8 @@ struct TyChan {
 	char* buf;
 	WaitNode* send_q;
 	WaitNode* recv_q;
+	WaitNode* send_tail; /* valid only while send_q is non-NULL */
+	WaitNode* recv_tail; /* valid only while recv_q is non-NULL */
 	int closed;
 	/* Global registry so scheduler shutdown can close all channels and wake
 	 * parked coroutines (avoid shutdown drain hang on chan recv/send). */
@@ -190,7 +195,8 @@ void ty_yield(void);
 void ty_safepoint(void);
 
 /* Suspend current coroutine until `coro` has finished.
- * Behaves like cooperative await — the caller is re-queued when `coro` exits. */
+ * Behaves like cooperative await — the caller is re-queued when `coro` exits.
+ * `coro` must still be alive: it is unmapped as soon as it exits. */
 void ty_await(SlabArena* arena, TyCoro* coro);
 
 void ty_coro_set_blocked(void);
@@ -204,8 +210,7 @@ void ty_io_park_coro_deferred(SlabArena* arena, struct TyIoBackend* be, TyIoOp* 
 // Block current coroutine; swap back to scheduler.
 void ty_coro_block_and_yield(void);
 
-// Thread-safe enqueue from the I/O poll thread.
-void sched_enqueue_from_external(void* co);
+// Wake a parking or blocked coroutine. Callable from any thread.
 void sched_enqueue_wake(TyCoro* co);
 
 // Expose current coro pointer as void* (ABI boundary).

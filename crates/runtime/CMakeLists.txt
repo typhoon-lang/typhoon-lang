@@ -27,7 +27,23 @@ add_library(runtime STATIC
   src/ty_net.c
   src/ty_io.c)
 target_include_directories(runtime PUBLIC include/)
-target_compile_definitions(runtime PRIVATE TY_DEBUG_ENABLED=1)
+option(TY_DEBUG_LOG "Log every scheduler and IO event to stderr" ON)
+if(TY_DEBUG_LOG)
+  target_compile_definitions(runtime PRIVATE TY_DEBUG_ENABLED=1)
+else()
+  target_compile_definitions(runtime PRIVATE TY_ASSERT_ENABLED=1) # keep the guards
+endif()
+
+# Race hunting: logging hides races, so combine these with -DTY_DEBUG_LOG=OFF.
+option(TY_CHAOS "Randomly stall inside scheduler race windows" OFF)
+if(TY_CHAOS)
+  target_compile_definitions(runtime PRIVATE TY_CHAOS=1)
+endif()
+set(TY_SANITIZER "" CACHE STRING "address or thread (Clang/GCC)")
+if(TY_SANITIZER)
+  target_compile_options(runtime PUBLIC -fsanitize=${TY_SANITIZER} -g)
+  target_link_options(runtime PUBLIC -fsanitize=${TY_SANITIZER})
+endif()
 
 # Phase 4: link ws2_32 on Windows (needed by ty_fd_close / closesocket in platform.h)
 if(WIN32)
@@ -65,6 +81,7 @@ if(BUILD_TESTS)
     test/test_phase4_macos_coroutine_loopback.c
     test/test_phase4_mock_io.c
     test/test_phase4_net_fdset.c
+    test/test_sched_races.c
     test/test_task03_double_close.c
   )
 

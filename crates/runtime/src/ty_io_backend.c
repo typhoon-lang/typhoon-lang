@@ -185,6 +185,7 @@ int ty_io_submit(const TyIoOp* op) {
                      * ty_io_backend_note_submit_failed() below for the
                      * deferred/completion-based case). */
                     backend_release();
+                    ty_coro_set_running(); /* nothing will wake us: we never parked */
                     return -1;
                 }
                 ty_coro_block_and_yield();

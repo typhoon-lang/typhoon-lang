@@ -15,7 +15,6 @@ jobs:
   test:
     name: Test
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -119,32 +118,17 @@ jobs:
             Write-Host "Killed stale process on :8080"
           }
 
-      # ---- Start server using the pre-built binary directly ----
-      # stdout -> server.log    (contains "Listening on :8080")
-      # stderr -> server-err.log (contains [sched]/[coro] debug output)
-      # Keeping them separate avoids the interleaved-buffer corruption seen
-      # in server-linux.log where the leading "L" was swallowed mid-write.
+      # ---- Compile and run the network sample ----
+      # It connects to itself on :8080 and exits non-zero unless every check passes.
+      # stdout -> server.log, stderr -> server-err.log ([sched]/[coro] debug output)
 
-      - name: Start server (Linux / macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          python script/run_ty_server.py >server.log 2>server-err.log &
-          echo "SERVER_PID=$!" >> $GITHUB_ENV
-          echo "Server started (PID $!)"
+      - name: Run network self-test
+        timeout-minutes: 3
+        run: python script/run_ty_server.py >server.log 2>server-err.log
 
-      - name: Start server (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $proc = Start-Process `
-            -FilePath "python" `
-            -ArgumentList "script/run_ty_server.py" `
-            -PassThru -NoNewWindow `
-            -RedirectStandardOutput "server.log" `
-            -RedirectStandardError "server-err.log"
-          echo "SERVER_PID=$($proc.Id)" >> $env:GITHUB_ENV
-          Write-Host "Server started (PID $($proc.Id))"
+      - name: Show self-test output
+        if: always()
+        run: cat server.log
 
       # ---- Upload server log (always, for debugging) ----
 
@@ -157,29 +141,3 @@ jobs:
             server.log
             server-err.log
           if-no-files-found: ignore
-
-      # ---- Stop server (platform-specific) ----
-
-      - name: Stop server (Linux / macOS)
-        if: always() && runner.os != 'Windows'
-        shell: bash
-        run: |
-          if [ -n "$SERVER_PID" ]; then
-            kill "$SERVER_PID" 2>/dev/null || true
-          fi
-          # Fallback: kill anything still holding :8080
-          pid=$(lsof -ti tcp:8080 2>/dev/null || true)
-          if [ -n "$pid" ]; then kill -9 $pid || true; fi
-
-      - name: Stop server (Windows)
-        if: always() && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if ($env:SERVER_PID) {
-            Stop-Process -Id $env:SERVER_PID -Force -ErrorAction SilentlyContinue
-          }
-          # Fallback: kill anything still holding :8080
-          $conn = Get-NetTCPConnection -LocalPort 8080 -ErrorAction SilentlyContinue
-          if ($conn) {
-            $conn | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }
-          }

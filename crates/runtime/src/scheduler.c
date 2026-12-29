@@ -42,17 +42,12 @@
 #include <unistd.h>
 #endif
 
-#if defined(__has_feature)
-#  if __has_feature(address_sanitizer)
-#    define TY_ASAN 1
-#  endif
-#endif
-#if defined(__SANITIZE_ADDRESS__)
-#  define TY_ASAN 1
-#endif
-
 #ifdef TY_ASAN
 #  include <sanitizer/asan_interface.h>
+#  include <sanitizer/common_interface_defs.h>
+#endif
+#ifdef TY_TSAN
+#  include <sanitizer/tsan_interface.h>
 #endif
 
 #if defined(TY_ASAN) && !defined(_MSC_VER)
@@ -87,6 +82,68 @@ static void sched_abort(const char* msg) {
     TY_TRAP();
 }
 
+/* Chaos builds (-DTY_CHAOS=1) stall at the points where a race window opens. */
+#ifdef TY_CHAOS
+#  define TY_CHAOS_POINT() do { if ((ty_rand() & 15u) == 0) ty_sleep_ns(20000); } while (0)
+#else
+#  define TY_CHAOS_POINT() ((void)0)
+#endif
+
+/* ── context switch ──────────────────────────────────────────────────────── */
+
+/* Every stack switch goes through here so ASan and TSan can follow it.
+ * `dying`: the stack we are leaving is never resumed. */
+TY_NO_ASAN
+static void ctx_switch(TyCtx* from, TyCtx* to, int dying) {
+    (void)dying;
+    TY_CHAOS_POINT();
+#ifdef TY_ASAN
+    void* fake = NULL;
+    __sanitizer_start_switch_fiber(dying ? NULL : &fake, to->san_bottom, to->san_size);
+#endif
+#ifdef TY_TSAN
+    __tsan_switch_to_fiber(to->tsan_fiber, 0);
+#endif
+    ty_ctx_swap(from, to);
+#ifdef TY_ASAN
+    __sanitizer_finish_switch_fiber(fake, NULL, NULL);
+#endif
+}
+
+/* First thing to run on a fresh stack. `prev`, if given, learns the bounds of
+ * the stack we came from (the only way to get them for an OS thread stack). */
+TY_NO_ASAN
+static void ctx_entered(TyCtx* prev) {
+    (void)prev;
+#ifdef TY_ASAN
+    const void* bottom;
+    size_t size;
+    __sanitizer_finish_switch_fiber(NULL, &bottom, &size);
+    if (prev) { prev->san_bottom = bottom; prev->san_size = size; }
+#endif
+}
+
+static void ctx_san_init(TyCtx* ctx, void* bottom, size_t size) {
+    (void)ctx; (void)bottom; (void)size;
+#if defined(TY_ASAN) || defined(TY_TSAN)
+    ctx->san_bottom = bottom;
+    ctx->san_size = size;
+#endif
+#ifdef TY_TSAN
+    ctx->tsan_fiber = __tsan_create_fiber(0);
+#endif
+}
+
+static void ctx_san_destroy(TyCtx* ctx) {
+    (void)ctx;
+#ifdef TY_ASAN
+    __asan_unpoison_memory_region(ctx->san_bottom, ctx->san_size);
+#endif
+#ifdef TY_TSAN
+    __tsan_destroy_fiber(ctx->tsan_fiber);
+#endif
+}
+
 typedef struct DequeRetiredNode {
     DequeArray* array;
     size_t cap;
@@ -102,6 +159,10 @@ static void ebr_retire_array(DequeArray* array, size_t cap);
 /* ══════════════════════════════════════════════════════════════════════════
  *  Chase-Lev Work-Stealing Deque
  * ══════════════════════════════════════════════════════════════════════════ */
+
+/* A thief may read a slot while the owner reuses it. The thief then loses the
+ * CAS on top and drops the value, but the access itself must be atomic. */
+#define DEQUE_SLOT(buf, i, cap) (&((_Atomic(void*)*)(buf))[(size_t)(i) & ((cap) - 1)])
 
 static DequeArray* deque_array_new(size_t cap) {
     size_t total = sizeof(DequeArray) + cap * sizeof(void*);
@@ -126,7 +187,9 @@ static void deque_grow(WSDeque* dq, DequeArray* old, long top, long bot) {
     void** ob = atomic_load_explicit(&old->buf, memory_order_relaxed);
     void** nb = atomic_load_explicit(&fresh->buf, memory_order_relaxed);
     for (long i = top; i < bot; i++)
-        nb[i & (new_cap - 1)] = ob[i & (old_cap - 1)];
+        atomic_store_explicit(DEQUE_SLOT(nb, i, new_cap),
+            atomic_load_explicit(DEQUE_SLOT(ob, i, old_cap), memory_order_relaxed),
+            memory_order_relaxed);
     atomic_store_explicit(&dq->array, fresh, memory_order_release);
     ebr_retire_array(old, old_cap);
 }
@@ -144,7 +207,7 @@ static void deque_push(WSDeque* dq, void* item) {
         cap = atomic_load_explicit(&a->cap, memory_order_relaxed);
     }
     void** buf = atomic_load_explicit(&a->buf, memory_order_relaxed);
-    buf[bot & (cap - 1)] = item;
+    atomic_store_explicit(DEQUE_SLOT(buf, bot, cap), item, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     /* seq_cst so stealers on other cores see the updated bottom immediately */
     atomic_store_explicit(&dq->bottom, bot + 1, memory_order_seq_cst);
@@ -173,7 +236,7 @@ static void* deque_pop(WSDeque* dq) {
     DequeArray* a = atomic_load_explicit(&dq->array, memory_order_acquire);
     size_t cap = atomic_load_explicit(&a->cap, memory_order_relaxed);
     void** buf = atomic_load_explicit(&a->buf, memory_order_relaxed);
-    void* item = buf[bot & (cap - 1)];
+    void* item = atomic_load_explicit(DEQUE_SLOT(buf, bot, cap), memory_order_relaxed);
     if (top == bot) {
         long expected = top;
         if (!atomic_compare_exchange_strong_explicit(
@@ -204,7 +267,7 @@ static void* deque_steal(WSDeque* dq) {
     DequeArray* a = atomic_load_explicit(&dq->array, memory_order_acquire);
     size_t cap = atomic_load_explicit(&a->cap, memory_order_relaxed);
     void** buf = atomic_load_explicit(&a->buf, memory_order_relaxed);
-    void* item = buf[top & (cap - 1)];
+    void* item = atomic_load_explicit(DEQUE_SLOT(buf, top, cap), memory_order_relaxed);
     long expected = top;
     if (!atomic_compare_exchange_strong_explicit(
             &dq->top, &expected, top + 1,
@@ -256,12 +319,23 @@ static size_t ebr_retired_count[EBR_SLOT_COUNT];
 static TyMutex all_chans_lock;
 static struct TyChan* all_chans_head;
 
-#define CORO_STATE_COUNT 4
+/* Park protocol — the one rule every blocking path follows:
+ *
+ *   RUNNING -> PARKING    the coroutine, before anything can wake it
+ *   PARKING -> BLOCKED    its worker, once ctx_switch() has saved its context
+ *   PARKING -> RUNNABLE   a waker that got there first; it does NOT enqueue,
+ *                         the worker does, after the switch
+ *   BLOCKED -> RUNNABLE   a waker; the CAS winner enqueues
+ *
+ * So a coroutine is never on a run queue while a thread is still on its stack. */
+#define CORO_STATE_COUNT 5
 static const unsigned char k_coro_transition_allowed[CORO_STATE_COUNT][CORO_STATE_COUNT] = {
-    /* from RUNNABLE */ { 1, 1, 0, 0 },
-    /* from RUNNING  */ { 1, 0, 1, 1 },
-    /* from BLOCKED  */ { 1, 0, 1, 0 },
-    /* from DONE     */ { 0, 0, 0, 1 }
+    /*                 RUNNABLE RUNNING BLOCKED DONE PARKING */
+    /* from RUNNABLE */ { 1,      1,      0,     0,   0 },
+    /* from RUNNING  */ { 1,      0,      0,     1,   1 },
+    /* from BLOCKED  */ { 1,      0,      0,     0,   0 },
+    /* from DONE     */ { 0,      0,      0,     1,   0 },
+    /* from PARKING  */ { 1,      1,      1,     0,   0 }
 };
 static _Atomic(int) coro_invalid_logged[CORO_STATE_COUNT][CORO_STATE_COUNT];
 
@@ -436,6 +510,7 @@ static void ebr_force_reclaim_all(void) {
 
 TY_NO_ASAN
 static void coro_trampoline(uint32_t hi, uint32_t lo) {
+    ctx_entered(NULL);
     TY_DEBUG("[tramp] entered hi=%u lo=%u\n", hi, lo);
     uintptr_t ptr = ((uintptr_t)hi << 32) | (uintptr_t)lo;
     TY_DEBUG("[tramp] co=%p\n", (void*)ptr);
@@ -497,6 +572,7 @@ static TyCoro* coro_new(void (*fn)(void*, void*), void* arg) {
         coro_trampoline,
         (uint32_t)(ptr >> 32),
         (uint32_t)(ptr & 0xFFFFFFFFu));
+    ctx_san_init(&co->ctx, stack_bottom, CORO_STACK_SIZE);
 
     return co;
 }
@@ -543,62 +619,52 @@ static void coro_free(TyCoro* co) {
      * — not this one, which is why it manifested as a SIGSEGV in
      * worker_resume_coro() on a completely different coroutine being
      * stolen and resumed, well after this call had already returned. */
+    ctx_san_destroy(&co->ctx);
     ty_vm_free(co->stack_base, co->stack_total);
 }
 
 /* ── scheduling helpers ──────────────────────────────────────────────────── */
 
-/* Push a newly-spawned coroutine onto the current worker's deque. */
-static void sched_enqueue(TyCoro* co) {
-    coro_state_store(co, CORO_RUNNABLE, "spawn_enqueue");
-    if (atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire)) {
-        /* During shutdown all new work goes to worker0's drain loop. */
-        TY_DEBUG("[sched] enqueue(spawn/shutdown) coro=%p onto worker 0\n", (void*)co);
-        deque_push(&workers[0].deque, co);
-        return;
-    }
-    Worker* w = current_worker();
-    if (w) {
-        /* B4: push to local deque — work-stealing distributes it from there. */
-        TY_DEBUG("[sched] enqueue(spawn) coro=%p onto worker %d\n", (void*)co, w->id);
-        deque_push(&w->deque, co);
-    } else {
-        /* External/main-thread spawn: put on global queue so any worker picks it up. */
-        TY_DEBUG("[sched] enqueue(spawn/external) coro=%p onto global queue\n", (void*)co);
-        ty_mutex_lock(&global_queue.lock);
-        co->sched_next = NULL;
-        if (global_queue.tail) global_queue.tail->sched_next = co;
-        else                   global_queue.head = co;
-        global_queue.tail = co;
-        ty_mutex_unlock(&global_queue.lock);
-    }
+static void global_queue_push(TyCoro* co) {
+    ty_mutex_lock(&global_queue.lock);
+    co->sched_next = NULL;
+    if (global_queue.tail) global_queue.tail->sched_next = co;
+    else                   global_queue.head = co;
+    global_queue.tail = co;
+    ty_mutex_unlock(&global_queue.lock);
 }
 
-/* Wake a BLOCKED coroutine — always onto worker 0 so ty_sched_shutdown's
- * drive loop (which only processes worker 0) is guaranteed to see it,
- * regardless of which worker thread is executing the wakeup. */
+static TyCoro* global_queue_pop(void) {
+    ty_mutex_lock(&global_queue.lock);
+    TyCoro* co = global_queue.head;
+    if (co) {
+        global_queue.head = co->sched_next;
+        if (!global_queue.head) global_queue.tail = NULL;
+    }
+    ty_mutex_unlock(&global_queue.lock);
+    return co;
+}
+
+/* A Chase-Lev deque has one producer, its owner, so only ever push onto the
+ * calling worker's own deque. Threads that are not workers use the global queue. */
+static void sched_push(TyCoro* co) {
+    Worker* w = current_worker();
+    TY_DEBUG("[sched] enqueue coro=%p worker=%d\n", (void*)co, w ? w->id : -1);
+    if (w) deque_push(&w->deque, co);
+    else   global_queue_push(co);
+}
+
+/* Wake a parked coroutine. See the park protocol at k_coro_transition_allowed. */
 void sched_enqueue_wake(TyCoro* co) {
-    /* Only wake truly BLOCKED coroutines; avoid enqueueing RUNNING/DONE. */
+    TY_CHAOS_POINT();
+    if (coro_state_cas(co, CORO_PARKING, CORO_RUNNABLE, "wake_early")) {
+        atomic_fetch_add_explicit(&dbg_woken, 1, memory_order_relaxed);
+        return; /* still on its stack: its worker enqueues it after the switch */
+    }
     if (!coro_state_cas(co, CORO_BLOCKED, CORO_RUNNABLE, "wake_enqueue"))
         return;
     atomic_fetch_add_explicit(&dbg_woken, 1, memory_order_relaxed);
-
-    /* Chase-Lev deque has one producer: its owning worker. A poll worker may
-     * wake a coroutine owned by another worker, so push onto poll worker's
-     * own deque. External callers use global_queue below. */
-    Worker* w = current_worker();
-    if (w) {
-        TY_DEBUG("[sched] enqueue(wake) coro=%p onto worker %d\n", (void*)co, w->id);
-        deque_push(&w->deque, co);
-    } else {
-        TY_DEBUG("[sched] enqueue(wake/external) coro=%p onto global queue\n", (void*)co);
-        ty_mutex_lock(&global_queue.lock);
-        co->sched_next = NULL;
-        if (global_queue.tail) global_queue.tail->sched_next = co;
-        else global_queue.head = co;
-        global_queue.tail = co;
-        ty_mutex_unlock(&global_queue.lock);
-    }
+    sched_push(co);
 }
 
 /* We build a steal sequence that checks "nearby" workers first (adjacent IDs
@@ -607,21 +673,23 @@ void sched_enqueue_wake(TyCoro* co) {
  * local pop and any stealing so that externally-queued work is visible
  * quickly without being hidden behind a full steal scan. */
 static TyCoro* sched_next_coro(Worker* w) {
+    TyCoro* co;
+
+    /* 0. Every 64th pick, poll IO and serve the global queue first, so a busy
+     *    local deque or a yield loop cannot starve either. */
+    if ((++w->sched_tick & 63u) == 0) {
+        (void)ty_io_poll();
+        co = global_queue_pop();
+        if (co) return co;
+    }
+
     /* 1. Own deque — cheapest, no contention. */
-    TyCoro* co = (TyCoro*)deque_pop(&w->deque);
+    co = (TyCoro*)deque_pop(&w->deque);
     if (co) return co;
 
-    /* 2. Global queue — catches external spawns and overflow from busy workers. */
-    ty_mutex_lock(&global_queue.lock);
-    if (global_queue.head) {
-        co = global_queue.head;
-        global_queue.head = co->sched_next;
-        if (!global_queue.head) global_queue.tail = NULL;
-        ty_mutex_unlock(&global_queue.lock);
-        TY_DEBUG("[sched] steal:global_queue worker=%d coro=%p\n", w->id, (void*)co);
-        return co;
-    }
-    ty_mutex_unlock(&global_queue.lock);
+    /* 2. Global queue — yielded coroutines and external spawns. */
+    co = global_queue_pop();
+    if (co) return co;
 
     /* 3. Topology-aware stealing: try the two nearest neighbours first
      *    (IDs wrap around), then fall back to random victims.
@@ -717,11 +785,6 @@ void ty_safepoint(void) {
 
 /* ── worker run / loop ───────────────────────────────────────────────────── */
 
-static char* coro_stack_bottom(TyCoro* co) {
-    size_t coro_size = (sizeof(TyCoro) + GUARD_PAGE_SIZE - 1) & ~(size_t)(GUARD_PAGE_SIZE - 1);
-    return co->stack_base + coro_size + GUARD_PAGE_SIZE;
-}
-
 TY_NO_ASAN
 static void worker_resume_coro(Worker* w, TyCoro* co) {
     w->current = co;
@@ -732,15 +795,26 @@ static void worker_resume_coro(Worker* w, TyCoro* co) {
     worker_preempt_tick_seen[w->id] =
         atomic_load_explicit(&preempt_global_tick, memory_order_relaxed);
 
-#ifdef TY_ASAN
-    __sanitizer_start_switch_fiber(NULL, coro_stack_bottom(co), CORO_STACK_SIZE);
-#endif
+    ctx_switch(&w->sched_ctx, &co->ctx, 0);
 
-    ty_ctx_swap(&w->sched_ctx, &co->ctx);
+    w->current = NULL;
+    atomic_store_explicit(&w->in_coro, 0, memory_order_release);
+    if (co->fn == NULL) {
+        coro_free(co);
+        return;
+    }
 
-#ifdef TY_ASAN
-    __sanitizer_finish_switch_fiber(NULL, NULL, NULL);
-#endif
+    /* co's context is saved, so other threads may have it now. Once either
+     * branch below publishes it, another worker can resume and even free it:
+     * do not touch co after this block. */
+    CoroState seen = CORO_PARKING;
+    if (!atomic_compare_exchange_strong_explicit(&co->state, &seen, CORO_BLOCKED,
+            memory_order_acq_rel, memory_order_acquire)) {
+        /* Yielded, or woken before it finished parking. Global queue, not our
+         * own deque: that is LIFO and would hand a yielder straight back. */
+        if (seen == CORO_RUNNABLE) global_queue_push(co);
+        else coro_report_invalid_transition(co, seen, CORO_BLOCKED, "park", w);
+    }
 
     /* If the coroutine we just ran parked itself via
      * ty_io_park_coro_deferred(), its (be, op) is waiting for us here.
@@ -778,27 +852,13 @@ static void worker_resume_coro(Worker* w, TyCoro* co) {
             ty_io_wake_coro(op->coro, (int64_t)rc);
         }
     }
-
-    w->current = NULL;
-    atomic_store_explicit(&w->in_coro, 0, memory_order_release);
-    if (co->fn == NULL) {
-        coro_free(co);
-        return;
-    }
-
-    if (atomic_load_explicit(&co->state, memory_order_acquire) == CORO_DONE) {
-        TY_DEBUG("[sched] BUG: coro=%p reached CORO_DONE without fn=NULL sentinel\n", (void*)co);
-#ifdef TY_DEBUG_ENABLED
-        assert(!"coroutine terminal path missing fn=NULL sentinel");
-#endif
-    }
 }
 
 /* Each worker's scheduler loop runs on its own scheduler stack. */
 static void worker_sched_loop(uint32_t hi, uint32_t lo) {
     uintptr_t ptr = ((uintptr_t)hi << 32) | (uintptr_t)lo;
     Worker* w = (Worker*)ptr;
-    int seen_shutdown = 0;
+    ctx_entered(&worker_host_ctx[w->id]);
     atomic_store_explicit(&w->last_phase, WORKER_PHASE_LOOP, memory_order_release);
     TY_DEBUG("[sched] worker:loop_start id=%d\n", w->id);
 
@@ -809,37 +869,43 @@ static void worker_sched_loop(uint32_t hi, uint32_t lo) {
             deque_size_snapshot(&w->deque),
             memory_order_release);
 
-        TyCoro* co = (TyCoro*)deque_pop(&w->deque);
+        /* On shutdown, finish our own deque and leave the rest to worker 0. */
+        int down = atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire);
+        TyCoro* co = down ? (TyCoro*)deque_pop(&w->deque) : sched_next_coro(w);
         if (co) {
             worker_resume_coro(w, co);
             continue;
         }
-
-        if (atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire)) {
-            if (!seen_shutdown) {
-                seen_shutdown = 1;
-                atomic_store_explicit(&w->last_phase, WORKER_PHASE_SEEN_SHUTDOWN, memory_order_release);
-                TY_DEBUG("[sched] worker:seen_shutdown id=%d local=%ld in_coro=%d\n",
-                    w->id,
-                    atomic_load_explicit(&w->local_deque_size_snapshot, memory_order_relaxed),
-                    atomic_load_explicit(&w->in_coro, memory_order_relaxed));
-            }
+        if (down) {
+            atomic_store_explicit(&w->last_phase, WORKER_PHASE_SEEN_SHUTDOWN, memory_order_release);
+            TY_DEBUG("[sched] worker:seen_shutdown id=%d\n", w->id);
             break;
         }
-
-        co = sched_next_coro(w);
-        if (!co) {
-            (void)ty_io_poll();
-            ty_sleep_ns(1000000);
-            continue;
-        }
-        worker_resume_coro(w, co);
+        (void)ty_io_poll();
+        ty_sleep_ns(1000000);
     }
 
     atomic_store_explicit(&w->last_phase, WORKER_PHASE_EXIT_LOOP, memory_order_release);
     TY_DEBUG("[sched] worker:exit_loop id=%d\n", w->id);
     atomic_store_explicit(&w->running, 0, memory_order_release);
-    ty_ctx_swap(&w->sched_ctx, &worker_host_ctx[w->id]);
+    ctx_switch(&w->sched_ctx, &worker_host_ctx[w->id], 1);
+}
+
+/* Run `loop` for worker w on a dedicated scheduler stack until it switches back. */
+static void run_on_sched_stack(Worker* w, void (*loop)(uint32_t, uint32_t)) {
+    size_t size = 64 * 1024;
+    char* stack = (char*)ty_vm_alloc(size);
+    if (!stack) sched_abort("run_on_sched_stack: alloc failed");
+    uintptr_t wptr = (uintptr_t)w;
+    ty_ctx_init(&w->sched_ctx, stack, size, loop,
+        (uint32_t)(wptr >> 32), (uint32_t)(wptr & 0xFFFFFFFFu));
+    ctx_san_init(&w->sched_ctx, stack, size);
+#ifdef TY_TSAN
+    worker_host_ctx[w->id].tsan_fiber = __tsan_get_current_fiber();
+#endif
+    ctx_switch(&worker_host_ctx[w->id], &w->sched_ctx, 0);
+    ctx_san_destroy(&w->sched_ctx);
+    ty_vm_free(stack, size);
 }
 
 static void* worker_thread(void* arg) {
@@ -848,28 +914,20 @@ static void* worker_thread(void* arg) {
     atomic_store_explicit(&w->last_phase, WORKER_PHASE_START, memory_order_release);
     TY_DEBUG("[sched] worker:start id=%d\n", w->id);
 
-    size_t sched_stack_size = 64 * 1024;
-    char* sched_stack = (char*)ty_vm_alloc(sched_stack_size);
-    if (!sched_stack) sched_abort("worker_thread: sched stack alloc failed");
-    uintptr_t wptr = (uintptr_t)w;
-    ty_ctx_init(&w->sched_ctx, sched_stack, sched_stack_size,
-        worker_sched_loop,
-        (uint32_t)(wptr >> 32), (uint32_t)(wptr & 0xFFFFFFFFu));
-
 #ifdef TY_WINDOWS
     ty_ctx_init_sched(&worker_host_ctx[w->id]);
 #endif
 
-    ty_ctx_swap(&worker_host_ctx[w->id], &w->sched_ctx);
+    run_on_sched_stack(w, worker_sched_loop);
     atomic_store_explicit(&w->last_phase, WORKER_PHASE_RETURN_HOST, memory_order_release);
     TY_DEBUG("[sched] worker:return_host id=%d\n", w->id);
-    ty_vm_free(sched_stack, sched_stack_size);
     return NULL;
 }
 
 static void shutdown_sched_loop(uint32_t hi, uint32_t lo) {
     uintptr_t ptr = ((uintptr_t)hi << 32) | (uintptr_t)lo;
     Worker* w = (Worker*)ptr;
+    ctx_entered(&worker_host_ctx[w->id]);
     TY_DEBUG("[sched] shutdown:drain_loop_start worker=%d active=%d\n", w->id,
         atomic_load_explicit(&active_coros, memory_order_relaxed));
 
@@ -878,13 +936,7 @@ static void shutdown_sched_loop(uint32_t hi, uint32_t lo) {
             &w->local_deque_size_snapshot,
             deque_size_snapshot(&w->deque),
             memory_order_release);
-        TyCoro* co = (TyCoro*)deque_pop(&w->deque);
-        if (!co) {
-            for (int i = 1; i < num_workers; i++) {
-                co = (TyCoro*)deque_steal(&workers[i].deque);
-                if (co) break;
-            }
-        }
+        TyCoro* co = sched_next_coro(w);
         if (!co) {
             static uint64_t empty_spins = 0;
             empty_spins++;
@@ -910,14 +962,16 @@ static void shutdown_sched_loop(uint32_t hi, uint32_t lo) {
             atomic_load_explicit(&active_coros, memory_order_relaxed));
     }
 
+    /* EBR lists are reclaimed after the join: workers may still be using them. */
     TY_DEBUG("[sched] shutdown:drain_loop_done worker=%d\n", w->id);
-    ebr_force_reclaim_all();
-    ty_ctx_swap(&w->sched_ctx, &worker_host_ctx[w->id]);
+    ctx_switch(&w->sched_ctx, &worker_host_ctx[w->id], 1);
 }
 
 static void run_sched_loop(uint32_t hi, uint32_t lo) {
     uintptr_t ptr = ((uintptr_t)hi << 32) | (uintptr_t)lo;
     Worker* w = (Worker*)ptr;
+
+    ctx_entered(&worker_host_ctx[w->id]);
 
     while (atomic_load_explicit(&active_coros, memory_order_acquire) > 0) {
         atomic_store_explicit(
@@ -925,13 +979,7 @@ static void run_sched_loop(uint32_t hi, uint32_t lo) {
             deque_size_snapshot(&w->deque),
             memory_order_release);
 
-        TyCoro* co = (TyCoro*)deque_pop(&w->deque);
-        if (!co) {
-            for (int i = 1; i < num_workers; i++) {
-                co = (TyCoro*)deque_steal(&workers[i].deque);
-                if (co) break;
-            }
-        }
+        TyCoro* co = sched_next_coro(w);
         if (!co) {
             /* Poll IO backend — critical for Windows IOCP where accept events
              * are per-worker and only checked via ty_io_poll(). Without this,
@@ -945,21 +993,11 @@ static void run_sched_loop(uint32_t hi, uint32_t lo) {
         worker_resume_coro(w, co);
     }
 
-    ty_ctx_swap(&w->sched_ctx, &worker_host_ctx[w->id]);
+    ctx_switch(&w->sched_ctx, &worker_host_ctx[w->id], 1);
 }
 
 void ty_sched_run(void) {
-    Worker* self = &workers[0];
-
-    size_t sched_stack_size = 64 * 1024;
-    char* sched_stack = (char*)ty_vm_alloc(sched_stack_size);
-    if (!sched_stack) sched_abort("ty_sched_run: sched stack alloc failed");
-    uintptr_t wptr = (uintptr_t)self;
-    ty_ctx_init(&self->sched_ctx, sched_stack, sched_stack_size,
-        run_sched_loop,
-        (uint32_t)(wptr >> 32), (uint32_t)(wptr & 0xFFFFFFFFu));
-    ty_ctx_swap(&worker_host_ctx[self->id], &self->sched_ctx);
-    ty_vm_free(sched_stack, sched_stack_size);
+    run_on_sched_stack(&workers[0], run_sched_loop);
 }
 
 static void close_all_channels_for_shutdown(void) {
@@ -970,7 +1008,6 @@ static void close_all_channels_for_shutdown(void) {
 }
 
 void ty_sched_shutdown(void) {
-    Worker* self = &workers[0];
     TY_DEBUG("[sched] shutdown:start active=%d\n",
         atomic_load_explicit(&active_coros, memory_order_relaxed));
     atomic_store_explicit(&sched_shutdown_flag, 1, memory_order_release);
@@ -978,14 +1015,7 @@ void ty_sched_shutdown(void) {
     TY_DEBUG("[sched] shutdown:enter_drain active=%d\n",
         atomic_load_explicit(&active_coros, memory_order_relaxed));
 
-    size_t sched_stack_size = 64 * 1024;
-    char* sched_stack = (char*)ty_vm_alloc(sched_stack_size);
-    if (!sched_stack) sched_abort("ty_sched_shutdown: sched stack alloc failed");
-    uintptr_t wptr = (uintptr_t)self;
-    ty_ctx_init(&self->sched_ctx, sched_stack, sched_stack_size,
-        shutdown_sched_loop,
-        (uint32_t)(wptr >> 32), (uint32_t)(wptr & 0xFFFFFFFFu));
-    ty_ctx_swap(&worker_host_ctx[self->id], &self->sched_ctx);
+    run_on_sched_stack(&workers[0], shutdown_sched_loop);
 
     TY_DEBUG("[sched] shutdown:join_workers\n");
     for (int i = 1; i < num_workers; i++)
@@ -1011,7 +1041,6 @@ void ty_sched_shutdown(void) {
         ty_fdset_destroy(&workers[i].fd_set);
     }
 
-    ty_vm_free(sched_stack, sched_stack_size);
     ebr_force_reclaim_all();
     ty_preempt_stop();
     TY_DEBUG("[sched] shutdown:done active=%d spawned=%ld freed=%ld blocked=%ld woken=%ld deque_retired=%ld deque_reclaimed=%ld ebr_epoch_advance=%ld\n",
@@ -1048,6 +1077,8 @@ void ty_sched_init(void) {
     all_chans_head = NULL;
 
     num_workers = ty_cpu_count();
+    const char* env_workers = getenv("TY_WORKERS"); /* like GOMAXPROCS */
+    if (env_workers) num_workers = atoi(env_workers);
     if (num_workers > MAX_WORKERS) num_workers = MAX_WORKERS;
     if (num_workers < 1) num_workers = 1;
 
@@ -1086,9 +1117,6 @@ void ty_sched_init(void) {
         ty_fdset_init(&workers[i].fd_set);
         worker_preempt_budget[i]   = PREEMPT_BUDGET;
         worker_preempt_tick_seen[i] = 0;
-        workers[i].io_backend = NULL; /* will be initialized lazily */
-        if (!ty_thread_create(&workers[i].thread, worker_thread, &workers[i]))
-            sched_abort("ty_sched_init: thread_create failed");
     }
 
     tl_worker = &workers[0];
@@ -1112,6 +1140,11 @@ void ty_sched_init(void) {
 #ifdef TY_WINDOWS
     ty_ctx_init_sched(&worker_host_ctx[0]);
 #endif
+
+    /* Last: a worker reads its peers' deques and its backend immediately. */
+    for (int i = 1; i < num_workers; i++)
+        if (!ty_thread_create(&workers[i].thread, worker_thread, &workers[i]))
+            sched_abort("ty_sched_init: thread_create failed");
 }
 
 TyCoro* ty_spawn_closure(SlabArena* parent_arena,
@@ -1140,7 +1173,7 @@ TyCoro* ty_spawn_closure(SlabArena* parent_arena,
     atomic_fetch_add_explicit(&active_coros, 1, memory_order_relaxed);
     TY_DEBUG("[sched] spawn coro=%p active=%d\n", (void*)co,
         atomic_load_explicit(&active_coros, memory_order_relaxed));
-    sched_enqueue(co);
+    sched_push(co);
     return co;
 }
 
@@ -1151,7 +1184,7 @@ TyCoro* ty_spawn(SlabArena* arena, void (*fn)(void*, void*), void* arg) {
     atomic_fetch_add_explicit(&active_coros, 1, memory_order_relaxed);
     TY_DEBUG("[sched] spawn coro=%p active=%d\n", (void*)co,
         atomic_load_explicit(&active_coros, memory_order_relaxed));
-    sched_enqueue(co);
+    sched_push(co);
     return co;
 }
 
@@ -1164,9 +1197,8 @@ void ty_yield(void) {
         return;
     }
     TyCoro* co = w->current;
-    if (coro_state_cas(co, CORO_RUNNING, CORO_RUNNABLE, "yield"))
-        deque_push(&w->deque, co);
-    ty_ctx_swap(&co->ctx, &w->sched_ctx);
+    coro_state_store(co, CORO_RUNNABLE, "yield"); /* enqueued by worker_resume_coro */
+    ctx_switch(&co->ctx, &w->sched_ctx, 0);
 }
 
 static void coro_lock(TyCoro* co) {
@@ -1195,26 +1227,26 @@ void ty_await(SlabArena* arena, TyCoro* target) {
     }
     me->waiter_next = atomic_load_explicit(&target->waiters, memory_order_relaxed);
     atomic_store_explicit(&target->waiters, me, memory_order_relaxed);
-    coro_state_store(me, CORO_BLOCKED, "await_block");
+    coro_state_store(me, CORO_PARKING, "await_park");
     atomic_fetch_add_explicit(&dbg_blocked, 1, memory_order_relaxed);
     coro_unlock(target);
 
-    ty_ctx_swap(&me->ctx, &w->sched_ctx);
+    ctx_switch(&me->ctx, &w->sched_ctx, 0);
 }
 
 void ty_coro_set_blocked(void) {
     Worker* w = current_worker();
     TyCoro* me = w ? w->current : NULL;
     if (!me) return;
-    coro_state_store(me, CORO_BLOCKED, "io_pre_submit");
+    coro_state_store(me, CORO_PARKING, "io_pre_submit");
 }
 
 /* Undo counterpart to ty_coro_set_blocked(), for callers that
- * pre-emptively mark BLOCKED before a submit call that can then fail.
+ * pre-emptively mark PARKING before a submit call that can then fail.
  * If submit fails, nothing was queued with the kernel/backend, so
  * nothing will ever wake this coroutine back up — it must go back to
  * RUNNING (matching its actual state — still executing, right here)
- * rather than park into a BLOCKED state with no rescuer. */
+ * rather than park with no rescuer. */
 void ty_coro_set_running(void) {
     Worker* w = current_worker();
     TyCoro* me = w ? w->current : NULL;
@@ -1296,7 +1328,7 @@ void ty_coro_exit(void) {
     }
 
     co->fn = NULL; /* sentinel for coro_free in worker_resume_coro */
-    ty_ctx_swap(&co->ctx, &w->sched_ctx);
+    ctx_switch(&co->ctx, &w->sched_ctx, 1);
     TY_TRAP(); /* unreachable */
 }
 
@@ -1320,6 +1352,7 @@ struct TyChan* ty_chan_new(size_t elem_size, size_t cap) {
     ch->cap = cap;
     ch->len = ch->head = ch->tail = 0;
     ch->send_q = ch->recv_q = NULL;
+    ch->send_tail = ch->recv_tail = NULL;
     ch->closed = 0;
     ch->all_next = NULL;
     ch->buf = NULL;
@@ -1336,45 +1369,32 @@ struct TyChan* ty_chan_new(size_t elem_size, size_t cap) {
     return ch;
 }
 
-static void chan_park(struct TyChan* ch, WaitNode** queue, void* elem, TyMutex* lock) {
+/* Park the current coroutine at the back of `queue`. Called with ch->lock held;
+ * releases it. Returns 1 if a peer completed the transfer, 0 if closed. */
+static int chan_park(struct TyChan* ch, WaitNode** queue, WaitNode** tail, void* elem) {
     Worker* w = current_worker();
     TyCoro* me = w ? w->current : NULL;
-    if (!me) {
-        char buf[64];
-        int worker_id = w ? w->id : -1;
-        snprintf(buf, sizeof(buf), "chan_park: not in a coroutine (worker %d)", worker_id);
-        sched_abort(buf);
-    }
+    if (!me) sched_abort("chan_park: not in a coroutine");
 
-    // /* During shutdown, never park: shutdown drain loop must finish. */
-    // if (atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire)) {
-    //     ty_mutex_unlock(lock);
-    //     ty_coro_exit();
-    // }
-
-    WaitNode* node = (WaitNode*)ty_vm_alloc(sizeof(WaitNode));
-    if (!node) sched_abort("chan_park: alloc WaitNode failed");
-    node->coro = me;
-    node->elem = elem;
-    node->next = *queue;
-    *queue = node;
-
-    coro_state_store(me, CORO_BLOCKED, "chan_park");
-    atomic_fetch_add_explicit(&dbg_blocked, 1, memory_order_relaxed);
-    TY_DEBUG("[chan] park coro=%p on %s active=%d\n", (void*)me,
-        queue == &ch->recv_q ? "recv_q" : "send_q",
-        atomic_load_explicit(&active_coros, memory_order_relaxed));
-    ty_mutex_unlock(lock);
-
-    /* During shutdown, do not park. This ensures the drain loop can finish
-     * even if coroutines attempt to re-park after being woken by chan_close. */
+    /* During shutdown nobody is left to wake us, so do not park. */
     if (atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire)) {
+        ty_mutex_unlock(&ch->lock);
         ty_coro_exit();
     }
 
-    ty_ctx_swap(&me->ctx, &w->sched_ctx);
-    /* Coroutine resumes here after wakeup — node has been consumed, free it */
-    ty_vm_free(node, sizeof(WaitNode));
+    /* On our own stack: it stays put while we are parked, and a waker never
+     * touches the node after waking us. */
+    WaitNode node = { me, elem, NULL, 0 };
+    if (*queue) (*tail)->next = &node;
+    else        *queue = &node;
+    *tail = &node;
+
+    coro_state_store(me, CORO_PARKING, "chan_park");
+    atomic_fetch_add_explicit(&dbg_blocked, 1, memory_order_relaxed);
+    ty_mutex_unlock(&ch->lock);
+
+    ctx_switch(&me->ctx, &w->sched_ctx, 0);
+    return node.ok;
 }
 
 void ty_chan_send(struct SlabArena* arena, struct TyChan* ch, void* elem) {
@@ -1395,6 +1415,7 @@ void ty_chan_send(struct SlabArena* arena, struct TyChan* ch, void* elem) {
         WaitNode* r = ch->recv_q;
         ch->recv_q = r->next;
         memcpy(r->elem, elem, ch->elem_size);
+        r->ok = 1;
         ty_mutex_unlock(&ch->lock);
         sched_enqueue_wake(r->coro);
         return;
@@ -1418,6 +1439,7 @@ void ty_chan_send(struct SlabArena* arena, struct TyChan* ch, void* elem) {
                 WaitNode* r = ch->recv_q;
                 ch->recv_q = r->next;
                 memcpy(r->elem, elem, ch->elem_size);
+                r->ok = 1;
                 ty_mutex_unlock(&ch->lock);
                 sched_enqueue_wake(r->coro);
                 return;
@@ -1433,7 +1455,7 @@ void ty_chan_send(struct SlabArena* arena, struct TyChan* ch, void* elem) {
             ty_sleep_ns(1000);
         }
     }
-    chan_park(ch, &ch->send_q, elem, &ch->lock);
+    (void)chan_park(ch, &ch->send_q, &ch->send_tail, elem);
 
     // /* If woken by close, do not silently treat send as successful. */
     // ty_mutex_lock(&ch->lock);
@@ -1528,15 +1550,10 @@ int ty_chan_recv(struct SlabArena* arena, struct TyChan* ch, void* out) {
         ty_mutex_unlock(&ch->lock);
         return -1; /* EOF */
     }
-    /* Park until a sender wakes us or the channel is closed.
-     * ty_chan_close zeroes r->elem before waking us, so *out is already
-     * zeroed on wakeup-by-close.  Re-check closed flag to return -1. */
-    chan_park(ch, &ch->recv_q, out, &ch->lock);
-
-    ty_mutex_lock(&ch->lock);
-    int closed = ch->closed;
-    ty_mutex_unlock(&ch->lock);
-    return closed ? -1 : 1;
+    /* Park until a sender hands us a value or the channel closes (which zeroes
+     * *out). Do not re-check ch->closed: the sender may have delivered our
+     * value and closed right after, and that value must not read as EOF. */
+    return chan_park(ch, &ch->recv_q, &ch->recv_tail, out) ? 1 : -1;
 }
 
 int ty_chan_try_recv(struct SlabArena* arena, struct TyChan* ch, void* out) {
@@ -1612,54 +1629,11 @@ void ty_coro_block_and_yield(void) {
             (int)atomic_load_explicit(&me->state, memory_order_relaxed),
             atomic_load_explicit(&active_coros, memory_order_relaxed));
     }
-    // Only set state if not already BLOCKED (pre-set by ty_coro_set_blocked).
-    // If an immediate IO completion already woke the coro, yield so the queued
-    // wake resumes it through the normal RUNNABLE -> RUNNING transition.
-    CoroState cur = atomic_load_explicit(&me->state, memory_order_acquire);
-    if (cur == CORO_RUNNABLE) {
-        ty_ctx_swap(&me->ctx, &w->sched_ctx);
-        return;
-    } else if (cur != CORO_BLOCKED) {
-        coro_state_store(me, CORO_BLOCKED, "io_block_and_yield");
-    }
-    // Confirm state is still BLOCKED right before swapping.
-    CoroState expected = CORO_BLOCKED;
-    if (!atomic_compare_exchange_strong_explicit(
-            &me->state, &expected, CORO_BLOCKED,
-            memory_order_acq_rel, memory_order_acquire)) {
-        if (expected == CORO_RUNNABLE) {
-            ty_ctx_swap(&me->ctx, &w->sched_ctx);
-        }
-        return; // wake flipped us to RUNNABLE between check and swap
-    }
-
+    /* IO callers already set PARKING, and may already have been woken. */
+    if (atomic_load_explicit(&me->state, memory_order_acquire) == CORO_RUNNING)
+        coro_state_store(me, CORO_PARKING, "block_and_yield");
     atomic_fetch_add_explicit(&dbg_blocked, 1, memory_order_relaxed);
-    ty_ctx_swap(&me->ctx, &w->sched_ctx);
-}
-
-void sched_enqueue_from_external(void* co) {
-    TyCoro* coro = (TyCoro*)co;
-    // if (!coro_state_cas(coro, CORO_BLOCKED, CORO_RUNNABLE, "external_enqueue"))
-    //     return;
-    /* IO completions are woken synchronously inside the polling worker's
-     * own poll() call (per-worker IOCP/kqueue/io_uring backends), so
-     * tl_worker is valid here and identifies the worker that owns this
-     * completion. Pushing onto that worker's own deque avoids piling
-     * every completion onto workers[0], which caused a thundering-herd
-     * wake pattern under high-concurrency IO bursts. Fall back to
-     * workers[0] only if called with no current worker (e.g. a true
-     * external thread, not expected once Phase 4 backends are in use). */
-    Worker* w = current_worker();
-    if (w) {
-        deque_push(&w->deque, coro);
-        return;
-    }
-    ty_mutex_lock(&global_queue.lock);
-    coro->sched_next = NULL;
-    if (global_queue.tail) global_queue.tail->sched_next = coro;
-    else global_queue.head = coro;
-    global_queue.tail = coro;
-    ty_mutex_unlock(&global_queue.lock);
+    ctx_switch(&me->ctx, &w->sched_ctx, 0);
 }
 
 void* ty_current_coro_raw(void) {

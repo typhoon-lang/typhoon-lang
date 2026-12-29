@@ -358,7 +358,11 @@ static int iocp_submit(TyIoBackend* base, const TyIoOp* op) {
 
 /* ── poll ─────────────────────────────────────────────────────────────────── */
 
-static int iocp_poll(TyIoBackend* base, TySchedWakeFn wake) {
+static void iocp_interrupt(TyIoBackend* base) {
+    PostQueuedCompletionStatus(((TyIocpBackend*)base)->iocp, 0, 0, NULL);
+}
+
+static int iocp_poll(TyIoBackend* base, TySchedWakeFn wake, int block) {
     TyIocpBackend* b = (TyIocpBackend*)base;
     if (!b || !b->iocp) return 0;
 
@@ -377,12 +381,15 @@ static int iocp_poll(TyIoBackend* base, TySchedWakeFn wake) {
     OVERLAPPED_ENTRY entries[MAX_DRAIN];
     ULONG n = 0;
     BOOL ok = GetQueuedCompletionStatusEx(
-        b->iocp, entries, MAX_DRAIN, &n, 0, FALSE);
+        b->iocp, entries, MAX_DRAIN, &n, block ? INFINITE : 0, FALSE);
 
     if (ok && n > 0) {
         for (ULONG i = 0; i < n; i++) {
             OVERLAPPED* ol = entries[i].lpOverlapped;
-            if (!ol) continue;
+            if (!ol) {
+                if (!block) iocp_interrupt(base); /* meant for the thread that blocks */
+                continue;
+            }
             DWORD transferred = entries[i].dwNumberOfBytesTransferred;
 
             IocpReqHeader* hdr = (IocpReqHeader*)ol;
@@ -496,7 +503,9 @@ TyIocpBackend* ty_iocp_backend_new(void) {
     }
     memset(b, 0, sizeof(*b));
 
-    b->iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    /* 64, as many as there can be workers: the port holds packets back while this
+     * many threads that took one are still running, and ours run coroutines. */
+    b->iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 64);
     if (b->iocp == NULL) {
         free(b);
         ty_mutex_unlock(&g_create_lock);
@@ -507,6 +516,7 @@ TyIocpBackend* ty_iocp_backend_new(void) {
     b->base.impl = b;
     b->base.submit = iocp_submit;
     b->base.poll = iocp_poll;
+    b->base.interrupt = iocp_interrupt;
     b->base.readiness_based = 0;
 
     g_backend = b;

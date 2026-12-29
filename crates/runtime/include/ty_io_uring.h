@@ -18,6 +18,7 @@ extern "C" {
 typedef struct TyUringBackend {
     TyIoBackend base;
     int ring_fd;
+    int wake_fd;                  /* eventfd: ends a blocking poll() */
     /* ring mappings — filled by ty_uring_backend_new */
     void* sq_ring;
     void* cq_ring;

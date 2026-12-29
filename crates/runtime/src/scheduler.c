@@ -577,12 +577,15 @@ static TyCoro* coro_new(void (*fn)(void*, void*), void* arg) {
     return co;
 }
 
+static void idle_wake_all(void);
+
 static void coro_free(TyCoro* co) {
     if (!co) return;
     /* Decrement here, not in ty_coro_exit — a coroutine blocked on a channel
      * is still alive (CORO_BLOCKED).  Decrementing at exit caused the shutdown
      * loop to see active_coros==0 while receivers were still parked. */
-    int after = atomic_fetch_sub_explicit(&active_coros, 1, memory_order_release) - 1;
+    int after = atomic_fetch_sub_explicit(&active_coros, 1, memory_order_seq_cst) - 1;
+    if (after == 0) idle_wake_all(); /* the main loop waits for this */
     TY_DEBUG("[sched] coro_free coro=%p active=%d\n", (void*)co, after);
     atomic_fetch_add_explicit(&dbg_freed, 1, memory_order_relaxed);
     TY_DEBUG("[sched] coro_free:free_arena coro=%p arena=%p\n", (void*)co, (void*)co->arena);
@@ -645,6 +648,168 @@ static TyCoro* global_queue_pop(void) {
     return co;
 }
 
+static long deque_size_snapshot(WSDeque* dq) {
+    long top = atomic_load_explicit(&dq->top, memory_order_seq_cst);
+    long bottom = atomic_load_explicit(&dq->bottom, memory_order_seq_cst);
+    long size = bottom - top;
+    return size > 0 ? size : 0;
+}
+
+/* ── idle workers ────────────────────────────────────────────────────────────
+ *
+ * A worker without work blocks until there is some: one of them, the poller, in
+ * the I/O backend, the others on a condition variable.
+ *
+ * No wake-up may be lost. A worker counts itself in `count`, then looks at every
+ * queue once more, then sleeps. Whoever adds work adds it, then looks at `count`.
+ * So one of the two sees the other. `seq` covers a worker that is between that
+ * last look and its sleep: when it changes, the worker does not sleep.
+ *
+ * At most one worker is woken at a time, as a searcher, and nobody else is woken
+ * while there is one. A searcher that finds work wakes the next (idle_leave); one
+ * that finds none stops searching before its own last look. So work added while
+ * it searched is seen either way. */
+static struct {
+    TyMutex lock;
+    TyCond cond;
+    TyIoBackend* be;         /* NULL: no backend, so there is no poller */
+    Worker* poller;
+    int sleepers, tokens;    /* waiting on cond; of those, told to wake up */
+    int interrupted;         /* the poller has been told to wake up */
+    _Atomic(int) count;      /* idle workers, asleep or about to be */
+    _Atomic(int) seq;
+    _Atomic(int) searching;
+    _Atomic(int) unpolled;   /* there is a backend, and no poller */
+} idle;
+
+static void idle_init(TyIoBackend* be) {
+    ty_mutex_init(&idle.lock);
+    ty_cond_init(&idle.cond);
+    idle.be = be;
+    idle.poller = NULL;
+    idle.sleepers = idle.tokens = idle.interrupted = 0;
+    atomic_init(&idle.count, 0);
+    atomic_init(&idle.seq, 0);
+    atomic_init(&idle.searching, 0);
+    atomic_init(&idle.unpolled, be != NULL);
+}
+
+/* Call with idle.lock held, and `searching` already raised for the poller. */
+static void idle_interrupt_poller(void) {
+    idle.interrupted = 1;
+    idle.be->interrupt(idle.be);
+}
+
+static void idle_wake_one(void) {
+    int none = 0;
+    if (!atomic_compare_exchange_strong_explicit(&idle.searching, &none, 1,
+            memory_order_seq_cst, memory_order_relaxed)) return;
+    ty_mutex_lock(&idle.lock);
+    if (idle.tokens < idle.sleepers) {
+        idle.tokens++;
+        ty_cond_signal(&idle.cond);
+    } else if (idle.poller && idle.poller != current_worker() && !idle.interrupted) {
+        idle_interrupt_poller();
+    } else {
+        /* Nobody is asleep. Lower `searching` first: see `seq` above. */
+        atomic_fetch_sub_explicit(&idle.searching, 1, memory_order_seq_cst);
+        atomic_fetch_add_explicit(&idle.seq, 1, memory_order_seq_cst);
+    }
+    ty_mutex_unlock(&idle.lock);
+}
+
+/* For what every idle worker must notice: shutdown, and the last coroutine. */
+static void idle_wake_all(void) {
+    ty_mutex_lock(&idle.lock);
+    /* `seq`, not tokens: a worker that wakes and sleeps again would take the
+     * token of one that has not run yet. */
+    atomic_fetch_add_explicit(&idle.seq, 1, memory_order_seq_cst);
+    ty_cond_broadcast(&idle.cond);
+    if (idle.poller && !idle.interrupted) {
+        atomic_fetch_add_explicit(&idle.searching, 1, memory_order_seq_cst);
+        idle_interrupt_poller();
+    }
+    ty_mutex_unlock(&idle.lock);
+}
+
+/* Call after adding work. */
+static void idle_notify(void) {
+    atomic_thread_fence(memory_order_seq_cst);
+    TY_CHAOS_POINT();
+    if (atomic_load_explicit(&idle.count, memory_order_seq_cst) > 0 &&
+        atomic_load_explicit(&idle.searching, memory_order_seq_cst) == 0)
+        idle_wake_one();
+}
+
+static int global_queue_has_work(void) {
+    ty_mutex_lock(&global_queue.lock);
+    int some = global_queue.head != NULL;
+    ty_mutex_unlock(&global_queue.lock);
+    return some;
+}
+
+static int any_queue_has_work(void) {
+    for (int i = 0; i < num_workers; i++)
+        if (deque_size_snapshot(&workers[i].deque) > 0) return 1;
+    return global_queue_has_work();
+}
+
+static int idle_stop_searching(Worker* w) {
+    if (!w->searching) return 0;
+    w->searching = 0;
+    atomic_fetch_sub_explicit(&idle.searching, 1, memory_order_seq_cst);
+    atomic_thread_fence(memory_order_seq_cst);
+    return 1;
+}
+
+/* Call when w has taken work: if it leaves some behind, or nobody waits for I/O
+ * now, that is for an idle worker. */
+static void idle_leave(Worker* w) {
+    int searched = idle_stop_searching(w);
+    if (atomic_load_explicit(&idle.count, memory_order_seq_cst) == 0 ||
+        atomic_load_explicit(&idle.searching, memory_order_seq_cst) > 0) return;
+    if (atomic_load_explicit(&idle.unpolled, memory_order_relaxed) ||
+        (searched ? any_queue_has_work()
+                  : deque_size_snapshot(&w->deque) > 0 || global_queue_has_work()))
+        idle_wake_one();
+}
+
+/* Block until there may be work, or `*stop` is `stop_at`. */
+static void idle_wait(Worker* w, _Atomic(int)* stop, int stop_at) {
+    idle_stop_searching(w);
+    atomic_fetch_add_explicit(&idle.count, 1, memory_order_seq_cst);
+    int seq = atomic_load_explicit(&idle.seq, memory_order_seq_cst);
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit(stop, memory_order_seq_cst) != stop_at && !any_queue_has_work()) {
+        TY_CHAOS_POINT();
+        ty_mutex_lock(&idle.lock);
+        if (atomic_load_explicit(&idle.seq, memory_order_seq_cst) != seq) {
+            /* something happened meanwhile: look again */
+        } else if (idle.be && !idle.poller) {
+            idle.poller = w;
+            atomic_store_explicit(&idle.unpolled, 0, memory_order_relaxed);
+            ty_mutex_unlock(&idle.lock);
+            idle.be->poll(idle.be, ty_io_wake_coro, 1);
+            ty_mutex_lock(&idle.lock);
+            idle.poller = NULL;
+            atomic_store_explicit(&idle.unpolled, 1, memory_order_relaxed);
+            w->searching = idle.interrupted;
+            idle.interrupted = 0;
+        } else {
+            idle.sleepers++;
+            while (idle.tokens == 0 && atomic_load_explicit(&idle.seq, memory_order_seq_cst) == seq)
+                ty_cond_wait(&idle.cond, &idle.lock);
+            idle.sleepers--;
+            if (idle.tokens > 0) {
+                idle.tokens--;
+                w->searching = 1;
+            }
+        }
+        ty_mutex_unlock(&idle.lock);
+    }
+    atomic_fetch_sub_explicit(&idle.count, 1, memory_order_seq_cst);
+}
+
 /* A Chase-Lev deque has one producer, its owner, so only ever push onto the
  * calling worker's own deque. Threads that are not workers use the global queue. */
 static void sched_push(TyCoro* co) {
@@ -652,6 +817,7 @@ static void sched_push(TyCoro* co) {
     TY_DEBUG("[sched] enqueue coro=%p worker=%d\n", (void*)co, w ? w->id : -1);
     if (w) deque_push(&w->deque, co);
     else   global_queue_push(co);
+    idle_notify();
 }
 
 /* Wake a parked coroutine. See the park protocol at k_coro_transition_allowed. */
@@ -733,13 +899,6 @@ static TyCoro* sched_next_coro(Worker* w) {
     return NULL;
 }
 
-static long deque_size_snapshot(WSDeque* dq) {
-    long top = atomic_load_explicit(&dq->top, memory_order_acquire);
-    long bottom = atomic_load_explicit(&dq->bottom, memory_order_acquire);
-    long size = bottom - top;
-    return size > 0 ? size : 0;
-}
-
 /* ── preemption ──────────────────────────────────────────────────────────── */
 
 /* preempt_tick now advances a global epoch rather than broadcasting a
@@ -787,6 +946,7 @@ void ty_safepoint(void) {
 
 TY_NO_ASAN
 static void worker_resume_coro(Worker* w, TyCoro* co) {
+    idle_leave(w);
     w->current = co;
     atomic_store_explicit(&w->in_coro, 1, memory_order_release);
     coro_state_store(co, CORO_RUNNING, "resume");
@@ -812,7 +972,7 @@ static void worker_resume_coro(Worker* w, TyCoro* co) {
             memory_order_acq_rel, memory_order_acquire)) {
         /* Yielded, or woken before it finished parking. Global queue, not our
          * own deque: that is LIFO and would hand a yielder straight back. */
-        if (seen == CORO_RUNNABLE) global_queue_push(co);
+        if (seen == CORO_RUNNABLE) global_queue_push(co); /* idle_leave() tells the others */
         else coro_report_invalid_transition(co, seen, CORO_BLOCKED, "park", w);
     }
 
@@ -875,9 +1035,10 @@ static void worker_sched_loop(uint32_t hi, uint32_t lo) {
             TY_DEBUG("[sched] worker:seen_shutdown id=%d\n", w->id);
             break;
         }
-        (void)ty_io_poll();
-        ty_sleep_ns(1000000);
+        idle_wait(w, &sched_shutdown_flag, 1);
     }
+    idle_stop_searching(w);
+    idle_wake_all(); /* what we left in the global queue is for worker 0 */
 
     atomic_store_explicit(&w->last_phase, WORKER_PHASE_EXIT_LOOP, memory_order_release);
     TY_DEBUG("[sched] worker:exit_loop id=%d\n", w->id);
@@ -932,16 +1093,7 @@ static void shutdown_sched_loop(uint32_t hi, uint32_t lo) {
             memory_order_release);
         TyCoro* co = sched_next_coro(w);
         if (!co) {
-            static uint64_t empty_spins = 0;
-            empty_spins++;
-            if ((empty_spins & ((1u << 14) - 1)) == 0) {
-                TY_DEBUG("[sched] shutdown:drain_empty spin=%llu active=%d w0_deque=%ld\n",
-                    (unsigned long long)empty_spins,
-                    atomic_load_explicit(&active_coros, memory_order_relaxed),
-                    (long)atomic_load_explicit(&w->local_deque_size_snapshot, memory_order_relaxed));
-            }
-            (void)ty_io_poll();
-            ty_sleep_ns(10000);
+            idle_wait(w, &active_coros, 0);
             continue;
         }
 
@@ -975,12 +1127,7 @@ static void run_sched_loop(uint32_t hi, uint32_t lo) {
 
         TyCoro* co = sched_next_coro(w);
         if (!co) {
-            /* Poll IO backend — critical for Windows IOCP where accept events
-             * are per-worker and only checked via ty_io_poll(). Without this,
-             * parked accept coroutines on worker 0 never get woken because
-             * run_sched_loop previously skipped ty_io_poll() entirely. */
-            (void)ty_io_poll();
-            ty_sleep_ns(10000);
+            idle_wait(w, &active_coros, 0);
             continue;
         }
 
@@ -1004,7 +1151,8 @@ static void close_all_channels_for_shutdown(void) {
 void ty_sched_shutdown(void) {
     TY_DEBUG("[sched] shutdown:start active=%d\n",
         atomic_load_explicit(&active_coros, memory_order_relaxed));
-    atomic_store_explicit(&sched_shutdown_flag, 1, memory_order_release);
+    atomic_store_explicit(&sched_shutdown_flag, 1, memory_order_seq_cst);
+    idle_wake_all();
     close_all_channels_for_shutdown();
     TY_DEBUG("[sched] shutdown:enter_drain active=%d\n",
         atomic_load_explicit(&active_coros, memory_order_relaxed));
@@ -1094,6 +1242,7 @@ void ty_sched_init(void) {
     atomic_init(&workers[0].in_coro, 0);
     atomic_init(&workers[0].local_deque_size_snapshot, 0);
     workers[0].current = NULL;
+    workers[0].searching = 0;
     ty_fdset_init(&workers[0].fd_set);
     worker_preempt_budget[0]   = PREEMPT_BUDGET;
     worker_preempt_tick_seen[0] = 0;
@@ -1108,6 +1257,7 @@ void ty_sched_init(void) {
         atomic_init(&workers[i].in_coro, 0);
         atomic_init(&workers[i].local_deque_size_snapshot, 0);
         workers[i].current = NULL;
+        workers[i].searching = 0;
         ty_fdset_init(&workers[i].fd_set);
         worker_preempt_budget[i]   = PREEMPT_BUDGET;
         worker_preempt_tick_seen[i] = 0;
@@ -1134,6 +1284,8 @@ void ty_sched_init(void) {
 #ifdef TY_WINDOWS
     ty_ctx_init_sched(&worker_host_ctx[0]);
 #endif
+
+    idle_init(workers[0].io_backend);
 
     /* Last: a worker reads its peers' deques and its backend immediately. */
     for (int i = 1; i < num_workers; i++)

@@ -148,6 +148,11 @@ typedef pthread_mutex_t TyMutex;
 static inline void ty_mutex_init(TyMutex* m) { pthread_mutex_init(m, NULL); }
 static inline void ty_mutex_lock(TyMutex* m) { pthread_mutex_lock(m); }
 static inline void ty_mutex_unlock(TyMutex* m) { pthread_mutex_unlock(m); }
+typedef pthread_cond_t TyCond;
+static inline void ty_cond_init(TyCond* c) { pthread_cond_init(c, NULL); }
+static inline void ty_cond_wait(TyCond* c, TyMutex* m) { pthread_cond_wait(c, m); }
+static inline void ty_cond_signal(TyCond* c) { pthread_cond_signal(c); }
+static inline void ty_cond_broadcast(TyCond* c) { pthread_cond_broadcast(c); }
 static inline void ty_mutex_destroy(TyMutex* m) { pthread_mutex_destroy(m); }
 
 /* ── coroutine context (inline asm, replaces ucontext) ──────
@@ -366,6 +371,11 @@ static inline void ty_thread_join(TyThread t) {
 
 /* ── mutex ───────────────────────────────────────────────────────────────── */
 typedef CRITICAL_SECTION TyMutex;
+typedef CONDITION_VARIABLE TyCond;
+static inline void ty_cond_init(TyCond* c) { InitializeConditionVariable(c); }
+static inline void ty_cond_wait(TyCond* c, TyMutex* m) { SleepConditionVariableCS(c, m, INFINITE); }
+static inline void ty_cond_signal(TyCond* c) { WakeConditionVariable(c); }
+static inline void ty_cond_broadcast(TyCond* c) { WakeAllConditionVariable(c); }
 /* No static initialiser equivalent on Windows — always call ty_mutex_init. */
 #define TY_MUTEX_INIT {0}
 static inline void ty_mutex_init(TyMutex* m) { InitializeCriticalSection(m); }

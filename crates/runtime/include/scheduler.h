@@ -113,6 +113,7 @@ typedef struct Worker {
 	TyCoro* current;
 	TyCtx sched_ctx; /* scheduler's saved context */
 	uint32_t sched_tick; /* picks made by this worker, see sched_next_coro */
+	int searching; /* woken to look for work, see "idle workers" in scheduler.c */
 	_Atomic(int) preempt_flag;
 	_Atomic(int) running;
 	_Atomic(int) last_phase; /* debug-only observability */

@@ -64,6 +64,8 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
+#include <poll.h>
 #include <linux/io_uring.h>
 
 #include "ty_io_uring.h"
@@ -88,10 +90,6 @@
 #define IORING_OFF_SQ_RING 0ULL
 #define IORING_OFF_CQ_RING 0x8000000ULL
 #define IORING_OFF_SQES 0x10000000ULL
-#endif
-
-#ifndef POLLIN
-#define POLLIN 0x0001
 #endif
 
 #define RING_ENTRIES 256
@@ -255,9 +253,24 @@ static int uring_submit_op(TyIoBackend* base, const TyIoOp* op) {
  * worker. Nothing is lost by losing the race: the winner sees the full
  * queue regardless of who submitted each entry. ───────────────────────── */
 
-static int uring_poll_op(TyIoBackend* base, TySchedWakeFn wake) {
+static void uring_interrupt(TyIoBackend* base) {
+    uint64_t one = 1;
+    ssize_t r = write(((TyUringBackend*)base)->wake_fd, &one, sizeof(one));
+    (void)r; /* cannot fail short of 2^64 pending interrupts */
+}
+
+static int uring_poll_op(TyIoBackend* base, TySchedWakeFn wake, int block) {
     TyUringBackend* b = (TyUringBackend*)base;
     if (!b || b->ring_fd < 0) return 0;
+
+    if (block) {
+        /* The ring is readable while it holds completions. Not a blocking
+         * io_uring_enter(): that would keep the other workers from reaping. */
+        struct pollfd p[2] = { { b->ring_fd, POLLIN, 0 }, { b->wake_fd, POLLIN, 0 } };
+        poll(p, 2, -1);
+        uint64_t n;
+        if (p[1].revents) { ssize_t r = read(b->wake_fd, &n, sizeof(n)); (void)r; }
+    }
 
     TY_DEBUG("[uring] poll: entry ring_fd=%d\n", b->ring_fd);
 
@@ -423,12 +436,14 @@ TyUringBackend* ty_uring_backend_new(void) {
         return NULL;
     }
     b->ring_fd = rfd;
+    b->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (b->wake_fd < 0) { close(rfd); free(b); ty_mutex_unlock(&g_create_lock); return NULL; }
 
     /* mmap SQ ring */
     size_t sq_sz = params.sq_off.array + params.sq_entries * sizeof(uint32_t);
     void* sq = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_SQ_RING);
-    if (sq == MAP_FAILED) { close(rfd); free(b); ty_mutex_unlock(&g_create_lock); return NULL; }
+    if (sq == MAP_FAILED) { close(rfd); close(b->wake_fd); free(b); ty_mutex_unlock(&g_create_lock); return NULL; }
     b->sq_ring = sq;
 
     /* mmap SQEs */
@@ -436,7 +451,7 @@ TyUringBackend* ty_uring_backend_new(void) {
     void* sqes = mmap(NULL, sqe_sz, PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_SQES);
     if (sqes == MAP_FAILED) {
-        munmap(sq, sq_sz); close(rfd); free(b);
+        munmap(sq, sq_sz); close(rfd); close(b->wake_fd); free(b);
         ty_mutex_unlock(&g_create_lock);
         return NULL;
     }
@@ -448,7 +463,7 @@ TyUringBackend* ty_uring_backend_new(void) {
     void* cq = mmap(NULL, cq_sz, PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_CQ_RING);
     if (cq == MAP_FAILED) {
-        munmap(sqes, sqe_sz); munmap(sq, sq_sz); close(rfd); free(b);
+        munmap(sqes, sqe_sz); munmap(sq, sq_sz); close(rfd); close(b->wake_fd); free(b);
         ty_mutex_unlock(&g_create_lock);
         return NULL;
     }
@@ -473,6 +488,7 @@ TyUringBackend* ty_uring_backend_new(void) {
     b->base.impl = b;
     b->base.submit = uring_submit_op;
     b->base.poll = uring_poll_op;
+    b->base.interrupt = uring_interrupt;
     b->base.readiness_based = 0;
 
     g_backend = b;
@@ -499,6 +515,7 @@ void ty_uring_backend_destroy(TyUringBackend* b) {
 
     if (b->ring_fd >= 0) {
         close(b->ring_fd);
+        close(b->wake_fd);
         b->ring_fd = -1;
     }
     if (b->sq_ring) munmap(b->sq_ring, 0); /* sizes not tracked — simplified, unchanged from before this rewrite */

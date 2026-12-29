@@ -3,7 +3,7 @@
  *
  * One kqueue fd per scheduler worker thread.
  * submit() registers EVFILT_READ/EVFILT_WRITE with EV_ONESHOT.
- * poll() calls kevent64 with zero timeout, performs the syscall, wakes coro.
+ * poll() calls kevent64, performs the syscall, wakes coro.
  */
 #pragma once
 

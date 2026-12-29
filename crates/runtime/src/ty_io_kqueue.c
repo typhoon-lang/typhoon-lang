@@ -67,13 +67,25 @@ static int kq_submit(TyIoBackend* base, const TyIoOp* op) {
 /* ── poll ─────────────────────────────────────────────────────────────────── */
 
 /* Whichever worker calls this next drains whatever is ready on the shared kq. */
-static int kq_poll(TyIoBackend* base, TySchedWakeFn wake) {
+static void kq_interrupt(TyIoBackend* base) {
+    struct kevent64_s ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.filter = EVFILT_USER;
+    ev.fflags = NOTE_TRIGGER;
+    kevent64(((TyKqBackend*)base)->kq, &ev, 1, NULL, 0, 0, NULL);
+}
+
+static int kq_poll(TyIoBackend* base, TySchedWakeFn wake, int block) {
     TyKqBackend* b = (TyKqBackend*)base;
     struct kevent64_s events[MAX_EVENTS];
-    struct timespec ts = { 0, 0 }; /* zero timeout — non-blocking */
-    int n = kevent64(b->kq, NULL, 0, events, MAX_EVENTS, 0, &ts);
+    struct timespec now = { 0, 0 };
+    int n = kevent64(b->kq, NULL, 0, events, MAX_EVENTS, 0, block ? NULL : &now);
 
     for (int i = 0; i < n; i++) {
+        if (events[i].filter == EVFILT_USER) {
+            if (!block) kq_interrupt(base); /* meant for the thread that blocks */
+            continue;
+        }
         TyIoOp* op = (TyIoOp*)(uintptr_t)events[i].udata;
         TY_TSAN_ACQUIRE(op);
         int64_t result;
@@ -158,7 +170,12 @@ TyKqBackend* ty_kq_backend_new(void) {
     memset(b, 0, sizeof(*b));
 
     b->kq = kqueue();
-    if (b->kq < 0) {
+    struct kevent64_s ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.filter = EVFILT_USER; /* for kq_interrupt() */
+    ev.flags = EV_ADD | EV_CLEAR;
+    if (b->kq < 0 || kevent64(b->kq, &ev, 1, NULL, 0, 0, NULL) < 0) {
+        if (b->kq >= 0) close(b->kq);
         free(b);
         ty_mutex_unlock(&g_lock);
         return NULL;
@@ -167,6 +184,7 @@ TyKqBackend* ty_kq_backend_new(void) {
     b->base.impl = b;
     b->base.submit = kq_submit;
     b->base.poll = kq_poll;
+    b->base.interrupt = kq_interrupt;
     b->base.readiness_based = 1;
 
     g_backend = b;

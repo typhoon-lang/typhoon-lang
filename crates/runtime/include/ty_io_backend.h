@@ -36,7 +36,11 @@ typedef void (*TySchedWakeFn)(void* coro, int64_t result);
 typedef struct TyIoBackend {
   void* impl;
   int (*submit)(struct TyIoBackend* backend, const TyIoOp* op);
-  int (*poll)(struct TyIoBackend* backend, TySchedWakeFn wake);
+  /* Deliver what has completed. With `block`, first wait until something has or
+   * interrupt() is called; only one thread at a time may block. */
+  int (*poll)(struct TyIoBackend* backend, TySchedWakeFn wake, int block);
+  /* End the blocking poll(), or the next one if none is in progress. */
+  void (*interrupt)(struct TyIoBackend* backend);
   /* Readiness-based backends (kqueue, epoll) must submit immediately.
    * Completion-based backends (io_uring, IOCP) defer submit until after park.
    * 0 = completion-based (deferred), 1 = readiness-based (immediate) */

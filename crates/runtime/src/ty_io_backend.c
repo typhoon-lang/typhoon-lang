@@ -133,5 +133,5 @@ int ty_io_poll(void) {
     if (use_mock) return 0;
     Worker* w = ty_sched_current_worker();
     TyIoBackend* be = w ? w->io_backend : NULL;
-    return be ? be->poll(be, ty_io_wake_coro) : 0;
+    return be ? be->poll(be, ty_io_wake_coro, 0) : 0;
 }

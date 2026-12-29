@@ -64,7 +64,7 @@ int main(void) {
     refuse_next = 1;
     CHECK(b->base.submit(&b->base, &r) == -EAGAIN);
     CHECK(b->base.submit(&b->base, &k) == 0);
-    for (int i = 0; i < 100000 && !wakes; i++) b->base.poll(&b->base, on_wake);
+    for (int i = 0; i < 100000 && !wakes; i++) b->base.poll(&b->base, on_wake, 0);
 
     CHECK(wakes == 1 && woken[0] == &kbuf);
     CHECK(kbuf == 'k' && rbuf == 0);

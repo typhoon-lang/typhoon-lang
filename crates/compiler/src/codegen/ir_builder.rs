@@ -4,6 +4,7 @@
 //! and low-level line emission.
 
 use crate::ast::*;
+use crate::codegen::typeregistry::CHAN_TY;
 use crate::codegen::{int_suffix_to_llvm, IrFunction, IrModule, TypeRegistry, is_main, build_fn_annotations, annotation_ns_for_symbol, link_symbol_name};
 use crate::free_names::free_names;
 use crate::liveness::DropInfo;
@@ -24,6 +25,7 @@ pub struct FnContext {
     pub mutable_vars: HashSet<String>,
     pub next_tmp: usize,
     pub chan_elem_tys: HashMap<String, String>,
+    pub scoped_chans: Vec<String>,
 }
 
 // ── IR builder ────────────────────────────────────────────────────────────────
@@ -35,7 +37,8 @@ pub struct IrBuilder<'a> {
     pub entry_allocas: Vec<String>,
     pub next_tmp: usize,
     pub next_label: usize,
-    pub loop_labels: Vec<(String, String)>,
+    /// Where `continue` and `break` go, and how many `scoped_chans` stay.
+    pub loop_labels: Vec<(String, String, usize)>,
     pub current_fn_name: Option<String>,
     pub current_fn_ret_ty: String,
 
@@ -44,6 +47,8 @@ pub struct IrBuilder<'a> {
     pub locals_type: HashMap<String, String>,
     pub mutable_vars: HashSet<String>,
     pub chan_elem_tys: HashMap<String, String>,
+    /// Slots of the channels to release when their block ends, outermost first.
+    pub scoped_chans: Vec<String>,
 
     // Registries (stable across functions)
     pub reg: TypeRegistry,
@@ -84,6 +89,7 @@ impl<'a> IrBuilder<'a> {
             enum_variants,
             conc_functions: Vec::new(),
             chan_elem_tys: HashMap::new(),
+            scoped_chans: Vec::new(),
         }
     }
 
@@ -100,6 +106,7 @@ impl<'a> IrBuilder<'a> {
             mutable_vars: std::mem::take(&mut self.mutable_vars),
             next_tmp: self.next_tmp,
             chan_elem_tys: std::mem::take(&mut self.chan_elem_tys),
+            scoped_chans: std::mem::take(&mut self.scoped_chans),
         }
     }
 
@@ -113,6 +120,7 @@ impl<'a> IrBuilder<'a> {
         self.mutable_vars = ctx.mutable_vars;
         self.next_tmp = ctx.next_tmp;
         self.chan_elem_tys = ctx.chan_elem_tys;
+        self.scoped_chans = ctx.scoped_chans;
     }
 
     pub fn reset_for_function(&mut self, name: &str, ret_ty: &str) {
@@ -125,6 +133,7 @@ impl<'a> IrBuilder<'a> {
         self.current_fn_ret_ty = ret_ty.to_string();
         self.current_fn_name = Some(name.to_string());
         self.chan_elem_tys.clear();
+        self.scoped_chans.clear();
     }
 
     // ── Low-level emitters ────────────────────────────────────────────────────
@@ -279,7 +288,7 @@ impl<'a> IrBuilder<'a> {
         if let ExpressionKind::Call { func, .. } = &expr.node {
             if let ExpressionKind::Identifier(id) = &func.node {
                 if id.name == "chan" {
-                    return "i8*".to_string();
+                    return CHAN_TY.to_string();
                 }
                 if let Some((ret_ty, c_param_types)) = self.reg.func_sigs.get(&id.name).cloned() {
                     if self.reg.out_result_funcs.contains(&id.name) {
@@ -405,7 +414,7 @@ impl<'a> IrBuilder<'a> {
                     }
                 } else if let ExpressionKind::Identifier(id) = &func.node {
                     if id.name == "chan" {
-                        return "i8*".to_string();
+                        return CHAN_TY.to_string();
                     }
                     if let Some((_, c_param_types)) = self.reg.func_sigs.get(&id.name).cloned() {
                         if self.reg.out_result_funcs.contains(&id.name) {

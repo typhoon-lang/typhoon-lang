@@ -149,3 +149,36 @@ jobs:
             server.log
             server-err.log
           if-no-files-found: ignore
+
+  # The same C tests, built to stall at random inside race windows and checked
+  # for memory errors or data races. The seed is new in every run and printed.
+  stress:
+    name: Stress (${{ matrix.sanitizer }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        sanitizer: [address, thread]
+    env:
+      ASAN_OPTIONS: detect_leaks=0
+      TSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: |
+          cmake -S crates/runtime -B stress -DCMAKE_C_COMPILER=clang -DCMAKE_ASM_COMPILER=clang -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTS=ON -DTY_DEBUG_LOG=OFF -DTY_CHAOS=ON -DTY_SANITIZER=${{ matrix.sanitizer }}
+          cmake --build stress --parallel
+
+      - name: Coroutine stress
+        run: for i in 1 2 3 4 5; do ./stress/test_coro_stress ${{ github.run_number }}$i; done
+
+      - name: Network stress
+        # A round leaves 1,200 local ports reserved for a while, and one of
+        # test_sched_races 2,000. macOS has 16,384.
+        run: for i in 1 2 3; do ./stress/test_net_stress; done
+
+      - name: Races and memory lifetime
+        run: for i in 1 2 3; do ./stress/test_sched_races && ./stress/test_memory_lifetime; done

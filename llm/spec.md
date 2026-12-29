@@ -288,7 +288,7 @@ Each slab allocation carries a **header cookie** — an 8-byte `SlotCookie` plac
 [SlotCookie: generation] [user payload...]
 ```
 
-The `SlabArena` holds a `generation` counter (initialized to 1 on `slab_arena_new()`). Every allocation writes the current generation into its cookie. When a task dies, `slab_arena_free()` **increments the arena's generation** before releasing memory. Any external pointer into the dead slab now carries a stale cookie; the next access (or explicit `slab_verify_generation()` check) detects the mismatch and aborts.
+Every `SlabArena` gets a `generation` that no other arena in the program has had. Every allocation writes it into its cookie. When a task dies, `slab_arena_free()` **sets the arena's generation to 0** before releasing memory, and the next task to use that memory gets a new one. Any external pointer into the dead slab now carries a stale cookie; the next access (or explicit `slab_verify_generation()` check) detects the mismatch and aborts.
 
 This is a **safety check**, not a garbage collection mechanism. It fits the linear model without adding write barriers or scan overhead to the hot path. The cost is one integer compare on free/verify — allocation remains a pure bump-pointer increment.
 
@@ -935,7 +935,7 @@ The core safety rule of Typhoon is that `mut` is a local-only permission that ca
     *   To send it to a concurrent task, they must "freeze" it by re-binding it as an immutable linear type: `let frozen_data = my_mut_data`.
     *   Only `frozen_data` can be moved into the `conc` block.
 
-Coroutines are **stackful** — each has its own stack segment (initial size 64 KB, grows on demand via guard page). They are multiplexed onto a fixed pool of OS threads by the M:N scheduler (one thread per hardware core by default).
+Coroutines are **stackful** — each has its own 128 KB stack, of which only the pages it touches take up memory, below which a guard page turns an overflow into an error message. Stacks and the start of each task's slab are allocated in blocks of 64 tasks. They are multiplexed onto a fixed pool of OS threads by the M:N scheduler (one thread per hardware core by default).
 
 Scheduling is cooperative at I/O operations (blocked `chan.recv()`, blocked `chan.send()`), and preemptive for CPU-bound coroutines that never yield.
 
@@ -959,6 +959,8 @@ let maybe = ch.try_recv()       // Option<T>
 ```
 
 `chan<T>` is itself a linear resource — it is consumed when moved into a `conc` block. The type system prevents a closed channel from being used.
+
+A channel, with any messages still in it, is freed when nothing uses it any more. Its users are the tasks that created, captured or received it, each until it ends, and the messages that hold it. A channel created with `let` and only sent to, received from or captured by `conc` in its block stops being used by that task at the end of the block, so a loop can create one per iteration. Channels that hold each other in unread messages are not freed until the program ends.
 
 ### Select
 
@@ -1486,7 +1488,7 @@ OS Threads — one per core, pinned via thread affinity
     ↕
 Work-stealing run queues — per-thread deque of ready coroutines
     ↕
-Coroutines — stackful, 64 KB initial stack, grows via guard page fault
+Coroutines — stackful, 128 KB stack committed page by page, guard page below
 ```
 
 Each `conc {}` creates a coroutine entry in the run queue of the spawning thread. Work stealing balances load — idle threads steal from busy threads' queues.
@@ -1512,7 +1514,7 @@ Default slab size: 4 MB. Configurable at task spawn:
 conc(slab: 8mb) { ... }
 ```
 
-**Generation tagging:** Each allocation carries a header cookie with the arena's generation counter. On task death, the generation increments — any stale external pointer into the dead slab fails validation on next access (§4).
+**Generation tagging:** Each allocation carries a header cookie with the arena's generation counter. The generation is unique to the task, and its memory is reused by later tasks — any stale external pointer into the dead slab fails validation on next access (§4).
 
 ### IO Driver
 
@@ -1717,7 +1719,7 @@ Output milestone: all example programs compile to native binaries and produce co
 - Bump allocator with size-class free list per task slab
 - Virtual memory reservation at task spawn; `mmap` on Linux/macOS, `VirtualAlloc` on Windows
 - M:N scheduler: work-stealing deques, one OS thread per core
-- Stackful coroutines: 64 KB initial stack, `mprotect` guard page, grows on fault
+- Stackful coroutines: 128 KB stack committed page by page, `mprotect` guard page
 - Cooperative yield at I/O operations and blocked channel operations
 - Preemptive yield via `SIGPROF` timer for CPU-bound tasks
 - `chan<T>` as a bounded ring buffer with coroutine waitlists

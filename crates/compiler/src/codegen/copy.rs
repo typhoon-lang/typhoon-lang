@@ -1,17 +1,19 @@
 use super::ir_builder::IrBuilder;
-use super::typeregistry::IrFunction;
+use super::typeregistry::{IrFunction, CHAN_TY};
 
 /// Deep copies for values that cross to another task. A task's memory is freed
 /// when it finishes, so the other task must not keep pointers into it.
 impl<'a> IrBuilder<'a> {
     /// The `TyCopyFn` for values of this LLVM type, generated on first use.
     /// `None` when nothing in the value points into task memory: numbers, and
-    /// handles that are meant to be shared (channels, `ref`, sockets, files).
+    /// handles that are meant to be shared (`ref`, sockets, files).
     pub fn copy_fn(&mut self, ty: &str) -> Option<String> {
         match ty {
             "%struct.Str*" => return Some("ty_copy_str".to_string()),
             "%struct.Buf*" => return Some("ty_copy_buf".to_string()),
             "%struct.TyArray*" => return Some("ty_copy_array".to_string()),
+            // Not copied but shared: the other task then keeps it alive too.
+            CHAN_TY => return Some("ty_copy_chan".to_string()),
             _ => {}
         }
         if let Some(layout) = self.reg.enum_layouts.get(ty) {

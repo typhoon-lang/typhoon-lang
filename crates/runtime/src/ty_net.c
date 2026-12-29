@@ -288,6 +288,7 @@ static void socket_unref(TySocket* sock) {
     if (sock->fds) ty_fdset_remove(sock->fds, (ty_fd_t)sock->sock);
     ty_sock_close(sock->sock);
     sock->sock = TY_SOCK_INVALID;
+    if (sock->chunks) ty_chan_release(sock->chunks);
     g_socket_pool_free(sock);
 }
 
@@ -745,6 +746,7 @@ static void ty_read_into_chan_coro(void* task, void* arg) {
         break;
     }
     ty_chan_close(ch);
+    ty_chan_release(ch);
     socket_unref(sock);
 }
 
@@ -787,7 +789,8 @@ struct TyChan* __ty_rt__ReadSocket__into_chan(void* task, TyReadSocket* self,
     int64_t chunk_size, int64_t cap) {
     if (chunk_size <= 0) chunk_size = 4096;
 
-    struct TyChan* ch = ty_chan_new(sizeof(Buf*), (size_t)cap);
+    struct TyChan* ch = ty_chan_new_in((SlabArena*)task, sizeof(Buf*), (size_t)cap);
+    atomic_store_explicit(&ch->holds, CHAN_HOLDS_BUFS, memory_order_relaxed);
 
     if (!self) {
         ty_chan_close(ch);
@@ -802,7 +805,10 @@ struct TyChan* __ty_rt__ReadSocket__into_chan(void* task, TyReadSocket* self,
     }
     ctx->sock = self->sock;
     atomic_fetch_add_explicit(&ctx->sock->refs, 1, memory_order_relaxed);
+    if (ctx->sock->chunks) ty_chan_release(ctx->sock->chunks);
     ctx->sock->chunks = ch;
+    ty_chan_retain(ch); /* for the socket */
+    ty_chan_retain(ch); /* for the reader */
     ctx->chan = ch;
     ctx->chunk_size = chunk_size;
 

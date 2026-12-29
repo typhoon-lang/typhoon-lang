@@ -64,7 +64,9 @@ if(BUILD_TESTS)
   # Add each test source file here. One entry = one test binary.
   # The binary name is derived from the filename (without extension).
   set(C_TEST_SOURCES
+    test/test_coro_stress.c
     test/test_linux_uring_failed_submit.c
+    test/test_memory_lifetime.c
     test/test_net_stress.c
     test/test_phase2_accept_write_close.c
     test/test_phase2_coroutine_loopback.c

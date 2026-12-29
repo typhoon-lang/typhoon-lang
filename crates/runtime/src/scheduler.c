@@ -9,7 +9,7 @@
  *   Workers      One OS thread per logical CPU.  Each owns a WSDeque.
  *   WSDeque      Chase-Lev work-stealing deque (lock-free push/pop/steal).
  *   TyCoro       Stackful coroutine via TyCtx (ucontext on POSIX, Fiber on Win).
- *                Stack: [guard page | 64 KB data].
+ *                Stack: [guard page | 128 KB data].
  *   SlabArena    Each coroutine owns one arena (runtime.c).
  *   Preemption   SIGPROF on POSIX; timer-queue callback on Windows.
  *   Channels     Bounded ring-buffer + cooperative wait queues.
@@ -61,7 +61,7 @@
 #define CORO_STACK_SIZE   (128 * 1024) /* 128 KB coroutine stack data          */
 /* Real system page size (mmap/VirtualAlloc always align to this — NOT
  * necessarily 4096; Apple Silicon macOS uses 16KB pages). Was a hardcoded
- * `4096` here, which made coro_new's guard-page address non-page-aligned
+ * `4096` here, which made the guard-page address non-page-aligned
  * on 16KB-page systems, so mprotect failed with EINVAL and every
  * coroutine silently ran with no guard page at all. ty_vm_page_size()
  * caches the syscall result, so this is cheap to use as a macro. */
@@ -141,6 +141,20 @@ static void ctx_san_destroy(TyCtx* ctx) {
 #endif
 #ifdef TY_TSAN
     __tsan_destroy_fiber(ctx->tsan_fiber);
+#endif
+}
+
+/* Tasks reuse memory, so tell ASan when nobody may touch it. */
+static void slot_poison(void* p, size_t size) {
+    (void)p; (void)size;
+#ifdef TY_ASAN
+    __asan_poison_memory_region(p, size);
+#endif
+}
+static void slot_unpoison(void* p, size_t size) {
+    (void)p; (void)size;
+#ifdef TY_ASAN
+    __asan_unpoison_memory_region(p, size);
 #endif
 }
 
@@ -524,56 +538,142 @@ static void coro_trampoline(uint32_t hi, uint32_t lo) {
 
 /* ── coroutine lifecycle ─────────────────────────────────────────────────── */
 
-static TyCoro* coro_new(void (*fn)(void*, void*), void* arg) {
-    size_t coro_size = (sizeof(TyCoro) + GUARD_PAGE_SIZE - 1) & ~(size_t)(GUARD_PAGE_SIZE - 1);
-    size_t total = coro_size + GUARD_PAGE_SIZE + CORO_STACK_SIZE;
-    char* base = (char*)ty_vm_alloc(total);
-    if (!base) sched_abort("coro_new: alloc failed");
+/* Tasks live in blocks of 64 slots, so that starting one is not a system call:
+ *
+ *   [guard page | stack | TyCoro | first part of its arena]
+ *
+ * The TyCoro is inside a page that the stack and the arena also use, so a small
+ * task touches one page. On Windows a fiber brings its own stack.
+ * A worker keeps a few slots to itself; the rest go back to their block, and a
+ * block with no tasks left is unmapped. */
+#define BLOCK_SLOTS 64
+#define SLOT_ARENA_SIZE (14 * 1024) /* at least: a slot is whole pages */
+#ifdef TY_WINDOWS
+#  define SLOT_CORO_OFFSET ((size_t)0)
+#else
+#  define SLOT_CORO_OFFSET (GUARD_PAGE_SIZE + CORO_STACK_SIZE + 2048)
+#endif
+#define SLOT_SIZE ((SLOT_CORO_OFFSET + SLOT_ARENA_SIZE + GUARD_PAGE_SIZE - 1) & ~(GUARD_PAGE_SIZE - 1))
+#define SLOT_CACHE 64
 
-    TY_DEBUG("[coro_new] total=%zu base=%p mprotect_addr=%p mprotect_size=%zu\n",
-        total, (void*)base, (void*)(base + coro_size), (size_t)GUARD_PAGE_SIZE);
-    TY_DEBUG("[coro_new] sizeof(TyCoro)=%zu coro_size=%zu page=%d\n",
-        sizeof(TyCoro), coro_size, GUARD_PAGE_SIZE);
+typedef struct SlotBlock {
+    struct SlotBlock* next; /* among those with a free slot */
+    struct SlotBlock* prev;
+    char* mem;
+    int free_count;
+    unsigned char free_slots[BLOCK_SLOTS];
+} SlotBlock;
 
-    /* Layout: [TyCoro (padded to page) | guard page | stack data] */
-    TyCoro* co = (TyCoro*)base;
+static TyMutex blocks_lock;
+static SlotBlock* open_blocks;
+static struct { TyCoro* co[SLOT_CACHE]; int count; } slot_cache[MAX_WORKERS];
 
-
-    TY_DEBUG("[coro_new] co=%p stack_base=%p stack_top=%p guard_end=%p\n",
-        (void*)co,
-        (void*)base,
-        (void*)(base + GUARD_PAGE_SIZE + CORO_STACK_SIZE),
-        (void*)(base + GUARD_PAGE_SIZE));
-
-    if (!ty_vm_guard(base + coro_size, GUARD_PAGE_SIZE)) {
-        TY_DEBUG("[coro_new] mprotect failed: errno=%d (%s) addr=%p size=%zu\n",
-            errno, strerror(errno), (void*)(base + coro_size), (size_t)GUARD_PAGE_SIZE);
-        // Guard pages unavailable in this environment (sandboxed kernel).
-        // Stack overflows won't be caught but execution is otherwise correct.
-        TY_DEBUG("[coro_new] warning: guard page unavailable (mprotect EINVAL)\n");
+static SlotBlock* block_new(void) {
+    SlotBlock* b = (SlotBlock*)calloc(1, sizeof(SlotBlock));
+    size_t total = SLOT_SIZE * BLOCK_SLOTS;
+    if (b) b->mem = (char*)ty_vm_alloc(total);
+    if (!b || !b->mem) sched_abort("out of memory for a new task");
+    ty_vm_small_pages(b->mem, total);
+    for (int i = 0; i < BLOCK_SLOTS; i++) {
+#ifndef TY_WINDOWS
+        /* Can fail in a sandbox: then an overflow is not caught. */
+        (void)ty_vm_guard(b->mem + (size_t)i * SLOT_SIZE, GUARD_PAGE_SIZE);
+#endif
+        b->free_slots[i] = (unsigned char)(BLOCK_SLOTS - 1 - i);
     }
+    b->free_count = BLOCK_SLOTS;
+    return b;
+}
 
+static void block_link(SlotBlock* b) {
+    b->prev = NULL;
+    b->next = open_blocks;
+    if (b->next) b->next->prev = b;
+    open_blocks = b;
+}
+
+static void block_unlink(SlotBlock* b) {
+    if (b->prev) b->prev->next = b->next;
+    else         open_blocks = b->next;
+    if (b->next) b->next->prev = b->prev;
+}
+
+static TyCoro* slot_alloc(void) {
+    Worker* w = current_worker();
+    if (w && slot_cache[w->id].count > 0) {
+        TyCoro* co = slot_cache[w->id].co[--slot_cache[w->id].count];
+        slot_unpoison((char*)co - SLOT_CORO_OFFSET, SLOT_SIZE);
+        return co;
+    }
+    ty_mutex_lock(&blocks_lock);
+    if (!open_blocks) block_link(block_new());
+    SlotBlock* b = open_blocks;
+    char* base = b->mem + b->free_slots[--b->free_count] * SLOT_SIZE;
+    if (b->free_count == 0) block_unlink(b);
+    ty_mutex_unlock(&blocks_lock);
+    slot_unpoison(base, SLOT_SIZE);
+    TyCoro* co = (TyCoro*)(base + SLOT_CORO_OFFSET);
+    co->block = b;
+    co->stack_base = base;
+    return co;
+}
+
+static void slot_free(TyCoro* co) {
+    Worker* w = current_worker();
+    SlotBlock* b = co->block;
+    char* base = co->stack_base;
+    if (w && slot_cache[w->id].count < SLOT_CACHE) {
+        slot_cache[w->id].co[slot_cache[w->id].count++] = co;
+        slot_poison(base, SLOT_SIZE);
+        return;
+    }
+    size_t guard = SLOT_CORO_OFFSET ? GUARD_PAGE_SIZE : 0;
+    ty_vm_discard(base + guard, SLOT_SIZE - guard);
+    slot_poison(base, SLOT_SIZE);
+    ty_mutex_lock(&blocks_lock);
+    if (b->free_count == 0) block_link(b);
+    b->free_slots[b->free_count++] = (unsigned char)((size_t)(base - b->mem) / SLOT_SIZE);
+    /* Keep the last open block, or one task at a time would map one each. */
+    int unused = b->free_count == BLOCK_SLOTS && (b->next || b->prev);
+    if (unused) block_unlink(b);
+    ty_mutex_unlock(&blocks_lock);
+    if (unused) {
+        slot_unpoison(b->mem, SLOT_SIZE * BLOCK_SLOTS);
+        ty_vm_free(b->mem, SLOT_SIZE * BLOCK_SLOTS);
+        free(b);
+    }
+}
+
+static TyCoro* coro_new(void (*fn)(void*, void*), void* arg) {
+    TyCoro* co = slot_alloc();
+    char* mem = (char*)(co + 1);
+    char* end = co->stack_base + SLOT_SIZE;
     co->fn  = fn;
     co->arg = arg;
     atomic_init((_Atomic(struct TyCoro*)*)&co->waiters, NULL);
     atomic_init(&co->waiters_lock, 0);
     co->waiter_next  = NULL;
     co->sched_next   = NULL;
-    co->arena        = slab_arena_new();
+    co->arena        = slab_arena_init(mem, (size_t)(end - mem));
+    atomic_init(&co->io_result, 0);
     atomic_init(&co->state, CORO_RUNNABLE);
     atomic_init(&co->ref, 1);
 
-    co->stack_base  = base;   /* free the whole slab in coro_free */
-    co->stack_total = total;
-
-    char* stack_bottom = base + coro_size + GUARD_PAGE_SIZE;
+#ifdef TY_WINDOWS
+    char* stack = NULL;
+    size_t stack_size = CORO_STACK_SIZE;
+#else
+    char* stack = co->stack_base + GUARD_PAGE_SIZE;
+    size_t stack_size = (size_t)((char*)co - stack);
+#endif
     uintptr_t ptr = (uintptr_t)co;
     ty_ctx_init(&co->ctx,
-        stack_bottom, CORO_STACK_SIZE,
+        stack, stack_size,
         coro_trampoline,
         (uint32_t)(ptr >> 32),
         (uint32_t)(ptr & 0xFFFFFFFFu));
-    ctx_san_init(&co->ctx, stack_bottom, CORO_STACK_SIZE);
+    ctx_san_init(&co->ctx, stack, stack_size);
+    TY_DEBUG("[coro_new] co=%p stack=%p size=%zu\n", (void*)co, (void*)stack, stack_size);
 
     return co;
 }
@@ -584,8 +684,8 @@ static void report_stack_overflow(const void* addr) {
     if (addr) {
         TyCoro* co = tl_worker ? tl_worker->current : NULL;
         if (!co) return;
-        uintptr_t stack = (uintptr_t)co->stack_base + co->stack_total - CORO_STACK_SIZE;
-        if ((uintptr_t)addr >= stack || (uintptr_t)addr < stack - GUARD_PAGE_SIZE) return;
+        uintptr_t guard = (uintptr_t)co->stack_base;
+        if ((uintptr_t)addr < guard || (uintptr_t)addr >= guard + GUARD_PAGE_SIZE) return;
     }
     ty_stderr_write("stack overflow: a task ran out of stack space. "
         "The usual cause is recursion that is too deep or never ends.");
@@ -615,29 +715,10 @@ static void coro_free(TyCoro* co) {
 #else
     slab_arena_free(co->arena);
 #endif
-    TY_DEBUG("[sched] coro_free:free_stack coro=%p base=%p size=%zu\n",
-        (void*)co, (void*)co->stack_base, (size_t)co->stack_total);
-    /* co IS co->stack_base (see coro_new: co = (TyCoro*)base, then
-     * co->stack_base = base) — the TyCoro header lives at the very
-     * start of the single mmap'd [header | guard page | stack] region,
-     * not in a separate allocation. This one ty_vm_free() call already
-     * unmaps the header along with everything else.
-     *
-     * There used to be a second ty_vm_free(co, sizeof(TyCoro)) call
-     * here ("free_header"). That was a double-free of the same
-     * address: munmap() gives no grace period, so the instant this
-     * call returns, another thread's concurrent coro_new() is free to
-     * mmap a brand-new, unrelated coroutine at this exact address —
-     * and under the 1000-coroutine stress test's rapid alloc/free
-     * churn across workers, addresses cycle back into reuse fast
-     * enough that this reliably happened. The second free would then
-     * unmap memory a live, in-flight coroutine now owned, corrupting
-     * or crashing whichever unrelated coroutine got that address next
-     * — not this one, which is why it manifested as a SIGSEGV in
-     * worker_resume_coro() on a completely different coroutine being
-     * stolen and resumed, well after this call had already returned. */
     ctx_san_destroy(&co->ctx);
-    ty_vm_free(co->stack_base, co->stack_total);
+    ty_ctx_free(&co->ctx);
+    /* Last: from here on another thread may start a task in this slot. */
+    slot_free(co);
 }
 
 /* ── scheduling helpers ──────────────────────────────────────────────────── */
@@ -1231,6 +1312,7 @@ void ty_sched_init(void) {
     ty_mutex_init(&global_queue.lock);
     global_queue.head = NULL;
     global_queue.tail = NULL;
+    ty_mutex_init(&blocks_lock);
     ty_mutex_init(&all_chans_lock);
     all_chans_head = NULL;
 
@@ -1508,9 +1590,10 @@ SlabArena* ty_current_arena(void) {
  *  Channel
  * ══════════════════════════════════════════════════════════════════════════ */
 
+static size_t msg_value_size(struct TyChan* ch) { return ch->elem_size - sizeof(SlabArena*); }
+
 struct TyChan* ty_chan_new(size_t elem_size, size_t cap) {
-    /* calloc, not ty_vm_alloc: that rounds each part up to a page, and channels
-     * live until the program ends. */
+    /* calloc, not ty_vm_alloc: that rounds each part up to a page. */
     struct TyChan* ch = (struct TyChan*)calloc(1, sizeof(struct TyChan));
     if (!ch) sched_abort("ty_chan_new: alloc failed");
     ty_mutex_init(&ch->lock);
@@ -1520,7 +1603,8 @@ struct TyChan* ty_chan_new(size_t elem_size, size_t cap) {
     ch->send_q = ch->recv_q = NULL;
     ch->send_tail = ch->recv_tail = NULL;
     ch->closed = 0;
-    ch->all_next = NULL;
+    atomic_init(&ch->refs, 1);
+    atomic_init(&ch->holds, CHAN_HOLDS_NOTHING);
     ch->buf = NULL;
     if (cap > 0) {
         ch->buf = (char*)calloc(cap, elem_size);
@@ -1530,9 +1614,81 @@ struct TyChan* ty_chan_new(size_t elem_size, size_t cap) {
 
     ty_mutex_lock(&all_chans_lock);
     ch->all_next = all_chans_head;
+    ch->all_link = &all_chans_head;
+    if (ch->all_next) ch->all_next->all_link = &ch->all_next;
     all_chans_head = ch;
     ty_mutex_unlock(&all_chans_lock);
     return ch;
+}
+
+static void msg_free(struct TyChan* ch, const void* elem) {
+    int holds = atomic_load_explicit(&ch->holds, memory_order_relaxed);
+    if (holds == CHAN_HOLDS_BUFS) {
+        Buf* b = *(Buf* const*)elem;
+        free(b->data);
+        free(b);
+    } else if (holds == CHAN_HOLDS_ARENAS) {
+        SlabArena* mem;
+        memcpy(&mem, (const char*)elem + msg_value_size(ch), sizeof(mem));
+        slab_arena_free(mem);
+    }
+}
+
+/* Nobody can reach the channel any more, so nobody is waiting on it either. */
+static void chan_free(struct TyChan* ch) {
+    for (; ch->len > 0; ch->len--) {
+        msg_free(ch, ch->buf + ch->head * ch->elem_size);
+        ch->head = (ch->head + 1) % ch->cap;
+    }
+    ty_mutex_destroy(&ch->lock);
+    free(ch->buf);
+    free(ch);
+}
+
+void ty_chan_retain(struct TyChan* ch) {
+    atomic_fetch_add_explicit(&ch->refs, 1, memory_order_relaxed);
+}
+
+/* An unread message can hold the last use of another channel, and so on for any
+ * number of channels. Free those one after another, not inside each other. */
+void ty_chan_release(struct TyChan* ch) {
+    static TY_THREAD_LOCAL struct TyChan* pending;
+    static TY_THREAD_LOCAL int freeing;
+    if (atomic_fetch_sub_explicit(&ch->refs, 1, memory_order_acq_rel) != 1) return;
+
+    ty_mutex_lock(&all_chans_lock); /* waits while shutdown walks the list */
+    *ch->all_link = ch->all_next;
+    if (ch->all_next) ch->all_next->all_link = ch->all_link;
+    ty_mutex_unlock(&all_chans_lock);
+
+    ch->all_next = pending;
+    pending = ch;
+    if (freeing) return;
+    freeing = 1;
+    while ((ch = pending)) {
+        pending = ch->all_next;
+        chan_free(ch);
+    }
+    freeing = 0;
+}
+
+static void release_chan(void* ch) { ty_chan_release((struct TyChan*)ch); }
+
+struct TyChan* ty_chan_new_in(SlabArena* owner, size_t elem_size, size_t cap) {
+    struct TyChan* ch = ty_chan_new(elem_size, cap);
+    slab_arena_on_free(owner, release_chan, ch);
+    return ch;
+}
+
+void ty_copy_chan(SlabArena* arena, void* slot) {
+    struct TyChan* ch = *(struct TyChan**)slot;
+    if (!ch) return;
+    ty_chan_retain(ch);
+    slab_arena_on_free(arena, release_chan, ch);
+}
+
+void ty_chan_drop(SlabArena* arena, struct TyChan* ch) {
+    if (slab_arena_cancel(arena, release_chan, ch)) ty_chan_release(ch);
 }
 
 /* Park the current coroutine at the back of `queue`. Called with ch->lock held;
@@ -1633,11 +1789,17 @@ int ty_chan_send_open(struct SlabArena* arena, struct TyChan* ch, void* elem) {
     }
 }
 
-void ty_chan_send(struct SlabArena* arena, struct TyChan* ch, void* elem) {
+/* Returns 1 if the value was taken, 0 if it was dropped. */
+static int chan_send(struct SlabArena* arena, struct TyChan* ch, void* elem) {
+    int sent = ty_chan_send_open(arena, ch, elem);
     /* During shutdown every channel is closed and the value is dropped. */
-    if (ty_chan_send_open(arena, ch, elem) == 0 &&
-            !atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire))
+    if (sent == 0 && !atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire))
         sched_abort("send on closed chan");
+    return sent == 1;
+}
+
+void ty_chan_send(struct SlabArena* arena, struct TyChan* ch, void* elem) {
+    (void)chan_send(arena, ch, elem);
 }
 
 /* The return value is the only way to tell a real zero from a closed channel. */
@@ -1677,7 +1839,11 @@ int ty_chan_try_recv(struct SlabArena* arena, struct TyChan* ch, void* out) {
  * chan<Buf> has no trailer. Its elements are malloc'd Bufs, as sent by
  * ReadSocket.into_chan(). */
 
-static size_t msg_value_size(struct TyChan* ch) { return ch->elem_size - sizeof(SlabArena*); }
+/* `elem` holds memory for the receiver; free it if there will be none. */
+static void send_msg(SlabArena* arena, struct TyChan* ch, void* elem, TyChanHolds holds) {
+    atomic_store_explicit(&ch->holds, holds, memory_order_relaxed);
+    if (!chan_send(arena, ch, elem)) msg_free(ch, elem);
+}
 
 void ty_chan_send_copy(SlabArena* arena, struct TyChan* ch, void* elem, TyCopyFn copy) {
     if (copy == ty_copy_buf) {
@@ -1687,7 +1853,7 @@ void ty_chan_send_copy(SlabArena* arena, struct TyChan* ch, void* elem, TyCopyFn
         memcpy(h->data, b->data, (size_t)b->len);
         h->len = b->len;
         h->data[h->len] = '\0';
-        ty_chan_send(arena, ch, &h);
+        send_msg(arena, ch, &h, CHAN_HOLDS_BUFS);
         return;
     }
     size_t size = msg_value_size(ch);
@@ -1696,7 +1862,7 @@ void ty_chan_send_copy(SlabArena* arena, struct TyChan* ch, void* elem, TyCopyFn
     memcpy(msg, elem, size);
     copy(mem, msg);
     memcpy(msg + size, &mem, sizeof(mem));
-    ty_chan_send(arena, ch, msg); /* the receiver may already have freed mem */
+    send_msg(arena, ch, msg, CHAN_HOLDS_ARENAS); /* the receiver may already have freed mem */
 }
 
 static int chan_recv_copy(SlabArena* arena, struct TyChan* ch, void* out, TyCopyFn copy,

@@ -22,6 +22,9 @@ impl<'a> IrBuilder<'a> {
         self.reg
             .push_type_decl("Str", "%struct.Str = type { i8*, i32 }".to_string());
 
+        self.reg
+            .push_type_decl("Chan", "%struct.Chan = type { i8 }".to_string());
+
         self.collect_enum_defs(module);
         self.register_module_sigs(module);
         self.register_runtime_decls();
@@ -75,17 +78,19 @@ impl<'a> IrBuilder<'a> {
             "declare void @ty_yield          ()",
             "declare void @ty_safepoint      ()",
             "declare void @ty_await          (i8*, i8*)",
-            "declare i8*  @ty_chan_new       (i64, i64)",
-            "declare void @ty_chan_send      (i8*, i8*, i8*)",
-            "declare i32  @ty_chan_recv      (i8*, i8*, i8*)",
-            "declare i32  @ty_chan_try_recv  (i8*, i8*, i8*)",
-            "declare void @ty_chan_close     (i8*)",
-            "declare void @ty_chan_send_copy     (i8*, i8*, i8*, void (i8*, i8*)*)",
-            "declare i32  @ty_chan_recv_copy     (i8*, i8*, i8*, void (i8*, i8*)*)",
-            "declare i32  @ty_chan_try_recv_copy (i8*, i8*, i8*, void (i8*, i8*)*)",
+            "declare %struct.Chan* @ty_chan_new_in (i8*, i64, i64)",
+            "declare void @ty_chan_send      (i8*, %struct.Chan*, i8*)",
+            "declare i32  @ty_chan_recv      (i8*, %struct.Chan*, i8*)",
+            "declare i32  @ty_chan_try_recv  (i8*, %struct.Chan*, i8*)",
+            "declare void @ty_chan_close     (%struct.Chan*)",
+            "declare void @ty_chan_send_copy     (i8*, %struct.Chan*, i8*, void (i8*, i8*)*)",
+            "declare i32  @ty_chan_recv_copy     (i8*, %struct.Chan*, i8*, void (i8*, i8*)*)",
+            "declare i32  @ty_chan_try_recv_copy (i8*, %struct.Chan*, i8*, void (i8*, i8*)*)",
             "declare void @ty_copy_str       (i8*, i8*)",
             "declare void @ty_copy_buf       (i8*, i8*)",
             "declare void @ty_copy_array     (i8*, i8*)",
+            "declare void @ty_copy_chan      (i8*, i8*)",
+            "declare void @ty_chan_drop      (i8*, %struct.Chan*)",
             "declare %struct.TyArray* @ty_array_from_fixed (i8*, i8*, i64, i64, i64, void (i8*, i8*)*)",
             "declare void             @ty_array_push       (i8*, %struct.TyArray*, i8*)",
             "declare %struct.TyArray* @ty_array_share      (%struct.TyArray*)",
@@ -121,11 +126,11 @@ impl<'a> IrBuilder<'a> {
             ("ty_await", "void", &["i8*"]),
             ("ty_yield", "void", &[]),
             ("ty_safepoint", "void", &[]),
-            ("ty_chan_new", "i8*", &["i64", "i64"]),
-            ("ty_chan_send", "void", &["i8*", "i8*"]),
-            ("ty_chan_recv", "i32", &["i8*", "i8*"]),
-            ("ty_chan_try_recv", "i32", &["i8*", "i8*"]),
-            ("ty_chan_close", "void", &["i8*"]),
+            ("ty_chan_new_in", "%struct.Chan*", &["i64", "i64"]),
+            ("ty_chan_send", "void", &["%struct.Chan*", "i8*"]),
+            ("ty_chan_recv", "i32", &["%struct.Chan*", "i8*"]),
+            ("ty_chan_try_recv", "i32", &["%struct.Chan*", "i8*"]),
+            ("ty_chan_close", "void", &["%struct.Chan*"]),
         ];
         for (name, ret, params) in sigs {
             self.reg.func_sigs.insert(

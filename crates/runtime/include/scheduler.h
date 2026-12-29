@@ -47,8 +47,8 @@ typedef struct TyCoro {
 	TyCtx ctx;
 	void (*fn)(void*, void*);
 	void* arg;
-	char* stack_base;
-	size_t stack_total;
+	struct SlotBlock* block; /* where its memory comes from */
+	char* stack_base; /* its slot there, starting with the guard page */
 	SlabArena* arena;
 	_Atomic(CoroState) state;
 	_Atomic(int) ref;
@@ -155,10 +155,16 @@ struct TyChan {
 	WaitNode* send_tail; /* valid only while send_q is non-NULL */
 	WaitNode* recv_tail; /* valid only while recv_q is non-NULL */
 	int closed;
+	_Atomic(int) refs;  /* tasks, messages and sockets that use it */
+	_Atomic(int) holds; /* TyChanHolds: what unread elements own */
 	/* Global registry so scheduler shutdown can close all channels and wake
-	 * parked coroutines (avoid shutdown drain hang on chan recv/send). */
+	 * parked coroutines (avoid shutdown drain hang on chan recv/send).
+	 * all_next also links the channels that chan_release() is freeing. */
 	struct TyChan* all_next;
+	struct TyChan** all_link; /* what points at this one */
 };
+
+typedef enum { CHAN_HOLDS_NOTHING, CHAN_HOLDS_BUFS, CHAN_HOLDS_ARENAS } TyChanHolds;
 
 /* ── scheduler lifecycle ─────────────────────────────────────────────────── */
 
@@ -224,8 +230,19 @@ SlabArena* ty_current_arena(void);
 /* ── channel API ─────────────────────────────────────────────────────────── */
 
 /* Create a channel with capacity `cap` slots of `elem_size` bytes each.
- * cap == 0 → synchronous (rendezvous) channel. */
+ * cap == 0 → synchronous (rendezvous) channel.
+ * It is freed after ty_chan_release() by the caller and everyone who retained
+ * it since; without that it lives until the program ends. */
 struct TyChan* ty_chan_new(size_t elem_size, size_t cap);
+void ty_chan_retain(struct TyChan* chan);
+void ty_chan_release(struct TyChan* chan);
+
+/* The same, released when `owner` is freed: how a task owns a channel. */
+struct TyChan* ty_chan_new_in(SlabArena* owner, size_t elem_size, size_t cap);
+/* A TyCopyFn: `arena` shares the channel in `slot` until it is freed. */
+void ty_copy_chan(SlabArena* arena, void* slot);
+/* Ends one such use early. */
+void ty_chan_drop(SlabArena* arena, struct TyChan* chan);
 
 /* Send `elem` (pointer to elem_size bytes) into chan.
  * Blocks (cooperative) if the channel is full. */

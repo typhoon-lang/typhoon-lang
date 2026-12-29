@@ -95,7 +95,6 @@ pub fn is_no_task_intrinsic(name: &str) -> bool {
         name,
         "ty_array_get_ptr"
             | "ty_yield"
-            | "ty_chan_new"
             | "ty_chan_close"
             | "slab_arena_new"
             | "ty_sys_write"
@@ -413,23 +412,50 @@ mod tests {
 
     #[test]
     fn values_for_another_task_are_copied_only_when_they_point_into_task_memory() {
-        let text = compile("struct M { id: Int32, name: Str } fn main() -> Int32 { let ms: ref chan<M> = chan<M>(); let ns: ref chan<Int32> = chan<Int32>(); let s = \"a\"; let n = 1; conc { ms.send(M { id: 1, name: s }); } conc { ns.send(n); } return 0; }");
+        let text = compile("struct M { id: Int32, name: Str } fn main() -> Int32 { let ms: ref chan<M> = chan<M>(); let ns: ref chan<Int32> = chan<Int32>(); let s = \"a\"; let n = 1; conc { ms.send(M { id: 1, name: s }); } conc { ns.send(n); } conc { let m = n; } return 0; }");
         assert!(text.contains("define void @__ty_copy_struct_M(i8* %task, i8* %slot)"));
         assert!(text.contains("void (i8*, i8*)* @__ty_copy_struct_M)"));
-        assert!(text.contains("@ty_chan_new(i64 24, i64 64)"), "message plus its memory");
-        assert!(text.contains("@ty_chan_new(i64 4, i64 64)"));
+        assert!(text.contains(", i64 24, i64 64)"), "message plus its memory");
+        assert!(text.contains(", i64 4, i64 64)"));
         assert!(text.contains("call void @ty_chan_send(i8*"), "numbers are not copied");
         assert!(text.contains(", void (i8*, i8*)* null)"), "nor captures without pointers");
+    }
+
+    #[test]
+    fn a_channel_is_released_when_its_block_ends_unless_it_may_live_on() {
+        let drops = |body: &str| {
+            let text = compile(&format!("fn keep(c: ref chan<Int32>) -> Int32 {{ return 0; }} fn main() -> Int32 {{ {body} }}"));
+            text.matches("call void @ty_chan_drop(").count()
+        };
+        assert_eq!(drops("let c = chan<Int32>(); c.send(1); return 0;"), 1);
+        assert_eq!(drops("let mut i = 0; while i < 9 { let c = chan<Int32>(); conc { c.send(1); } i += 1 } return 0;"), 1);
+        // One for each way out: `break`, `return` and the end of the block.
+        let ways = "let mut i = 0; while i < 9 { let c = chan<Int32>(); if i == 1 { break; } if i == 2 { return 1; } i += 1 } return 0;";
+        assert_eq!(drops(ways), 3);
+        assert_eq!(drops("let c = chan<Int32>(); keep(c); return 0;"), 0);
+        assert_eq!(drops("let c = chan<Int32>(); let d = c; return 0;"), 0);
+        assert_eq!(drops("let c = chan<Int32>(); let cs = [c]; return 0;"), 0);
+    }
+
+    #[test]
+    fn tasks_and_messages_share_channels() {
+        let text = compile("struct Ask { n: Int32, back: ref chan<Int32> } fn main() -> Int32 { let a = chan<Ask>(); let b = chan<Int32>(); conc { a.send(Ask { n: 1, back: b }); } return 0; }");
+        let copies = |ty: &str| {
+            let body = text.split(&format!("define void @__ty_copy_{ty}")).nth(1).unwrap();
+            body.split("ret void").next().unwrap().matches("call void @ty_copy_chan(").count()
+        };
+        assert_eq!(copies("struct_Ask"), 1, "inside a message");
+        assert_eq!(copies("closure"), 2, "captured by conc");
     }
 
     #[test]
     fn channels_are_sized_by_the_type_they_are_created_with() {
         for create in ["let c = chan<Str>();", "let c: ref chan<Str> = chan<Str>();", "let c: ref chan<Str> = chan();"] {
             let text = compile(&format!("fn main() -> Int32 {{ {create} c.send(\"a\"); return 0; }}"));
-            assert!(text.contains("@ty_chan_new(i64 16, i64 64)"), "{create}");
+            assert!(text.contains(", i64 16, i64 64)"), "{create}");
         }
         let text = compile("fn main() -> Int32 { let c = chan<Int64>(); return 0; }");
-        assert!(text.contains("@ty_chan_new(i64 8, i64 64)"));
+        assert!(text.contains(", i64 8, i64 64)"));
     }
 
     #[test]

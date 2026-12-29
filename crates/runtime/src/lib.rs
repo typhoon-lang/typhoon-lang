@@ -86,6 +86,11 @@ mod c_tests {
 
     c_test!(test_sched_races, "C_TEST_PATH_TEST_SCHED_RACES");
 
+    c_test!(test_coro_stress, "C_TEST_PATH_TEST_CORO_STRESS");
+    c_test!(
+        test_memory_lifetime,
+        "C_TEST_PATH_TEST_MEMORY_LIFETIME"
+    );
     c_test!(test_net_stress, "C_TEST_PATH_TEST_NET_STRESS");
     c_test!(test_stack_overflow, "C_TEST_PATH_TEST_STACK_OVERFLOW");
 

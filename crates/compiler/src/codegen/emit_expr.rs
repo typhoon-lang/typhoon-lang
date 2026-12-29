@@ -6,7 +6,7 @@
 use crate::ast::*;
 use crate::codegen::copy::copy_arg;
 use crate::codegen::ir_builder::IrBuilder;
-use crate::codegen::typeregistry::{IrFunction, TypeRegistry};
+use crate::codegen::typeregistry::{IrFunction, TypeRegistry, CHAN_TY};
 use crate::codegen::{
     array_elem_type_from_str, is_no_task_intrinsic, link_symbol_name, parse_enum_from_mangled,
     runtime_intrinsic_name,
@@ -698,7 +698,7 @@ impl<'a> IrBuilder<'a> {
         let base_val = self.emit_borrowed(base);
         let base_ty = self.expr_llvm_type(base);
 
-        if base_ty == "i8*" {
+        if base_ty == CHAN_TY {
             match field.name.as_str() {
                 "send" => return self.emit_chan_send(&base_val, args),
                 "recv" => return self.emit_chan_recv(call_expr, &base_val),
@@ -818,7 +818,7 @@ impl<'a> IrBuilder<'a> {
             let raw = self.tmp();
             self.emit(format!("  {} = bitcast {}* {} to i8*", raw, val_ty, slot));
             let tv = self.emit_task_load();
-            let args = format!("i8* {}, i8* {}, i8* {}", tv, chan_val, raw);
+            let args = format!("i8* {}, {} {}, i8* {}", tv, CHAN_TY, chan_val, raw);
             let call = match self.copy_fn(&val_ty) {
                 Some(copy) => format!(
                     "  call void @ty_chan_send_copy({}, {})",
@@ -834,11 +834,12 @@ impl<'a> IrBuilder<'a> {
 
     fn emit_chan_new(&mut self, elem_ty: &str) -> String {
         let slot_size = self.chan_slot_size(elem_ty);
+        let task = self.emit_task_load();
         let tmp = self.tmp();
         // Always buffered, so that a producer can finish before anyone receives.
         self.emit(format!(
-            "  {} = call i8* @ty_chan_new(i64 {}, i64 64)",
-            tmp, slot_size
+            "  {} = call {} @ty_chan_new_in(i8* {}, i64 {}, i64 64)",
+            tmp, CHAN_TY, task, slot_size
         ));
         tmp
     }
@@ -853,7 +854,7 @@ impl<'a> IrBuilder<'a> {
         chan: &str,
         out: &str,
     ) {
-        let args = format!("i8* {}, i8* {}, i8* {}", task, chan, out);
+        let args = format!("i8* {}, {} {}, i8* {}", task, CHAN_TY, chan, out);
         let call = match self.copy_fn(elem_ty) {
             Some(copy) => format!(
                 "  {} = call i32 @{}_copy({}, {})",

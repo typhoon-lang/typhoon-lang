@@ -5,6 +5,8 @@
 
 use crate::ast::*;
 use crate::codegen::ir_builder::{IrBuilder};
+use crate::codegen::typeregistry::CHAN_TY;
+use crate::free_names::chan_escapes;
 
 // ── Statement emission ────────────────────────────────────────────────────────
 
@@ -27,9 +29,21 @@ impl<'a> IrBuilder<'a> {
     /// Emit all statements in `block`. Returns true if a terminator was emitted.
     pub fn emit_block_stmts(&mut self, block: &Block, ret_ty: &str) -> bool {
         self.annotate_span(&block.span);
-        for stmt in &block.statements {
+        let outer_chans = self.scoped_chans.len();
+        for (i, stmt) in block.statements.iter().enumerate() {
             if self.emit_stmt(stmt, ret_ty) {
+                self.scoped_chans.truncate(outer_chans);
                 return true;
+            }
+            if let StatementKind::LetBinding { pattern, initializer, .. } = &stmt.node {
+                let init = &initializer.node;
+                let name = pattern.get_identifier().map(|id| id.name.as_str());
+                let rest = &block.statements[i + 1..];
+                if let Some(name) = name.filter(|_| init.is_chan_call() || init.chan_constructor_type().is_some()) {
+                    if !chan_escapes(name, rest, block.trailing_expression.as_deref()) {
+                        self.scoped_chans.push(self.locals[name].clone());
+                    }
+                }
             }
         }
         // Before exiting the block, emit slab_free for everything dying here.
@@ -40,7 +54,20 @@ impl<'a> IrBuilder<'a> {
                 }
             }
         }
+        self.emit_chan_drops(outer_chans);
+        self.scoped_chans.truncate(outer_chans);
         false
+    }
+
+    /// Release the channels of every block we are leaving. Without this they
+    /// would live until the task ends, which a server's main task never does.
+    fn emit_chan_drops(&mut self, outer: usize) {
+        for slot in self.scoped_chans[outer..].to_vec() {
+            let chan = self.tmp();
+            self.emit(format!("  {} = load {}, {}* {}", chan, CHAN_TY, CHAN_TY, slot));
+            let task = self.emit_task_load();
+            self.emit(format!("  call void @ty_chan_drop(i8* {}, {} {})", task, CHAN_TY, chan));
+        }
     }
 
     /// Emit one statement. Returns true if it is a terminator.
@@ -48,6 +75,7 @@ impl<'a> IrBuilder<'a> {
         match &stmt.node {
             StatementKind::Return(Some(expr)) => {
                 let val = self.emit_expr(expr);
+                self.emit_chan_drops(0);
                 if ret_ty == "void" {
                     self.emit("  ret void".to_string());
                 } else {
@@ -57,16 +85,19 @@ impl<'a> IrBuilder<'a> {
                 true
             }
             StatementKind::Return(None) => {
+                self.emit_chan_drops(0);
                 self.emit("  ret void".to_string());
                 true
             }
             StatementKind::Break => {
-                let (_, end) = self.loop_labels.last().unwrap().clone();
+                let (_, end, outer_chans) = self.loop_labels.last().unwrap().clone();
+                self.emit_chan_drops(outer_chans);
                 self.emit(format!("  br label %{}", end));
                 true
             }
             StatementKind::Continue => {
-                let (start, _) = self.loop_labels.last().unwrap().clone();
+                let (start, _, outer_chans) = self.loop_labels.last().unwrap().clone();
+                self.emit_chan_drops(outer_chans);
                 self.emit(format!("  br label %{}", start));
                 true
             }
@@ -103,7 +134,7 @@ impl<'a> IrBuilder<'a> {
                     .map(|b| self.in_scope(|s| s.emit_block_stmts(b, ret_ty)))
                     .unwrap_or(false);
                 if !else_term {
-                    if let Some((loop_start, _)) = self.loop_labels.last().cloned() {
+                    if let Some((loop_start, ..)) = self.loop_labels.last().cloned() {
                         self.emit(format!("  br label %{}", loop_start));
                     } else {
                         self.emit(format!("  br label %{}", merge_lbl));
@@ -201,7 +232,7 @@ impl<'a> IrBuilder<'a> {
                 let start = self.label("while_start");
                 let body_lbl = self.label("while_body");
                 let end = self.label("while_end");
-                self.loop_labels.push((start.clone(), end.clone()));
+                self.loop_labels.push((start.clone(), end.clone(), self.scoped_chans.len()));
                 self.emit(format!("  br label %{}", start));
                 self.emit(format!("{}:", start));
                 let cond = self.emit_expr(condition);
@@ -240,7 +271,7 @@ impl<'a> IrBuilder<'a> {
                 let end = self.label("for_end");
                 // `continue` must still advance the index.
                 let next_lbl = self.label("for_next");
-                self.loop_labels.push((next_lbl.clone(), end.clone()));
+                self.loop_labels.push((next_lbl.clone(), end.clone(), self.scoped_chans.len()));
                 self.emit(format!("  br label %{}", start));
                 self.emit(format!("{}:", start));
 
@@ -297,7 +328,7 @@ impl<'a> IrBuilder<'a> {
             LoopKindKind::Block(b) => {
                 let start = self.label("loop_start");
                 let end = self.label("loop_end");
-                self.loop_labels.push((start.clone(), end.clone()));
+                self.loop_labels.push((start.clone(), end.clone(), self.scoped_chans.len()));
                 self.emit(format!("  br label %{}", start));
                 self.emit(format!("{}:", start));
                 if !self.emit_block_stmts(b, ret_ty) {

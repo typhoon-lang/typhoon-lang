@@ -45,10 +45,10 @@ static const int32_t SIZE_CLASS_BYTES[NUM_SIZE_CLASSES] = {
 
 /* ── generation tagging (header cookie) ───────────────────────────────────────
  *
- * Each allocation gets a SlotCookie immediately before the user pointer.
- * The cookie stores the arena's generation at allocation time.
- * On task death, arena->generation increments. Any stale pointer from
- * outside the dead arena will have a mismatched cookie and abort on access.
+ * Each allocation gets a SlotCookie immediately before the user pointer, which
+ * stores the arena's generation. No two arenas of a run have the same one, so a
+ * pointer into another task's memory, or into a finished task's memory that a
+ * new task now uses, has a mismatched cookie and aborts on access.
  */
 typedef struct SlotCookie {
     uint64_t generation;
@@ -123,13 +123,9 @@ typedef struct BumpPage {
 static BumpPage* bump_page_new(size_t capacity, int first) {
     size_t total = sizeof(BumpPage) + capacity;
     BumpPage* pg = (BumpPage*)vm_reserve(total);
-#ifdef MADV_NOHUGEPAGE
-    /* Linux may back this with 2 MB huge pages, and then every task costs 2 MB.
-     * Tell it before the first write. A task that outgrows its first page can
-     * use them; small pages (messages) are never big enough. */
-    if (first && total == ARENA_PAGE_SIZE) madvise(pg, total, MADV_NOHUGEPAGE);
-#endif
-    (void)first;
+    /* With 2 MB pages every task would cost 2 MB. A task that outgrows this
+     * page can use them; small pages (messages) are never big enough. */
+    if (first && total == ARENA_PAGE_SIZE) ty_vm_small_pages(pg, total);
     pg->next     = NULL;
     pg->bump_ptr = (uint8_t*)(pg + 1);
     pg->end      = pg->bump_ptr + capacity;
@@ -154,8 +150,16 @@ typedef struct FreeNode {
 /* ── arena ────────────────────────────────────────────────────────────────────
  */
 
+typedef struct OnFree {
+    struct OnFree* next;
+    void (*fn)(void*);
+    void* ptr;
+} OnFree;
+
 typedef struct SlabArena {
     BumpPage*     current_page;
+    BumpPage*     first_page; /* the caller's, see slab_arena_init, or NULL */
+    OnFree*       on_free;
     OversizedHdr* oversized;
     FreeNode*     free_lists[NUM_SIZE_CLASSES];
     uint64_t      generation;
@@ -181,39 +185,73 @@ static void* arena_realloc(SlabArena* arena, void* ptr,
  * The SlabArena header is carved from the start of the first bump page
  * so no allocation outside the arena is ever needed.
  */
-static SlabArena* arena_new(size_t page_size) {
-    size_t cap = page_size - sizeof(BumpPage);
-    BumpPage* pg = bump_page_new(cap, 1);
+static SlabArena* arena_init(BumpPage* pg, size_t page_size) {
+    static _Atomic(uint64_t) last_generation; /* 0 = uninitialized / freed */
     uint8_t* ptr = align_up(pg->bump_ptr, 16);
     SlabArena* arena = (SlabArena*)ptr;
     pg->bump_ptr = ptr + sizeof(SlabArena);
 
     arena->current_page = pg;
+    arena->first_page = NULL;
+    arena->on_free = NULL;
     arena->oversized = NULL;
-    arena->generation = 1; /* start at 1 so 0 = uninitialized / freed */
+    arena->generation = (uint64_t)atomic_fetch_add_explicit(&last_generation, 1, memory_order_relaxed) + 1;
     arena->page_size = page_size;
     for (int i = 0; i < NUM_SIZE_CLASSES; i++)
         arena->free_lists[i] = NULL;
     return arena;
 }
 
+static SlabArena* arena_new(size_t page_size) {
+    return arena_init(bump_page_new(page_size - sizeof(BumpPage), 1), page_size);
+}
+
 SlabArena* slab_arena_new(void) { return arena_new(ARENA_PAGE_SIZE); }
 SlabArena* slab_arena_new_small(void) { return arena_new(SMALL_PAGE_SIZE); }
 
+SlabArena* slab_arena_init(void* mem, size_t size) {
+    BumpPage* pg = (BumpPage*)mem;
+    pg->next     = NULL;
+    pg->bump_ptr = (uint8_t*)(pg + 1);
+    pg->end      = (uint8_t*)mem + size;
+    SlabArena* arena = arena_init(pg, ARENA_PAGE_SIZE);
+    arena->first_page = pg;
+    return arena;
+}
+
+void slab_arena_on_free(SlabArena* arena, void (*fn)(void*), void* ptr) {
+    OnFree* f = (OnFree*)arena_alloc(arena, sizeof(OnFree), 8);
+    f->next = arena->on_free;
+    f->fn = fn;
+    f->ptr = ptr;
+    arena->on_free = f;
+}
+
+int slab_arena_cancel(SlabArena* arena, void (*fn)(void*), void* ptr) {
+    for (OnFree** p = &arena->on_free; *p; p = &(*p)->next) {
+        OnFree* f = *p;
+        if (f->fn != fn || f->ptr != ptr) continue;
+        *p = f->next;
+        arena_free_slot(arena, f, sizeof(OnFree));
+        return 1;
+    }
+    return 0;
+}
+
 /*
- * slab_arena_free — release the entire arena in two passes:
- *   1. all dedicated oversized pages
- *   2. all bump pages (the first page holds the SlabArena header)
+ * slab_arena_free — release the entire arena in three passes:
+ *   1. everything registered with slab_arena_on_free
+ *   2. all dedicated oversized pages
+ *   3. all bump pages (the first page holds the SlabArena header)
  * Individual slab_free calls before this are optional.
- *
- * Increments generation so any stale external pointers fail cookie check.
  */
 void slab_arena_free(SlabArena* arena) {
     if (!arena) return;
 
-    /* Bump generation FIRST — any live external pointer with old cookie
-     * will now fail validation on next access. */
-    arena->generation++;
+    for (OnFree* f = arena->on_free; f; f = f->next) f->fn(f->ptr);
+
+    /* No cookie is 0, so any pointer still in use fails its next check. */
+    arena->generation = 0;
 
     OversizedHdr* oh = arena->oversized;
     while (oh) {
@@ -223,8 +261,9 @@ void slab_arena_free(SlabArena* arena) {
         oh = next;
     }
 
+    BumpPage* first = arena->first_page;
     BumpPage* pg = arena->current_page;
-    while (pg) {
+    while (pg != first) { /* the oldest page: the caller's, or NULL after ours */
         BumpPage* prev = pg->next;
         size_t sz = (size_t)(pg->end - (uint8_t*)pg);
         vm_release(pg, sz);
@@ -254,7 +293,7 @@ static void* arena_bump_raw(SlabArena* arena, size_t size, size_t align) {
     if (size + align + COOKIE_SIZE > new_cap)
         new_cap = size + align + COOKIE_SIZE;
 
-    BumpPage* np = bump_page_new(new_cap, 0);
+    BumpPage* np = bump_page_new(new_cap, arena->current_page == arena->first_page);
     np->next = arena->current_page;
     arena->current_page = np;
     return bump_take(np, arena->generation, size, align);

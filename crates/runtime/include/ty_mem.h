@@ -24,7 +24,14 @@ typedef struct SlabArena SlabArena;
 
 SlabArena* slab_arena_new(void);
 SlabArena* slab_arena_new_small(void); /* same, for a few small values */
+/* The same, starting in `size` bytes at `mem`, which stay the caller's. */
+SlabArena* slab_arena_init(void* mem, size_t size);
 void       slab_arena_free(SlabArena* arena);
+
+/* Calls fn(ptr) when the arena is freed: for things it uses but does not hold. */
+void slab_arena_on_free(SlabArena* arena, void (*fn)(void*), void* ptr);
+/* Takes back one such request, the latest. Returns 0 if there is none. */
+int  slab_arena_cancel(SlabArena* arena, void (*fn)(void*), void* ptr);
 
 /* Helper: map allocation size to runtime size class (exported for scheduler) */
 int32_t    size_to_class(size_t size);
@@ -34,7 +41,7 @@ int32_t    size_to_class(size_t size);
 void* slab_alloc(SlabArena* arena, int32_t size_class);
 void  slab_free(SlabArena* arena, void* ptr, int32_t size_class);
 void* slab_alloc_sized(SlabArena* arena, int64_t size);
-/* Verify that ptr was allocated from arena and belongs to the current generation.
+/* Verify that ptr was allocated from arena, by the ID that no two arenas share.
  * Returns 1 if valid, 0 if stale/NULL/wrong arena. Safe to call on any pointer. */
 int slab_verify_generation(SlabArena* arena, void* ptr);
 

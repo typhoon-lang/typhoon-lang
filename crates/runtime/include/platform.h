@@ -110,6 +110,22 @@ static inline void* ty_vm_alloc(size_t size) {
 	return (p == MAP_FAILED) ? NULL : p;
 }
 static inline void ty_vm_free(void* p, size_t size) { munmap(p, size); }
+/* Gives the memory back but keeps the addresses; the contents are lost. */
+static inline void ty_vm_discard(void* p, size_t size) {
+#ifdef __linux__
+	madvise(p, size, MADV_DONTNEED);
+#else
+	madvise(p, size, MADV_FREE); /* MADV_DONTNEED keeps the memory here */
+#endif
+}
+/* Linux may back a big area with 2 MB pages; tell it before the first write. */
+static inline void ty_vm_small_pages(void* p, size_t size) {
+#ifdef MADV_NOHUGEPAGE
+	madvise(p, size, MADV_NOHUGEPAGE);
+#else
+	(void)p; (void)size;
+#endif
+}
 static inline int ty_vm_guard(void* p, size_t size) {
 	return mprotect(p, size, PROT_NONE) == 0 ? 1 : 0;
 }
@@ -251,6 +267,8 @@ static inline void ty_ctx_init(TyCtx* ctx, void* stack_bottom, size_t stack_size
 
 #endif
 
+static inline void ty_ctx_free(TyCtx* ctx) { (void)ctx; } /* the stack is the caller's */
+
 /* ── sleep ───────────────────────────────────────────────────────────────── */
 static inline void ty_sleep_ns(long ns) {
 	struct timespec ts = { .tv_sec = 0, .tv_nsec = ns };
@@ -361,6 +379,10 @@ static inline void* ty_vm_alloc(size_t size) {
 static inline void ty_vm_free(void* p, size_t size) {
 	(void)size; VirtualFree(p, 0, MEM_RELEASE);
 }
+static inline void ty_vm_discard(void* p, size_t size) {
+	VirtualAlloc(p, size, MEM_RESET, PAGE_READWRITE);
+}
+static inline void ty_vm_small_pages(void* p, size_t size) { (void)p; (void)size; }
 static inline int ty_vm_guard(void* p, size_t size) {
 	DWORD old;
 	return VirtualProtect(p, size, PAGE_NOACCESS, &old) ? 1 : 0;
@@ -462,6 +484,8 @@ static inline void ty_ctx_init(TyCtx* ctx, void* stack, size_t stack_size,
 	ctx->fiber = CreateFiberEx(stack_size, stack_size, 0,
 		ty__fiber_entry, ctx);
 }
+
+static inline void ty_ctx_free(TyCtx* ctx) { DeleteFiber(ctx->fiber); }
 
 static inline void ty_ctx_swap(TyCtx* from, TyCtx* to) {
 	/* 'from' is the scheduler ctx; it was set up with ConvertThreadToFiber

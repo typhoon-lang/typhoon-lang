@@ -55,6 +55,9 @@ pub struct IrFunction {
     pub annotations: Vec<String>,
 }
 
+/// `chan<T>` and `ref chan<T>`: a pointer to the runtime's `struct TyChan`.
+pub const CHAN_TY: &str = "%struct.Chan*";
+
 /// Touch a large frame page by page on entry, so that it cannot jump over the
 /// guard page below a task's stack. The Windows ABI does this by itself.
 pub const STACK_PROBE: &str = if cfg!(windows) {
@@ -319,8 +322,13 @@ impl TypeRegistry {
 
         match ty_name {
             "Array" => return "%struct.TyArray*".to_string(),
-            "Chan" => return "i8*".to_string(),
-            "Ref" => return "i8*".to_string(),
+            "Chan" | "chan" => return CHAN_TY.to_string(),
+            "Ref" => {
+                return match ty.node.generic_args.first().map(|t| t.node.name.as_str()) {
+                    Some("Chan" | "chan") => CHAN_TY.to_string(),
+                    _ => "i8*".to_string(),
+                }
+            }
             "Str" => return "%struct.Str*".to_string(),
             _ => {}
         }
@@ -362,14 +370,19 @@ impl TypeRegistry {
                 "Int64" => "i64".to_string(),
                 "Bool" => "i1".to_string(),
                 "Str" => "%struct.Str*".to_string(),
-                "Chan" | "chan" => "i8*".to_string(),
+                "Chan" | "chan" => CHAN_TY.to_string(),
                 n if self.opaque_structs.contains(n) => format!("%struct.{}*", n),
                 n if n.starts_with("%") => n.to_string(),
                 n => format!("%struct.{}", n),
             },
-            InferType::App(name, args) if name == "Ref" && args.len() == 1 => "i8*".to_string(),
+            InferType::App(name, args) if name == "Ref" && args.len() == 1 => match &args[0] {
+                InferType::Con(n) | InferType::App(n, _) if n == "Chan" || n == "chan" => {
+                    CHAN_TY.to_string()
+                }
+                _ => "i8*".to_string(),
+            },
             InferType::App(name, _) if name == "Array" => "%struct.TyArray*".to_string(),
-            InferType::App(name, _) if name == "Chan" => "i8*".to_string(),
+            InferType::App(name, _) if name == "Chan" => CHAN_TY.to_string(),
             InferType::App(name, args) => {
                 let llvm_args: Vec<String> =
                     args.iter().map(|a| self.lower_infer_type(a)).collect();

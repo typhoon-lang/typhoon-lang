@@ -17,8 +17,21 @@ pub fn free_names_in(exprs: &[Expression]) -> Vec<String> {
     names.free
 }
 
+/// Whether channel `name`, created just before `rest`, may still be used when
+/// its block ends. Sending and receiving end before that, and a `conc` block
+/// has its own share of the channel; any other use could store it somewhere.
+/// `trailing`, the value of the block, is computed after the block has ended.
+pub fn chan_escapes(name: &str, rest: &[Statement], trailing: Option<&Expression>) -> bool {
+    let mut names = FreeNames { only_escapes: true, ..Default::default() };
+    rest.iter().for_each(|s| names.stmt(s));
+    names.only_escapes = false;
+    trailing.into_iter().for_each(|e| names.expr(e));
+    names.free.iter().any(|n| n == name)
+}
+
 #[derive(Default)]
 struct FreeNames {
+    only_escapes: bool,
     bound: Vec<String>,
     free: Vec<String>,
 }
@@ -73,6 +86,7 @@ impl FreeNames {
                 self.bound.push(name.name.clone());
             }
             StatementKind::Expression(expr) | StatementKind::Return(Some(expr)) => self.expr(expr),
+            StatementKind::Conc { .. } if self.only_escapes => {}
             StatementKind::Conc { body } => self.block(body),
             StatementKind::Loop { kind, body } => self.scoped(|s| {
                 match &kind.node {
@@ -129,7 +143,12 @@ impl FreeNames {
                 self.expr(right);
             }
             ExpressionKind::Call { func, args } => {
-                self.expr(func);
+                let chan_use = matches!(&func.node, ExpressionKind::FieldAccess { base, field }
+                    if matches!(base.node, ExpressionKind::Identifier(_))
+                        && matches!(field.name.as_str(), "send" | "recv" | "try_recv"));
+                if !(chan_use && self.only_escapes) {
+                    self.expr(func);
+                }
                 args.iter().for_each(|e| self.expr(e));
             }
             ExpressionKind::StructInit { fields, .. } => {

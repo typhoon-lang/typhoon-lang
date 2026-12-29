@@ -21,29 +21,7 @@ impl<'a> IrBuilder<'a> {
             })
             .unwrap_or_else(|| self.expr_llvm_type(scrutinee_expr));
         match &pattern.node {
-            PatternKind::Wildcard => "1".to_string(),
-            PatternKind::Identifier(id) => {
-                if let Some(slot) = self.locals.get(&id.name).cloned() {
-                    let pat_ty = self
-                        .locals_type
-                        .get(&id.name)
-                        .cloned()
-                        .unwrap_or_else(|| actual_ty.clone());
-                    let loaded = self.tmp();
-                    self.emit(format!(
-                        "  {} = load {}, {}* {}",
-                        loaded, pat_ty, pat_ty, slot
-                    ));
-                    let cmp = self.tmp();
-                    self.emit(format!(
-                        "  {} = icmp eq {} {}, {}",
-                        cmp, actual_ty, scrutinee_val, loaded
-                    ));
-                    cmp
-                } else {
-                    "1".to_string()
-                }
-            }
+            PatternKind::Wildcard | PatternKind::Identifier(_) => "1".to_string(),
             PatternKind::Literal(lit) => match &lit.kind {
                 LiteralKind::Int(v, _) => {
                     let tmp = self.tmp();
@@ -163,9 +141,7 @@ impl<'a> IrBuilder<'a> {
         match &pattern.node {
             PatternKind::Wildcard | PatternKind::Literal(_) => {}
             PatternKind::Identifier(id) => {
-                if self.locals.contains_key(&id.name) {
-                    return;
-                }
+                self.mutable_vars.remove(&id.name);
                 let slot = self.tmp();
                 self.emit_alloca(&slot, ty);
                 let val = self.share_if_array(val.to_string(), ty);

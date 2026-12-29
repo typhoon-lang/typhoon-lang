@@ -145,7 +145,7 @@ impl<'a> IrBuilder<'a> {
         let saved_types = self.locals_type.clone();
         self.bind_pattern_value(pattern, matched, &match_val);
         let ret_ty = self.current_fn_ret_ty.clone();
-        let then_term = self.emit_block_stmts(then, &ret_ty);
+        let then_term = self.in_scope(|s| s.emit_block_stmts(then, &ret_ty));
         if !then_term {
             if let Some(trail) = &then.trailing_expression {
                 let v = self.emit_expr(trail);

@@ -3,7 +3,20 @@ use crate::error::SimpleError;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
 use crate::span::Span;
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+/// The names to rename inside the scope of a pattern: its variables hide
+/// functions of the same name.
+fn hide_binders(aliases: &mut Cow<HashMap<String, String>>, pattern: &Pattern) {
+    let mut binders = HashMap::new();
+    pattern.collect_binders(&mut binders);
+    for name in binders.keys() {
+        if aliases.contains_key(name) {
+            aliases.to_mut().remove(name);
+        }
+    }
+}
 
 pub struct Desugar {
     next_tmp: usize,
@@ -193,8 +206,20 @@ impl Desugar {
         fn max_id_stmt(stmt: &Statement) -> u32 {
             let mut max_id = stmt.id.0;
             match &stmt.node {
-                StatementKind::LetBinding { initializer, .. } => {
+                StatementKind::LetBinding {
+                    initializer,
+                    else_block,
+                    ..
+                } => {
                     max_id = max_id.max(max_id_expr(initializer));
+                    if let Some(b) = else_block {
+                        for s in &b.statements {
+                            max_id = max_id.max(max_id_stmt(s));
+                        }
+                        if let Some(t) = &b.trailing_expression {
+                            max_id = max_id.max(max_id_expr(t));
+                        }
+                    }
                 }
                 StatementKind::Expression(e) => max_id = max_id.max(max_id_expr(e)),
                 StatementKind::Return(Some(e)) => max_id = max_id.max(max_id_expr(e)),
@@ -345,13 +370,17 @@ impl Desugar {
                 body,
                 ..
             } => {
+                let mut inner = Cow::Borrowed(aliases);
                 for p in params {
                     self.rename_type(&mut p.type_annotation, aliases);
+                    if aliases.contains_key(&p.name.name) {
+                        inner.to_mut().remove(&p.name.name);
+                    }
                 }
                 if let Some(ret) = return_type {
                     self.rename_type(ret, aliases);
                 }
-                self.rename_block(body, aliases);
+                self.rename_block(body, &inner);
             }
             DeclarationKind::Struct { fields, .. } => {
                 for (_id, ty) in fields {
@@ -437,25 +466,39 @@ impl Desugar {
     }
 
     fn rename_block(&self, block: &mut Block, aliases: &HashMap<String, String>) {
+        let mut aliases = Cow::Borrowed(aliases);
         for stmt in &mut block.statements {
-            self.rename_statement(stmt, aliases);
+            self.rename_statement(stmt, &aliases);
+            match &stmt.node {
+                StatementKind::LetBinding { pattern, .. } => hide_binders(&mut aliases, pattern),
+                StatementKind::Const { name, .. } if aliases.contains_key(&name.name) => {
+                    aliases.to_mut().remove(&name.name);
+                }
+                _ => {}
+            }
         }
         if let Some(expr) = &mut block.trailing_expression {
-            self.rename_expression(expr, aliases);
+            self.rename_expression(expr, &aliases);
         }
     }
 
     fn rename_statement(&self, stmt: &mut Statement, aliases: &HashMap<String, String>) {
         match &mut stmt.node {
             StatementKind::LetBinding {
+                pattern,
                 type_annotation,
                 initializer,
+                else_block,
                 ..
             } => {
+                self.rename_pattern(pattern, aliases);
                 if let Some(ty) = type_annotation {
                     self.rename_type(ty, aliases);
                 }
                 self.rename_expression(initializer, aliases);
+                if let Some(block) = else_block {
+                    self.rename_block(block, aliases);
+                }
             }
             StatementKind::Expression(expr) => self.rename_expression(expr, aliases),
             StatementKind::Return(Some(expr)) => self.rename_expression(expr, aliases),
@@ -475,7 +518,11 @@ impl Desugar {
             }
             StatementKind::Loop { kind, body } => {
                 self.rename_loop_kind(kind, aliases);
-                self.rename_block(body, aliases);
+                let mut aliases = Cow::Borrowed(aliases);
+                if let LoopKindKind::For { pattern, .. } = &kind.node {
+                    hide_binders(&mut aliases, pattern);
+                }
+                self.rename_block(body, &aliases);
             }
             StatementKind::If {
                 condition,
@@ -494,15 +541,21 @@ impl Desugar {
             StatementKind::Match { expr, arms } => {
                 self.rename_expression(expr, aliases);
                 for arm in arms {
-                    self.rename_pattern(&mut arm.node.pattern, aliases);
-                    if let Some(g) = &mut arm.node.guard {
-                        self.rename_expression(g, aliases);
-                    }
-                    self.rename_expression(&mut arm.node.body, aliases);
+                    self.rename_arm(arm, aliases);
                 }
             }
             StatementKind::Empty => {}
         }
+    }
+
+    fn rename_arm(&self, arm: &mut MatchArm, aliases: &HashMap<String, String>) {
+        self.rename_pattern(&mut arm.node.pattern, aliases);
+        let mut aliases = Cow::Borrowed(aliases);
+        hide_binders(&mut aliases, &arm.node.pattern);
+        if let Some(g) = &mut arm.node.guard {
+            self.rename_expression(g, &aliases);
+        }
+        self.rename_expression(&mut arm.node.body, &aliases);
     }
 
     fn rename_loop_kind(&self, kind: &mut LoopKind, aliases: &HashMap<String, String>) {
@@ -515,7 +568,9 @@ impl Desugar {
             } => {
                 self.rename_pattern(pattern, aliases);
                 self.rename_expression(iterator, aliases);
-                self.rename_block(body, aliases);
+                let mut aliases = Cow::Borrowed(aliases);
+                hide_binders(&mut aliases, pattern);
+                self.rename_block(body, &aliases);
             }
             LoopKindKind::While { condition, body } => {
                 self.rename_expression(condition, aliases);
@@ -625,11 +680,7 @@ impl Desugar {
             } => {
                 self.rename_expression(scrutinee, aliases);
                 for arm in arms {
-                    self.rename_pattern(&mut arm.node.pattern, aliases);
-                    if let Some(g) = &mut arm.node.guard {
-                        self.rename_expression(g, aliases);
-                    }
-                    self.rename_expression(&mut arm.node.body, aliases);
+                    self.rename_arm(arm, aliases);
                 }
             }
             ExpressionKind::TryOperator { expr: inner } => self.rename_expression(inner, aliases),
@@ -641,7 +692,9 @@ impl Desugar {
             } => {
                 self.rename_pattern(pattern, aliases);
                 self.rename_expression(matched, aliases);
-                self.rename_block(then, aliases);
+                let mut inner = Cow::Borrowed(aliases);
+                hide_binders(&mut inner, pattern);
+                self.rename_block(then, &inner);
                 if let Some(e) = else_branch {
                     self.rename_expression(e, aliases);
                 }
@@ -666,7 +719,17 @@ impl Desugar {
 
     fn desugar_statement(&mut self, stmt: &mut Statement) -> Result<(), SimpleError> {
         match &mut stmt.node {
-            StatementKind::LetBinding { initializer, .. } => self.desugar_expression(initializer),
+            StatementKind::LetBinding {
+                initializer,
+                else_block,
+                ..
+            } => {
+                self.desugar_expression(initializer)?;
+                match else_block {
+                    Some(block) => self.desugar_block(block),
+                    None => Ok(()),
+                }
+            }
             StatementKind::Expression(expr) => self.desugar_expression(expr),
             StatementKind::Return(Some(expr)) => self.desugar_expression(expr),
             StatementKind::Return(None) => Ok(()),

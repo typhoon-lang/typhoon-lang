@@ -1,0 +1,101 @@
+namespace main
+
+use std::option::Some;
+
+// Variables and patterns that share a name with a function or an outer variable,
+// `let mut` with a pattern, and calls inside `let ... else`. Exits with the number of the first
+// failing check, 0 on success.
+
+fn same(n: Int32) -> Int32 { return n; }
+fn twice(n: Int32) -> Int32 { return n + n; }
+
+fn as_param(same: Int32) -> Int32 { return same + 1; }
+
+fn in_match(xs: [Int32]) -> Int32 {
+  match xs[0] {
+    Some(same) => { return same + 1; },
+    _ => { return 0; }
+  }
+}
+
+fn in_else(xs: [Int32]) -> Int32 {
+  let Some(v) = xs[9] else { return twice(3) |> same(); };
+  return v;
+}
+
+fn hides_outer(xs: [Int32]) -> Int32 {
+  let mut x = 7
+  let mut n = 0
+  if n == 0 {
+    let mut x = 1
+    x += 1
+    n = x
+  } else {
+    let x = 3
+    n = x
+  }
+  if n != 2 { return 20; }
+  if x != 7 { return 21; }
+  while n < 5 { let mut x = 50
+    x += 1
+    n += 1 }
+  for x in [8, 9] { n = x }
+  if x != 7 { return 22; }
+
+  let mut ys = xs
+  match ys[0] { Some(x) => { n = x; }, _ => { return 23; } }
+  if n != 40 { return 24; }
+  if n == 40 {
+    let Some(x) = ys[1] else { return 25; };
+    n = x
+  }
+  if n != 2 { return 26; }
+  if let Some(x) = ys[0] { n = x + 1; }
+  if n != 41 { return 28; }
+  if let Some(x) = ys[9] { n = x; } else { n = 5; }
+  if n != 5 { return 29; }
+  if x != 7 { return 27; }
+  return 0;
+}
+
+fn captured() -> Int32 {
+  let x = 42
+  let mut n = 0
+  if n == 0 { let mut x = 1
+    x += 1
+    n = x }
+  let ch: ref Chan<Int32> = chan()
+  conc { ch.send(x) }
+  let Some(got) = ch.recv() else { return 30; };
+  if got != 42 { return 31; }
+  return 0;
+}
+
+fn main() -> Int32 {
+  let mut xs = [40, 2]
+  if as_param(1) != 2 { return 1; }
+  if in_match(xs) != 41 { return 2; }
+  if in_else(xs) != 6 { return 3; }
+
+  let mut total = 0
+  for same in xs { total += same }
+  if total != 42 { return 4; }
+  if same(5) != 5 { return 5; }
+
+  let mut Some(same) = xs[0] else { return 6; };
+  same += 2
+  if same != 42 { return 7; }
+
+  let mut rows = [[1], [2]]
+  let mut Some(row) = rows[1] else { return 8; };
+  row[0] = 5
+  row += 6
+  if row.len() != 2 { return 9; }
+  let Some(kept) = rows[1] else { return 10; };
+  let Some(first) = kept[0] else { return 11; };
+  if first != 2 { return 12; }
+
+  let hidden: Int32 = hides_outer([40, 2])
+  if hidden != 0 { return hidden; }
+  return captured();
+}

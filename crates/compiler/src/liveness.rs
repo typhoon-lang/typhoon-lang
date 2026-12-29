@@ -273,12 +273,13 @@ impl LiveAnalyzer {
                 } else {
                     false
                 };
-                if *mutable || shared {
-                    if let Some(name) = pattern.get_identifier() {
-                        self.insert_binding(name, "let binding", *mutable, shared, ptr, copy)?;
+                match pattern.get_identifier() {
+                    Some(name) if *mutable || shared => {
+                        self.insert_binding(name, "let binding", *mutable, shared, ptr, copy)?
                     }
-                } else {
-                    self.insert_pattern_bindings(pattern, "let binding", ptr, copy)?;
+                    _ => {
+                        self.insert_pattern_bindings(pattern, "let binding", *mutable, ptr, copy)?
+                    }
                 }
                 // The else block runs when the pattern doesn't match — analyze it in a
                 // fresh scope so it can't see the bindings introduced by the pattern.
@@ -401,7 +402,7 @@ impl LiveAnalyzer {
                 Ok(())
             }
             StatementKind::Match { expr, arms } => {
-                self.analyze_expression(expr)?;
+                self.consume_identifiers_in_expression(expr)?;
                 let base = self.stack.clone();
                 let mut branch_results = Vec::new();
                 for arm in arms {
@@ -592,6 +593,7 @@ impl LiveAnalyzer {
                         "match binding",
                         false,
                         false,
+                        false,
                     ) {
                         return Err(err);
                     }
@@ -626,14 +628,14 @@ impl LiveAnalyzer {
             }
             ExpressionKind::TryOperator { expr } => self.analyze_expression(expr),
             ExpressionKind::IfLet {
+                pattern,
                 expr,
                 then,
                 else_branch,
-                ..
             } => {
                 self.analyze_expression(expr)?;
                 let base = self.stack.clone();
-                let then_stack = self.run_branch_block(then, base.clone())?;
+                let then_stack = self.run_if_let_branch(pattern, then)?;
                 let else_stack = if let Some(else_expr) = else_branch {
                     self.run_branch_expr(else_expr, base.clone())?
                 } else {
@@ -709,79 +711,15 @@ impl LiveAnalyzer {
                 Ok(())
             }
             ExpressionKind::Match { expr, arms } => {
-                // Consume the scrutinee inside a scope that contains EACH arm's
-                // pattern bindings as well, so a binding in the scrutinee that is
-                // also bound by an arm pattern refers to the arm binding, not the
-                // outer one — preserving shadow semantics for liveness.
-                //
-                // We snapshot the current stack, push the pattern bindings on a
-                // copy, consume the scrutinee once at the union-of-patterns level,
-                // and then merge back the consumptions.
-                if arms.is_empty() {
-                    return self.consume_identifiers_in_expression(expr);
-                }
-                let pre_stack = self.stack.clone();
-                // Pick the first arm as representative for a single scrutinee
-                // consumption. For arms whose pattern doesn't bind the consumed
-                // name, we still want that consumption — the consume applied to
-                // pre_stack will use whichever binding is closest.
-                self.push();
-                if let Some(first) = arms.first() {
-                    self.insert_pattern_bindings(
-                        &first.node.pattern,
-                        "match binding",
-                        false,
-                        false,
-                    )?;
-                }
+                // The scrutinee is evaluated before any arm binds its names.
                 self.consume_identifiers_in_expression(expr)?;
-                // For each subsequent arm, ensure pattern-bound names are also
-                // present so consumption sees the right binding if the scrutinee
-                // is evaluated under that arm's scope too.
-                for arm in arms.iter().skip(1) {
-                    // Sync arm bindings into the current scope for free-id lookup,
-                    // but only for identifiers not already there.
-                    let mut binders: HashMap<String, Identifier> = HashMap::new();
-                    self.collect_pattern_binders(&arm.node.pattern, &mut binders);
-                    for (name, id) in binders {
-                        if !self.name_in_any_scope(&name) {
-                            let _ = self.insert_binding(
-                                &id,
-                                "match binding",
-                                false,
-                                false,
-                                false,
-                                false,
-                            );
-                        }
-                    }
-                }
-                // Now drop the temporary scope but preserve consumption marks on
-                // bindings still in the outer scope. We do this by replaying
-                // consumption: any binding still consumed at the temp scope's
-                // top is also marked consumed in the next-outer scope if the
-                // name's binding there is identical (i.e., not shadowed here).
-                let top = self.stack.last().cloned().unwrap();
-                self.pop();
-                // For each consumed binding in the temp top:
-                for (name, top_binding) in &top.bindings {
-                    if top_binding.consumed {
-                        if let Some(outer) = self.stack.last_mut() {
-                            if let Some(outer_binding) = outer.bindings.get_mut(name) {
-                                // Only mark consumed if not shadowed here (ptr types ok)
-                                if !outer_binding.ptr {
-                                    outer_binding.consumed = true;
-                                }
-                            }
-                        }
-                    }
-                }
                 // Now analyze each arm with pattern bindings pushed.
                 for arm in arms {
                     self.push();
                     if let Err(err) = self.insert_pattern_bindings(
                         &arm.node.pattern,
                         "match binding",
+                        false,
                         false,
                         false,
                     ) {
@@ -794,7 +732,6 @@ impl LiveAnalyzer {
                     self.consume_identifiers_in_expression(&arm.node.body)?;
                     self.pop();
                 }
-                let _ = pre_stack;
                 Ok(())
             }
             ExpressionKind::Pipe { left, right } => {
@@ -804,14 +741,14 @@ impl LiveAnalyzer {
             }
             ExpressionKind::TryOperator { expr } => self.consume_identifiers_in_expression(expr),
             ExpressionKind::IfLet {
+                pattern,
                 expr,
                 then,
                 else_branch,
-                ..
             } => {
                 self.consume_identifiers_in_expression(expr)?;
                 let base = self.stack.clone();
-                let then_stack = self.run_branch_block(then, base.clone())?;
+                let then_stack = self.run_if_let_branch(pattern, then)?;
                 let else_stack = if let Some(else_expr) = else_branch {
                     self.run_branch_expr(else_expr, base.clone())?
                 } else {
@@ -1064,7 +1001,13 @@ impl LiveAnalyzer {
 
         branch.push();
         if let Err(err) =
-            branch.insert_pattern_bindings(&arm.node.pattern, "match binding", false, false)
+            branch.insert_pattern_bindings(
+                &arm.node.pattern,
+                "match binding",
+                false,
+                false,
+                false,
+            )
         {
             branch.errors.push(err);
         }
@@ -1085,74 +1028,35 @@ impl LiveAnalyzer {
         }
     }
 
+    fn run_if_let_branch(
+        &mut self,
+        pattern: &Pattern,
+        then: &Block,
+    ) -> Result<Vec<LiveSet>, String> {
+        self.push();
+        let result = self
+            .insert_pattern_bindings(pattern, "if let binding", false, false, false)
+            .and_then(|_| self.run_branch_block(then, self.stack.clone()));
+        self.pop();
+        let mut stack = result?;
+        stack.pop();
+        Ok(stack)
+    }
+
     fn insert_pattern_bindings(
         &mut self,
         pattern: &Pattern,
         origin: &str,
+        mutable: bool,
         ptr: bool,
         copy: bool,
     ) -> Result<(), String> {
         let mut binders: HashMap<String, Identifier> = HashMap::new();
-        self.collect_pattern_binders(pattern, &mut binders);
-        for (name, id) in binders {
-            // Identifier pattern acts like a value-pattern if name already exists in outer scope.
-            if self.name_in_outer_scopes(&name) {
-                continue;
-            }
-            self.insert_binding(&id, origin, false, false, ptr, copy)?;
+        pattern.collect_binders(&mut binders);
+        for id in binders.values() {
+            self.insert_binding(id, origin, mutable, false, ptr, copy)?;
         }
         Ok(())
-    }
-
-    fn name_in_outer_scopes(&self, name: &str) -> bool {
-        if self.stack.len() < 2 {
-            return false;
-        }
-        self.stack[..self.stack.len() - 1].iter().any(|set| {
-            set.bindings.contains_key(name)
-                || set.mutables.contains(name)
-                || set.shared.contains(name)
-        })
-    }
-
-    fn name_in_any_scope(&self, name: &str) -> bool {
-        self.stack.iter().any(|set| {
-            set.bindings.contains_key(name)
-                || set.mutables.contains(name)
-                || set.shared.contains(name)
-        })
-    }
-
-    fn collect_pattern_binders(&self, pattern: &Pattern, out: &mut HashMap<String, Identifier>) {
-        match &pattern.node {
-            PatternKind::Wildcard | PatternKind::Literal(_) => {}
-            PatternKind::Identifier(id) => {
-                out.entry(id.name.clone()).or_insert_with(|| id.clone());
-            }
-            PatternKind::EnumVariant { payload, .. } => {
-                if let Some(p) = payload {
-                    self.collect_pattern_binders(p, out);
-                }
-            }
-            PatternKind::Struct { fields, .. } => {
-                for (_field, p) in fields {
-                    self.collect_pattern_binders(p, out);
-                }
-            }
-            PatternKind::Tuple(items) | PatternKind::Array(items) => {
-                for p in items {
-                    self.collect_pattern_binders(p, out);
-                }
-            }
-            PatternKind::Or(a, b) => {
-                self.collect_pattern_binders(a, out);
-                self.collect_pattern_binders(b, out);
-            }
-            PatternKind::Guard { pattern, .. } => {
-                // The guard expression is analyzed separately at the match-arm level.
-                self.collect_pattern_binders(pattern, out);
-            }
-        }
     }
 }
 
@@ -1255,6 +1159,11 @@ mod tests {
                 assert!(errors(&rejected)[0].contains("let mut"), "{rejected}");
             }
         }
+        let pattern = |kw: &str| {
+            format!("fn f(o: Option<Int32>) -> Int32 {{ {kw} Some(x) = o else {{ return 1; }}; x = 2; return x; }}")
+        };
+        assert!(errors(&pattern("let mut")).is_empty());
+        assert!(errors(&pattern("let"))[0].contains("let mut"));
     }
 
     fn mk_ident(name: &str) -> Identifier {

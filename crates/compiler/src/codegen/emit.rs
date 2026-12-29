@@ -9,6 +9,21 @@ use crate::codegen::ir_builder::{IrBuilder};
 // ── Statement emission ────────────────────────────────────────────────────────
 
 impl<'a> IrBuilder<'a> {
+    /// Run `f` in its own scope: variables it creates are forgotten afterwards,
+    /// and outer variables they hid are visible again.
+    pub fn in_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let locals = self.locals.clone();
+        let locals_type = self.locals_type.clone();
+        let mutable_vars = self.mutable_vars.clone();
+        let chan_elem_tys = self.chan_elem_tys.clone();
+        let result = f(self);
+        self.locals = locals;
+        self.locals_type = locals_type;
+        self.mutable_vars = mutable_vars;
+        self.chan_elem_tys = chan_elem_tys;
+        result
+    }
+
     /// Emit all statements in `block`. Returns true if a terminator was emitted.
     pub fn emit_block_stmts(&mut self, block: &Block, ret_ty: &str) -> bool {
         self.annotate_span(&block.span);
@@ -85,7 +100,7 @@ impl<'a> IrBuilder<'a> {
                 self.emit(format!("{}:", else_lbl));
                 let else_term = else_block
                     .as_ref()
-                    .map(|b| self.emit_block_stmts(b, ret_ty))
+                    .map(|b| self.in_scope(|s| s.emit_block_stmts(b, ret_ty)))
                     .unwrap_or(false);
                 if !else_term {
                     if let Some((loop_start, _)) = self.loop_labels.last().cloned() {
@@ -115,7 +130,7 @@ impl<'a> IrBuilder<'a> {
                 false
             }
             StatementKind::Loop { kind, body } => {
-                self.emit_loop(kind, body, ret_ty);
+                self.in_scope(|s| s.emit_loop(kind, body, ret_ty));
                 false
             }
             StatementKind::Conc { body } => {
@@ -146,7 +161,7 @@ impl<'a> IrBuilder<'a> {
         ));
 
         self.emit(format!("{}:", then_lbl));
-        let then_term = self.emit_block_stmts(then_branch, ret_ty);
+        let then_term = self.in_scope(|s| s.emit_block_stmts(then_branch, ret_ty));
         if !then_term {
             self.emit(format!("  br label %{}", merge_lbl));
         }
@@ -159,7 +174,7 @@ impl<'a> IrBuilder<'a> {
             }
             Some(eb) => match &eb.node {
                 ElseBranchKind::Block(b) => {
-                    let t = self.emit_block_stmts(b, ret_ty);
+                    let t = self.in_scope(|s| s.emit_block_stmts(b, ret_ty));
                     if !t {
                         self.emit(format!("  br label %{}", merge_lbl));
                     }
@@ -261,6 +276,7 @@ impl<'a> IrBuilder<'a> {
                         "  store {} {}, {}* {}",
                         elem_ty, elem_val, elem_ty, pat_slot
                     ));
+                    self.mutable_vars.remove(&id.name);
                     self.locals.insert(id.name.clone(), pat_slot);
                     self.locals_type.insert(id.name.clone(), elem_ty.clone());
                 }

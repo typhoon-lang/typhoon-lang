@@ -124,7 +124,7 @@ jobs:
         run: cargo test -p typhoon-compiler
 
       - name: Run compute samples
-        run: python script/run_ty_samples.py sample/array_test/main.ty sample/grep_test/main.ty sample/regex_test/main.ty sample/lz4_test/main.ty sample/zlib_test/main.ty
+        run: python script/run_ty_samples.py sample/array_test/main.ty sample/names_test/main.ty sample/grep_test/main.ty sample/regex_test/main.ty sample/lz4_test/main.ty sample/zlib_test/main.ty
 
       # ---- Compile and run the network sample ----
       # It connects to itself on :8080 and exits non-zero unless every check passes.

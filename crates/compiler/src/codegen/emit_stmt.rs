@@ -109,6 +109,8 @@ impl<'a> IrBuilder<'a> {
         // Track mutable variables for closure capture purposes
         if mutable {
             self.mutable_vars.insert(name.name.clone());
+        } else {
+            self.mutable_vars.remove(&name.name);
         }
 
         // Array literal: always a TyArray, which is what `for`, indexing and

@@ -96,17 +96,14 @@ impl<'a> IrBuilder<'a> {
             }
             ExpressionKind::Block(block) => {
                 let ret_ty = self.current_fn_ret_ty.clone();
-                let saved_locals = self.locals.clone();
-                let saved_types = self.locals_type.clone();
-                self.emit_block_stmts(block, &ret_ty);
-                let result = block
-                    .trailing_expression
-                    .as_ref()
-                    .map(|e| self.emit_expr(e))
-                    .unwrap_or_else(|| "0".to_string());
-                self.locals = saved_locals;
-                self.locals_type = saved_types;
-                result
+                self.in_scope(|s| {
+                    s.emit_block_stmts(block, &ret_ty);
+                    block
+                        .trailing_expression
+                        .as_ref()
+                        .map(|e| s.emit_expr(e))
+                        .unwrap_or_else(|| "0".to_string())
+                })
             }
             ExpressionKind::StructInit { name, fields } => {
                 if fields.is_empty() && self.reg.opaque_structs.contains(&name.name) {

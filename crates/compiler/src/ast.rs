@@ -1,5 +1,7 @@
 // src/ast.rs
 
+use std::collections::HashMap;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(pub u32);
 
@@ -299,6 +301,39 @@ impl Pattern {
         match &self.node {
             PatternKind::Identifier(id) => Some(id),
             _ => None,
+        }
+    }
+
+    /// The variables this pattern creates, by name.
+    pub fn collect_binders(&self, out: &mut HashMap<String, Identifier>) {
+        match &self.node {
+            PatternKind::Wildcard | PatternKind::Literal(_) => {}
+            PatternKind::Identifier(id) => {
+                out.entry(id.name.clone()).or_insert_with(|| id.clone());
+            }
+            PatternKind::EnumVariant { payload, .. } => {
+                if let Some(p) = payload {
+                    p.collect_binders(out);
+                }
+            }
+            PatternKind::Struct { fields, .. } => {
+                for (_field, p) in fields {
+                    p.collect_binders(out);
+                }
+            }
+            PatternKind::Tuple(items) | PatternKind::Array(items) => {
+                for p in items {
+                    p.collect_binders(out);
+                }
+            }
+            PatternKind::Or(a, b) => {
+                a.collect_binders(out);
+                b.collect_binders(out);
+            }
+            PatternKind::Guard { pattern, .. } => {
+                // The guard expression is analyzed separately at the match-arm level.
+                pattern.collect_binders(out);
+            }
         }
     }
 }

@@ -1253,6 +1253,10 @@ impl TypeChecker {
                 let src_raw = self.infer_expression(inner)?;
                 let src_ty = self.solver.apply(&src_raw);
                 let dst_ty = self.lower_type(target_type, &HashMap::new())?;
+                if expr.node.chan_constructor_type().is_some() {
+                    self.solver.unify(&src_ty, &dst_ty, Some(expr.span))?;
+                    return Ok(dst_ty);
+                }
                 let is_scalar = |t: &InferType| {
                     matches!(t,
                         InferType::Con(n) if matches!(n.as_str(),

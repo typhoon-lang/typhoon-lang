@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::free_names::free_names;
 use crate::span::Span;
 use std::collections::{HashMap, HashSet};
 
@@ -813,11 +814,8 @@ impl LiveAnalyzer {
         }
     }
 
-    fn collect_free_identifiers(&self, block: &Block) -> HashSet<String> {
-        let mut free = HashSet::new();
-        let mut bound = HashSet::new();
-        self.collect_free_in_block(block, &mut bound, &mut free);
-        // Remove names that aren't actually in the outer live set at all
+    fn collect_free_identifiers(&self, block: &Block) -> Vec<String> {
+        let mut free = free_names(block);
         free.retain(|name| {
             self.stack.iter().any(|set| {
                 set.bindings.contains_key(name)
@@ -826,90 +824,6 @@ impl LiveAnalyzer {
             })
         });
         free
-    }
-
-    fn collect_free_in_block(
-        &self,
-        block: &Block,
-        bound: &mut HashSet<String>,
-        free: &mut HashSet<String>,
-    ) {
-        for stmt in &block.statements {
-            self.collect_free_in_stmt(stmt, bound, free);
-        }
-        if let Some(expr) = &block.trailing_expression {
-            self.collect_free_in_expr(expr, bound, free);
-        }
-    }
-
-    fn collect_free_in_stmt(
-        &self,
-        stmt: &Statement,
-        bound: &mut HashSet<String>,
-        free: &mut HashSet<String>,
-    ) {
-        match &stmt.node {
-            StatementKind::LetBinding {
-                pattern,
-                initializer,
-                ..
-            } => {
-                self.collect_free_in_expr(initializer, bound, free);
-                if let Some(id) = pattern.get_identifier() {
-                    bound.insert(id.name.clone());
-                }
-            }
-            StatementKind::Expression(expr) | StatementKind::Return(Some(expr)) => {
-                self.collect_free_in_expr(expr, bound, free);
-            }
-            StatementKind::Loop { body, .. } | StatementKind::Conc { body } => {
-                self.collect_free_in_block(body, bound, free);
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_free_in_expr(
-        &self,
-        expr: &Expression,
-        bound: &mut HashSet<String>,
-        free: &mut HashSet<String>,
-    ) {
-        match &expr.node {
-            ExpressionKind::Identifier(id) => {
-                if !bound.contains(&id.name) {
-                    free.insert(id.name.clone());
-                }
-            }
-            ExpressionKind::BinaryOp { left, right, .. } => {
-                self.collect_free_in_expr(left, bound, free);
-                self.collect_free_in_expr(right, bound, free);
-            }
-            ExpressionKind::FieldAccess { base, .. } => {
-                // Only the root identifier matters for capture; don't treat field name as free
-                self.collect_free_in_expr(base, bound, free);
-            }
-            ExpressionKind::Call { func, args } => {
-                self.collect_free_in_expr(func, bound, free);
-                for arg in args {
-                    self.collect_free_in_expr(arg, bound, free);
-                }
-            }
-            ExpressionKind::Match { expr, arms } => {
-                self.collect_free_in_expr(expr, bound, free);
-                for arm in arms {
-                    self.collect_free_in_expr(&arm.node.body, bound, free);
-                }
-            }
-            ExpressionKind::Cast { expr, .. } => {
-                self.collect_free_in_expr(expr, bound, free);
-            }
-            ExpressionKind::UnaryOp { expr, .. } => {
-                self.collect_free_in_expr(expr, bound, free);
-            }
-            ExpressionKind::Block(block) => self.collect_free_in_block(block, bound, free),
-            _ => {}
-        }
     }
 
     fn ensure_branch_consistency(
@@ -1164,6 +1078,30 @@ mod tests {
         };
         assert!(errors(&pattern("let mut")).is_empty());
         assert!(errors(&pattern("let"))[0].contains("let mut"));
+    }
+
+    #[test]
+    fn a_task_cannot_capture_let_mut_variables_anywhere_in_its_body() {
+        let errors = |body: &str| {
+            let src = format!("namespace main\nfn f(o: Option<Int32>) -> Int32 {{ let mut n = 1; conc {{ {body} }} return 0; }}");
+            let module = Parser::new(Lexer::new(src).tokenize()).parse_module().unwrap();
+            LiveAnalyzer::new().analyze_module(&module).err().unwrap_or_default()
+        };
+        for body in [
+            "let a = [n, 2];",
+            "for x in [n] { g(x); }",
+            "while n < 3 { g(1); }",
+            "if n == 1 { g(1); }",
+            "if true { g(1); } else { g(n); }",
+            "if let Some(v) = h(n) { g(v); }",
+            "let Some(v) = o else { return n; };",
+            "match 1 { 1 => { g(n); } _ => {} }",
+            "g(P { x: n });",
+            "{ let n = 2; g(n); } g(n);",
+        ] {
+            assert!(errors(body).iter().any(|e| e.contains("Cannot capture `mut`")), "{body}");
+        }
+        assert!(errors("let n = 2; g(n);").is_empty(), "its own n");
     }
 
     fn mk_ident(name: &str) -> Identifier {

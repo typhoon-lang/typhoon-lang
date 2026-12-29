@@ -17,6 +17,7 @@ runtime log discarded. Use these to spot large regressions, not as benchmarks.
 | zlib_test | 101 ms | 51 ms | 41-64 ms | 19 ms |
 | lz4_compress_test | 99 ms | 61 ms | 51-65 ms | 30 ms |
 | regex_test | 100 ms | 63 ms | 53-67 ms | 31 ms |
+| task_values_test | 93 ms | 83 ms | 73-85 ms | 82 ms |
 | network_integration_test | - | 78 ms | 77-81 ms | - |
 
 Run times are wall-clock over 20 runs (3 for the network sample, which used port 28471
@@ -24,7 +25,7 @@ instead of 8080). An empty program takes 11 ms.
 
 | Test suite | Time |
 |---|---|
-| Compiler, 69 tests | 0.01 s |
+| Compiler, 72 tests | 0.01 s |
 | Runtime, 17 tests, one thread | 6.3 s |
 | - `test_sched_races` alone | 2,774 ms |
 | - `test_phase4_macos_coroutine_loopback` alone | 171 ms |

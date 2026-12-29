@@ -6,6 +6,7 @@
 mod typeregistry;
 mod ir_builder;
 mod conc;
+mod copy;
 mod types;
 mod emit_stmt;
 mod emit_expr;
@@ -384,7 +385,28 @@ mod tests {
     #[test]
     fn empty_arrays_use_the_annotated_element_size() {
         let text = compile("fn main() -> Int32 { let mut xs: [Int64] = []; xs += 1 as Int64; return xs.len(); }");
-        assert!(text.contains("i64 0, i64 8, i64 8)"), "8-byte elements");
+        assert!(text.contains("i64 0, i64 8, i64 8, "), "8-byte elements");
+    }
+
+    #[test]
+    fn values_for_another_task_are_copied_only_when_they_point_into_task_memory() {
+        let text = compile("struct M { id: Int32, name: Str } fn main() -> Int32 { let ms: ref chan<M> = chan<M>(); let ns: ref chan<Int32> = chan<Int32>(); let s = \"a\"; let n = 1; conc { ms.send(M { id: 1, name: s }); } conc { ns.send(n); } return 0; }");
+        assert!(text.contains("define void @__ty_copy_struct_M(i8* %task, i8* %slot)"));
+        assert!(text.contains("void (i8*, i8*)* @__ty_copy_struct_M)"));
+        assert!(text.contains("@ty_chan_new(i64 24, i64 64)"), "message plus its memory");
+        assert!(text.contains("@ty_chan_new(i64 4, i64 64)"));
+        assert!(text.contains("call void @ty_chan_send(i8*"), "numbers are not copied");
+        assert!(text.contains(", void (i8*, i8*)* null)"), "nor captures without pointers");
+    }
+
+    #[test]
+    fn channels_are_sized_by_the_type_they_are_created_with() {
+        for create in ["let c = chan<Str>();", "let c: ref chan<Str> = chan<Str>();", "let c: ref chan<Str> = chan();"] {
+            let text = compile(&format!("fn main() -> Int32 {{ {create} c.send(\"a\"); return 0; }}"));
+            assert!(text.contains("@ty_chan_new(i64 16, i64 64)"), "{create}");
+        }
+        let text = compile("fn main() -> Int32 { let c = chan<Int64>(); return 0; }");
+        assert!(text.contains("@ty_chan_new(i64 8, i64 64)"));
     }
 
     #[test]

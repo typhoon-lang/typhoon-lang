@@ -35,6 +35,7 @@
  */
 
 #define ARENA_PAGE_SIZE  (4 * 1024 * 1024) /* 4 MiB per bump page */
+#define SMALL_PAGE_SIZE  (16 * 1024)       /* for slab_arena_new_small        */
 #define NUM_SIZE_CLASSES 8
 #define LARGE_THRESHOLD  1024              /* bytes; above → oversized         */
 
@@ -151,6 +152,7 @@ typedef struct SlabArena {
     OversizedHdr* oversized;
     FreeNode*     free_lists[NUM_SIZE_CLASSES];
     uint64_t      generation;
+    size_t        page_size;
 } SlabArena;
 
 /* ── forward declarations ─────────────────────────────────────────────────────
@@ -172,8 +174,8 @@ static void* arena_realloc(SlabArena* arena, void* ptr,
  * The SlabArena header is carved from the start of the first bump page
  * so no allocation outside the arena is ever needed.
  */
-SlabArena* slab_arena_new(void) {
-    size_t cap = ARENA_PAGE_SIZE - sizeof(BumpPage);
+static SlabArena* arena_new(size_t page_size) {
+    size_t cap = page_size - sizeof(BumpPage);
     BumpPage* pg = bump_page_new(cap);
     uint8_t* ptr = align_up(pg->bump_ptr, 16);
     SlabArena* arena = (SlabArena*)ptr;
@@ -182,10 +184,14 @@ SlabArena* slab_arena_new(void) {
     arena->current_page = pg;
     arena->oversized = NULL;
     arena->generation = 1; /* start at 1 so 0 = uninitialized / freed */
+    arena->page_size = page_size;
     for (int i = 0; i < NUM_SIZE_CLASSES; i++)
         arena->free_lists[i] = NULL;
     return arena;
 }
+
+SlabArena* slab_arena_new(void) { return arena_new(ARENA_PAGE_SIZE); }
+SlabArena* slab_arena_new_small(void) { return arena_new(SMALL_PAGE_SIZE); }
 
 /*
  * slab_arena_free — release the entire arena in two passes:
@@ -237,7 +243,7 @@ static void* arena_bump_raw(SlabArena* arena, size_t size, size_t align) {
     if (p) return p;
 
     /* page full — chain a new one */
-    size_t new_cap = ARENA_PAGE_SIZE - sizeof(BumpPage);
+    size_t new_cap = arena->page_size - sizeof(BumpPage);
     if (size + align + COOKIE_SIZE > new_cap)
         new_cap = size + align + COOKIE_SIZE;
 
@@ -551,7 +557,7 @@ char ty_str_byte(TyStr* s, int64_t idx) {
  * ─────────────────────────────────────────────────────────────────── */
 
 TyArray* ty_array_from_fixed(SlabArena* arena, void* data, int64_t len,
-    int64_t elem_size, int64_t elem_align) {
+    int64_t elem_size, int64_t elem_align, TyCopyFn copy_elem) {
     if (len < 0) ty_abort();
     if (elem_size <= 0) ty_abort();
 
@@ -561,6 +567,7 @@ TyArray* ty_array_from_fixed(SlabArena* arena, void* data, int64_t len,
     arr->elem_size = elem_size;
     arr->elem_align = elem_align;
     atomic_init(&arr->shared, 0);
+    arr->copy_elem = copy_elem;
 
     if (len == 0) {
         arr->data = NULL;
@@ -587,7 +594,40 @@ TyArray* ty_array_share(TyArray* arr) {
 
 TyArray* ty_array_copy(SlabArena* arena, TyArray* arr) {
     if (!arr) ty_abort();
-    return ty_array_from_fixed(arena, arr->data, arr->len, arr->elem_size, arr->elem_align);
+    return ty_array_from_fixed(arena, arr->data, arr->len, arr->elem_size, arr->elem_align,
+        arr->copy_elem);
+}
+
+/* ── copies for another task (see TyCopyFn) ─────────────────────────────────── */
+
+void ty_copy_str(SlabArena* arena, void* slot) {
+    TyStr* s = *(TyStr**)slot;
+    if (!s) return;
+    TyStr* c = (TyStr*)arena_alloc(arena, sizeof(TyStr), 8);
+    c->len = s->len;
+    c->ptr = (char*)arena_alloc(arena, (size_t)s->len + 1, 1);
+    memcpy(c->ptr, s->ptr, (size_t)s->len);
+    c->ptr[s->len] = '\0';
+    *(TyStr**)slot = c;
+}
+
+void ty_copy_buf(SlabArena* arena, void* slot) {
+    Buf* b = *(Buf**)slot;
+    if (!b) return;
+    Buf* c = ty_buf_new_sized(arena, b->len);
+    c->len = b->len;
+    memcpy(c->data, b->data, (size_t)b->len);
+    c->data[c->len] = '\0';
+    *(Buf**)slot = c;
+}
+
+void ty_copy_array(SlabArena* arena, void* slot) {
+    TyArray* arr = *(TyArray**)slot;
+    if (!arr) return;
+    TyArray* c = ty_array_copy(arena, arr);
+    if (c->copy_elem)
+        for (int64_t i = 0; i < c->len; i++) c->copy_elem(arena, ty_array_get_ptr(c, i));
+    *(TyArray**)slot = c;
 }
 
 TyArray* ty_array_own(SlabArena* arena, TyArray* arr) {

@@ -640,7 +640,10 @@ impl Desugar {
                 self.rename_expression(left, aliases);
                 self.rename_expression(right, aliases);
             }
-            ExpressionKind::Cast { expr: inner, .. } => self.rename_expression(inner, aliases),
+            ExpressionKind::Cast { expr: inner, target_type } => {
+                self.rename_expression(inner, aliases);
+                self.rename_type(target_type, aliases);
+            }
             ExpressionKind::UnaryOp { expr: inner, .. } => self.rename_expression(inner, aliases),
             ExpressionKind::Call { func, args } => {
                 self.rename_expression(func, aliases);

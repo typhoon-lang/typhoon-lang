@@ -4,6 +4,7 @@
 //! binary ops, field access, index access, casts, match, if-let, etc.
 
 use crate::ast::*;
+use crate::codegen::copy::copy_arg;
 use crate::codegen::ir_builder::IrBuilder;
 use crate::codegen::typeregistry::TypeRegistry;
 use crate::codegen::{
@@ -77,8 +78,9 @@ impl<'a> IrBuilder<'a> {
                 let out = self.tmp();
                 let elem_size = self.reg.llvm_const_sizeof(&elem_ty);
                 let align = self.reg.llvm_const_alignof(&elem_ty);
+                let copy = self.copy_fn(&elem_ty);
                 let tv = self.emit_task_load();
-                self.emit(format!("  {} = call %struct.TyArray* @ty_array_from_fixed(i8* {}, i8* {}, i64 {}, i64 {}, i64 {})", out, tv, raw, elems.len(), elem_size, align));
+                self.emit(format!("  {} = call %struct.TyArray* @ty_array_from_fixed(i8* {}, i8* {}, i64 {}, i64 {}, i64 {}, {})", out, tv, raw, elems.len(), elem_size, align, copy_arg(copy.as_deref())));
                 out
             }
             ExpressionKind::Identifier(id) => {
@@ -215,6 +217,12 @@ impl<'a> IrBuilder<'a> {
     // ── Cast (as) ─────────────────────────────────────────────────────────────
 
     fn emit_cast(&mut self, inner: &Expression, target_type: &Type) -> String {
+        if inner.node.is_chan_call() {
+            if let Some(elem) = Self::chan_elem_type_from_annotation(target_type) {
+                let elem_ty = self.lower_type(elem);
+                return self.emit_chan_new(&elem_ty);
+            }
+        }
         let src_val = self.emit_expr(inner);
         let src_ty = self.expr_llvm_type(inner);
         let dst_ty = self.reg.lower_type(target_type, &self.reg.opaque_structs);
@@ -724,6 +732,10 @@ impl<'a> IrBuilder<'a> {
             .map(|a| self.emit_expr(a))
             .unwrap_or_else(|| "0".to_string());
 
+        // Out of range reads 0, like Buf.at. Unsigned, so negatives fail too.
+        let len = self.emit_str_length(str_val);
+        let in_range = self.tmp();
+        self.emit(format!("  {} = icmp ult i64 {}, {}", in_range, idx_val, len));
         let ptr_field = self.tmp();
         self.emit(format!(
             "  {} = getelementptr inbounds %struct.Str, %struct.Str* {}, i32 0, i32 0",
@@ -733,11 +745,24 @@ impl<'a> IrBuilder<'a> {
         self.emit(format!("  {} = load i8*, i8** {}", ptr, ptr_field));
         let byte_ptr = self.tmp();
         self.emit(format!(
-            "  {} = getelementptr inbounds i8, i8* {}, i64 {}",
+            "  {} = getelementptr i8, i8* {}, i64 {}",
             byte_ptr, ptr, idx_val
         ));
+        // Branch-free: out of range, load from the Str header and discard it.
+        let header = self.tmp();
+        self.emit(format!("  {} = bitcast %struct.Str* {} to i8*", header, str_val));
+        let safe_ptr = self.tmp();
+        self.emit(format!(
+            "  {} = select i1 {}, i8* {}, i8* {}",
+            safe_ptr, in_range, byte_ptr, header
+        ));
+        let byte = self.tmp();
+        self.emit(format!("  {} = load i8, i8* {}", byte, safe_ptr));
         let result = self.tmp();
-        self.emit(format!("  {} = load i8, i8* {}", result, byte_ptr));
+        self.emit(format!(
+            "  {} = select i1 {}, i8 {}, i8 0",
+            result, in_range, byte
+        ));
         result
     }
 
@@ -779,12 +804,53 @@ impl<'a> IrBuilder<'a> {
             let raw = self.tmp();
             self.emit(format!("  {} = bitcast {}* {} to i8*", raw, val_ty, slot));
             let tv = self.emit_task_load();
-            self.emit(format!(
-                "  call void @ty_chan_send(i8* {}, i8* {}, i8* {})",
-                tv, chan_val, raw
-            ));
+            let args = format!("i8* {}, i8* {}, i8* {}", tv, chan_val, raw);
+            let call = match self.copy_fn(&val_ty) {
+                Some(copy) => format!(
+                    "  call void @ty_chan_send_copy({}, {})",
+                    args,
+                    copy_arg(Some(&copy))
+                ),
+                None => format!("  call void @ty_chan_send({})", args),
+            };
+            self.emit(call);
         }
         "0".to_string()
+    }
+
+    fn emit_chan_new(&mut self, elem_ty: &str) -> String {
+        let slot_size = self.chan_slot_size(elem_ty);
+        let tmp = self.tmp();
+        // Always buffered, so that a producer can finish before anyone receives.
+        self.emit(format!(
+            "  {} = call i8* @ty_chan_new(i64 {}, i64 64)",
+            tmp, slot_size
+        ));
+        tmp
+    }
+
+    /// Calls `recv`, or its `_copy` form when the element must be copied out.
+    fn emit_chan_recv_call(
+        &mut self,
+        recv: &str,
+        elem_ty: &str,
+        status: &str,
+        task: &str,
+        chan: &str,
+        out: &str,
+    ) {
+        let args = format!("i8* {}, i8* {}, i8* {}", task, chan, out);
+        let call = match self.copy_fn(elem_ty) {
+            Some(copy) => format!(
+                "  {} = call i32 @{}_copy({}, {})",
+                status,
+                recv,
+                args,
+                copy_arg(Some(&copy))
+            ),
+            None => format!("  {} = call i32 @{}({})", status, recv, args),
+        };
+        self.emit(call);
     }
 
     fn emit_chan_recv(&mut self, call_expr: &Expression, chan_val: &str) -> String {
@@ -829,10 +895,7 @@ impl<'a> IrBuilder<'a> {
         ));
         let tv = self.emit_task_load();
         let status = self.tmp();
-        self.emit(format!(
-            "  {} = call i32 @ty_chan_recv(i8* {}, i8* {}, i8* {})",
-            status, tv, chan_val, out_raw
-        ));
+        self.emit_chan_recv_call("ty_chan_recv", &elem_ty, &status, &tv, chan_val, &out_raw);
         let some_lbl = self.label("recv_some");
         let none_lbl = self.label("recv_none");
         let merge_lbl = self.label("recv_merge");
@@ -907,10 +970,7 @@ impl<'a> IrBuilder<'a> {
         self.emit(format!("{}:", poll_lbl));
         let success = self.tmp();
         let tv = self.emit_task_load();
-        self.emit(format!(
-            "  {} = call i32 @ty_chan_try_recv(i8* {}, i8* {}, i8* {})",
-            success, tv, chan_val, out_raw
-        ));
+        self.emit_chan_recv_call("ty_chan_try_recv", &elem_ty, &success, &tv, chan_val, &out_raw);
         let got_value = self.tmp();
         self.emit(format!("  {} = icmp eq i32 {}, 1", got_value, success));
         self.emit(format!(
@@ -1223,13 +1283,7 @@ impl<'a> IrBuilder<'a> {
                     }
                 }
             }
-            let tmp = self.tmp();
-            self.emit(format!(
-                "  {} = call i8* @ty_chan_new(i64 {}, i64 64)",
-                tmp,
-                self.reg.llvm_const_sizeof(&elem_llvm_ty)
-            ));
-            return tmp;
+            return self.emit_chan_new(&elem_llvm_ty);
         }
 
         let runtime_name =

@@ -131,44 +131,6 @@ impl<'a> IrBuilder<'a> {
         }
 
         // General case
-        // Special-case chan constructor so we can use the annotated element type to size the channel.
-        if let ExpressionKind::Call { func, args } = &initializer.node {
-            if args.is_empty() {
-                if let ExpressionKind::Identifier(id) = &func.node {
-                    if id.name == "chan" {
-                        let elem_ty = type_annotation
-                            .and_then(Self::chan_elem_type_from_annotation)
-                            .map(|t| self.lower_type(t))
-                            .unwrap_or_else(|| "i8".to_string());
-                        let elem_size = self.llvm_const_sizeof(&elem_ty);
-                        let chan_ptr = self.tmp();
-                        let chan_elem_src = type_annotation
-                            .and_then(Self::chan_elem_type_from_annotation)
-                            .map(|t| t.node.name.clone())
-                            .unwrap_or_else(|| "Int8".to_string());
-                        // Default to a small buffered channel to avoid deadlocks when producers run
-                        // synchronously (e.g. when `conc` is lowered without spawning).
-                        self.emit(format!(
-                            "  {} = call i8* @ty_chan_new(i64 {}, i64 64)",
-                            chan_ptr, elem_size
-                        ));
-
-                        let ty = type_annotation
-                            .map(|t| self.lower_type(t))
-                            .unwrap_or_else(|| "i8*".to_string());
-                        let slot = self.tmp();
-                        self.emit_alloca(&slot, &ty);
-                        self.emit(format!("  store {} {}, {}* {}", ty, chan_ptr, ty, slot));
-                        self.locals.insert(name.name.clone(), slot);
-                        self.locals_type.insert(name.name.clone(), ty);
-                        // elem_ty for sizing stays as before (lowered LLVM type)
-                        self.chan_elem_tys.insert(name.name.clone(), chan_elem_src);
-                        return;
-                    }
-                }
-            }
-        }
-
         // General case
         let value = self.emit_expr(initializer);
         let init_ty = {
@@ -203,7 +165,7 @@ impl<'a> IrBuilder<'a> {
         let value = self.emit_widen(&value, &init_ty, &ty);
         let chan_elem_src = type_annotation
             .and_then(Self::chan_elem_type_from_annotation)
-            .map(|t| t.node.name.clone())
+            .map(|t| self.chan_elem_name(t))
             .or_else(|| {
                 self.actual_inferred_type(initializer).and_then(|t| {
                     let elem = Self::chan_elem_infer_type(&t)?;
@@ -251,7 +213,16 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
-    fn chan_elem_type_from_annotation(ty: &Type) -> Option<&Type> {
+    /// Name that lowers back to the element type; generic types need their arguments.
+    fn chan_elem_name(&self, ty: &Type) -> String {
+        if ty.node.generic_args.is_empty() {
+            ty.node.name.clone()
+        } else {
+            self.lower_type(ty)
+        }
+    }
+
+    pub fn chan_elem_type_from_annotation(ty: &Type) -> Option<&Type> {
         match ty.node.name.as_str() {
             "Ref" if ty.node.generic_args.len() == 1 => {
                 Self::chan_elem_type_from_annotation(&ty.node.generic_args[0])

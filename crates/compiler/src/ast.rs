@@ -296,6 +296,24 @@ pub enum PatternKind {
     },
 }
 
+impl ExpressionKind {
+    pub fn is_chan_call(&self) -> bool {
+        matches!(self, ExpressionKind::Call { func, .. }
+            if matches!(&func.node, ExpressionKind::Identifier(id) if id.name == "chan"))
+    }
+
+    /// The type of a `chan<T>()` expression, which the parser writes as a cast
+    /// of `chan()` to `ref chan<T>`.
+    pub fn chan_constructor_type(&self) -> Option<&Type> {
+        match self {
+            ExpressionKind::Cast { expr, target_type } if expr.node.is_chan_call() => {
+                Some(target_type)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Pattern {
     pub fn get_identifier(&self) -> Option<&Identifier> {
         match &self.node {

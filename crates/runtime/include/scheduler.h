@@ -184,7 +184,7 @@ TyCoro* ty_spawn(SlabArena* arena, void (*fn)(void* task, void* arg), void* arg)
 
 TyCoro* ty_spawn_closure(SlabArena* arena,
 		void (*fn)(void*, void*),
-		void* closure, size_t closure_size);
+		void* closure, size_t closure_size, TyCopyFn copy);
 
 /* Yield the current coroutine voluntarily.
  * The scheduler may resume another runnable coroutine. */
@@ -239,6 +239,12 @@ int ty_chan_recv(SlabArena* arena, struct TyChan* chan, void* out);
  * Returns 1 if received, 0 if currently empty, -1 if closed and drained.
  * The compiler may choose to poll/yield on 0 when lowering Option<T>. */
 int ty_chan_try_recv(SlabArena* arena, struct TyChan* chan, void* out);
+
+/* The same, for elements that point into task memory. The channel must have
+ * room for a SlabArena* after each element, except when copy is ty_copy_buf. */
+void ty_chan_send_copy(SlabArena* arena, struct TyChan* chan, void* elem, TyCopyFn copy);
+int  ty_chan_recv_copy(SlabArena* arena, struct TyChan* chan, void* out, TyCopyFn copy);
+int  ty_chan_try_recv_copy(SlabArena* arena, struct TyChan* chan, void* out, TyCopyFn copy);
 
 /* Close a channel; receivers drain remaining items then get zeroed values. */
 void ty_chan_close(struct TyChan* chan);

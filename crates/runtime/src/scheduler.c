@@ -1149,7 +1149,7 @@ void ty_sched_init(void) {
 
 TyCoro* ty_spawn_closure(SlabArena* parent_arena,
                          void (*fn)(void*, void*),
-                         void* closure, size_t closure_size)
+                         void* closure, size_t closure_size, TyCopyFn copy)
 {
     (void)parent_arena;
     TyCoro* co = coro_new(fn, NULL);   /* arg=NULL for now */
@@ -1167,6 +1167,7 @@ TyCoro* ty_spawn_closure(SlabArena* parent_arena,
      * class as the ty_net.c socket-read buffer overflow. */
     void* child_copy = slab_alloc_sized(co->arena, (int64_t)closure_size);
     memcpy(child_copy, closure, closure_size);
+    if (copy) copy(co->arena, child_copy); /* and all it points to */
     co->arg = child_copy;
 
     atomic_fetch_add_explicit(&dbg_spawned, 1, memory_order_relaxed);
@@ -1595,6 +1596,71 @@ int ty_chan_try_recv(struct SlabArena* arena, struct TyChan* ch, void* out) {
 
     ty_mutex_unlock(&ch->lock);
     return 0;
+}
+
+/* ── values that point into task memory ───────────────────────────────────────
+ *
+ * The sender may finish before the value is received, so the message owns its
+ * memory: each element is followed by a small arena that holds everything it
+ * points to. The receiver copies the value out and frees that arena.
+ *
+ * chan<Buf> has no trailer. Its elements are malloc'd Bufs, as sent by
+ * ReadSocket.into_chan(). */
+
+static size_t msg_value_size(struct TyChan* ch) { return ch->elem_size - sizeof(SlabArena*); }
+
+void ty_chan_send_copy(SlabArena* arena, struct TyChan* ch, void* elem, TyCopyFn copy) {
+    if (copy == ty_copy_buf) {
+        Buf* b = *(Buf**)elem;
+        Buf* h = ty_buf_new_heap(b->len);
+        if (!h) sched_abort("ty_chan_send_copy: out of memory");
+        memcpy(h->data, b->data, (size_t)b->len);
+        h->len = b->len;
+        h->data[h->len] = '\0';
+        ty_chan_send(arena, ch, &h);
+        return;
+    }
+    size_t size = msg_value_size(ch);
+    SlabArena* mem = slab_arena_new_small();
+    char* msg = (char*)slab_alloc_sized(mem, (int64_t)ch->elem_size);
+    memcpy(msg, elem, size);
+    copy(mem, msg);
+    memcpy(msg + size, &mem, sizeof(mem));
+    ty_chan_send(arena, ch, msg); /* the receiver may already have freed mem */
+}
+
+static int chan_recv_copy(SlabArena* arena, struct TyChan* ch, void* out, TyCopyFn copy,
+    int (*recv)(SlabArena*, struct TyChan*, void*)) {
+    if (copy == ty_copy_buf) {
+        int got = recv(arena, ch, out);
+        if (got == 1) {
+            Buf* h = *(Buf**)out;
+            ty_copy_buf(arena, out);
+            free(h->data);
+            free(h);
+        }
+        return got;
+    }
+    char* msg = (char*)slab_alloc_sized(arena, (int64_t)ch->elem_size);
+    int got = recv(arena, ch, msg);
+    if (got == 1) {
+        size_t size = msg_value_size(ch);
+        SlabArena* mem;
+        memcpy(out, msg, size);
+        memcpy(&mem, msg + size, sizeof(mem));
+        copy(arena, out);
+        slab_arena_free(mem);
+    }
+    slab_free(arena, msg, size_to_class(ch->elem_size));
+    return got;
+}
+
+int ty_chan_recv_copy(SlabArena* arena, struct TyChan* ch, void* out, TyCopyFn copy) {
+    return chan_recv_copy(arena, ch, out, copy, ty_chan_recv);
+}
+
+int ty_chan_try_recv_copy(SlabArena* arena, struct TyChan* ch, void* out, TyCopyFn copy) {
+    return chan_recv_copy(arena, ch, out, copy, ty_chan_try_recv);
 }
 
 void ty_chan_close(struct TyChan* ch) {

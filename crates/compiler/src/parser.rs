@@ -767,7 +767,7 @@ impl Parser {
                 if identifier.name == "chan" && self.peek_token().token_type == TokenType::LessThan
                 {
                     self.advance_token(); // consume <
-                    let _elem_type = self.parse_type()?;
+                    let elem_type = self.parse_type()?;
                     self.consume(TokenType::GreaterThan, "Expected '>' after channel type")?;
                     if self.match_token(TokenType::LParen) {
                         self.consume(TokenType::RParen, "Expected ')' after chan<T>")?;
@@ -777,6 +777,19 @@ impl Parser {
                                 func: Box::new(ident_expr.clone()),
                                 args: Vec::new(),
                             },
+                            span,
+                            self.alloc_id(),
+                        );
+                        let chan_type = self.make_type(TypeKind {
+                            name: "Chan".to_string(),
+                            generic_args: vec![elem_type],
+                        });
+                        let target_type = self.make_type(TypeKind {
+                            name: "Ref".to_string(),
+                            generic_args: vec![chan_type],
+                        });
+                        let expr = Spanned::new(
+                            ExpressionKind::Cast { expr: Box::new(expr), target_type },
                             span,
                             self.alloc_id(),
                         );
@@ -1234,6 +1247,15 @@ impl Parser {
                 }
                 self.consume(TokenType::Assign, "Expected '='")?;
                 let initializer = self.expression()?;
+                let type_annotation =
+                    type_annotation.or_else(|| initializer.node.chan_constructor_type().cloned());
+                if type_annotation.is_none() && initializer.node.is_chan_call() {
+                    return Err(SimpleError {
+                        code: "E1000".to_string(),
+                        message: "A channel needs an element type: write `chan<T>()`".to_string(),
+                        span: initializer.span,
+                    });
+                }
                 let mut else_block = None;
                 if self.match_token(TokenType::Else) {
                     else_block = Some(self.block()?);

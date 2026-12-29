@@ -23,6 +23,7 @@ typedef struct SlabArena SlabArena;
 /* ── Arena lifecycle ────────────────────────────────────────────────────────── */
 
 SlabArena* slab_arena_new(void);
+SlabArena* slab_arena_new_small(void); /* same, for a few small values */
 void       slab_arena_free(SlabArena* arena);
 
 /* Helper: map allocation size to runtime size class (exported for scheduler) */
@@ -100,6 +101,14 @@ char    ty_str_byte(TyStr* s, int64_t idx);
 
 /* ── TyArray (dynamic array) ────────────────────────────────────────────────── */
 
+/* Replaces the value in `slot` with a deep copy that lives in `arena`. Values
+ * are copied this way when they cross to another task, because each task's
+ * memory is freed when it finishes. The compiler generates one per type. */
+typedef void (*TyCopyFn)(SlabArena* arena, void* slot);
+void ty_copy_str(SlabArena* arena, void* slot);
+void ty_copy_buf(SlabArena* arena, void* slot);
+void ty_copy_array(SlabArena* arena, void* slot);
+
 typedef struct TyArray {
     void*   data;
     int64_t len;
@@ -109,10 +118,12 @@ typedef struct TyArray {
     /* Set once another name may refer to this array. Arrays are values in the
      * language, so a shared one is copied before it is changed. */
     _Atomic(int32_t) shared;
+    TyCopyFn copy_elem; /* NULL when elements hold no task memory */
 } TyArray;
 
 TyArray* ty_array_from_fixed(SlabArena* arena, void* data,
-                              int64_t len, int64_t elem_size, int64_t elem_align);
+                              int64_t len, int64_t elem_size, int64_t elem_align,
+                              TyCopyFn copy_elem);
 void*    ty_array_get_ptr(TyArray* arr, int64_t idx);
 void     ty_array_push(SlabArena* arena, TyArray* arr, void* elem_bytes);
 void     ty_array_extend(SlabArena* arena, TyArray* arr, TyArray* other);

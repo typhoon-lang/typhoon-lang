@@ -1,0 +1,157 @@
+namespace main
+
+// Values that cross to another task are copied: each task's memory is freed
+// when it finishes, often before the receiver has looked at the value.
+// Every case repeats, so that the sender finishes first at least some of the time.
+
+use std::io::Stdout;
+use std::buf::Buf;
+use std::option::Option;
+use std::option::Some;
+use std::result::Result;
+use std::result::Ok;
+use std::result::Err;
+
+struct Inner { tag: Str, nums: [Int32] }
+struct Msg { id: Int32, names: [Str], inner: Inner, note: Option<Str>, grid: [[Str]] }
+
+fn text() -> Int32 {
+  let ch: ref chan<Str> = chan<Str>();
+  let mut i = 0
+  while i < 500 {
+    conc { ch.send("hello"); }
+    let Some(s) = ch.recv() else { return 1; };
+    if s.at(4 as Int64) != 111 as Int8 { return 2; }
+    i += 1
+  }
+  return 0;
+}
+
+fn arrays() -> Int32 {
+  let ch: ref chan<[Int32]> = chan<[Int32]>();
+  let mut i = 0
+  while i < 500 {
+    conc { ch.send([1, 2, 39]); }
+    let Some(xs) = ch.recv() else { return 10; };
+    let Some(v) = xs[2] else { return 11; };
+    if v != 39 { return 12; }
+    i += 1
+  }
+  return 0;
+}
+
+fn nested() -> Int32 {
+  let ch = chan<Msg>();
+  let mut i = 0
+  while i < 500 {
+    conc {
+      ch.send(Msg {
+        id: 7,
+        names: ["ab", "cd"],
+        inner: Inner { tag: "xyz", nums: [1, 2] },
+        note: Some("note"),
+        grid: [["p"], ["q", "rs"]],
+      });
+    }
+    let Some(m) = ch.recv() else { return 20; };
+    if m.id != 7 { return 21; }
+    let Some(name) = m.names[1] else { return 22; };
+    if name.at(1 as Int64) != 100 as Int8 { return 23; }
+    if m.inner.tag.at(2 as Int64) != 122 as Int8 { return 24; }
+    let Some(num) = m.inner.nums[1] else { return 25; };
+    if num != 2 { return 26; }
+    let Some(note) = m.note else { return 27; };
+    if note.length() != 4 as Int64 { return 28; }
+    let Some(row) = m.grid[1] else { return 29; };
+    let Some(cell) = row[1] else { return 30; };
+    if cell.at(1 as Int64) != 115 as Int8 { return 31; }
+    i += 1
+  }
+  return 0;
+}
+
+// Only the variant that is present may be copied.
+fn variants() -> Int32 {
+  let ch: ref chan<Result<Str, Int32> > = chan<Result<Str, Int32> >();
+  let mut i = 0
+  while i < 500 {
+    conc { ch.send(Ok("box")); ch.send(Err(9)); }
+    let Some(first) = ch.recv() else { return 40; };
+    match first {
+      Ok(s) => { if s.at(2 as Int64) != 120 as Int8 { return 41; } }
+      Err(n) => { return 42; }
+    }
+    let Some(second) = ch.recv() else { return 43; };
+    match second {
+      Ok(s) => { return 44; }
+      Err(n) => { if n != 9 { return 45; } }
+    }
+    i += 1
+  }
+  return 0;
+}
+
+fn buffers() -> Int32 {
+  let ch: ref chan<Buf> = chan<Buf>();
+  let mut i = 0
+  while i < 500 {
+    conc {
+      let b = Buf{}
+      b.push_str("hello");
+      ch.send(b);
+    }
+    let Some(b) = ch.recv() else { return 50; };
+    // Long enough that the received buffer has to grow in its new home.
+    b.push_str(" world, and then enough more text to need a second and a bigger block of memory");
+    if b.at(0 as Int64) != 104 as Int8 { return 51; }
+    if b.at(6 as Int64) != 119 as Int8 { return 52; }
+    i += 1
+  }
+  return 0;
+}
+
+// The inner task uses its parent's values after the parent has finished.
+fn captures() -> Int32 {
+  let ch: ref chan<Int32> = chan<Int32>();
+  let mut i = 0
+  while i < 500 {
+    conc {
+      let s = "hello"
+      let names = ["ab", "cd"]
+      conc {
+        let mut ok = 0
+        for name in names {
+          if name.at(0 as Int64) == 99 as Int8 { ok += 1 }
+        }
+        if s.at(1 as Int64) == 101 as Int8 { ok += 1 }
+        ch.send(ok);
+      }
+    }
+    let Some(ok) = ch.recv() else { return 60; };
+    if ok != 2 { return 61; }
+    i += 1
+  }
+  return 0;
+}
+
+fn out_of_range() -> Int32 {
+  let mut s = "hello"
+  if s.at(5 as Int64) != 0 as Int8 { return 70; }
+  if s.at(4000000000000 as Int64) != 0 as Int8 { return 71; }
+  let negative = 0 as Int64 - 9000000000 as Int64
+  if s.at(negative) != 0 as Int8 { return 72; }
+  return 0;
+}
+
+fn main() -> Int32 {
+  let mut failed = text()
+  if failed == 0 { failed = arrays() }
+  if failed == 0 { failed = nested() }
+  if failed == 0 { failed = variants() }
+  if failed == 0 { failed = buffers() }
+  if failed == 0 { failed = captures() }
+  if failed == 0 { failed = out_of_range() }
+  let out = Stdout{}
+  if failed == 0 { out.println("task values PASS") } else { out.println("task values FAIL") }
+  return failed;
+}

@@ -4,6 +4,7 @@
 //! slab allocation, trampoline emission, and spawning.
 
 use crate::ast::*;
+use crate::codegen::copy::copy_arg;
 use crate::codegen::typeregistry::IrFunction;
 use crate::codegen::ir_builder::IrBuilder;
 use crate::codegen::get_size_class;
@@ -45,10 +46,14 @@ impl<'a> IrBuilder<'a> {
             fn_cast, tramp_name
         ));
         let tv = self.emit_task_load();
-        if let Some((closure_arg, closure_size)) = tramp_ir.1 {
+        if let Some((closure_arg, closure_size, copy)) = tramp_ir.1 {
             self.emit(format!(
-                "  call i8* @ty_spawn_closure(i8* {}, i8* {}, i8* {}, i64 {})",
-                tv, fn_cast, closure_arg, closure_size
+                "  call i8* @ty_spawn_closure(i8* {}, i8* {}, i8* {}, i64 {}, {})",
+                tv,
+                fn_cast,
+                closure_arg,
+                closure_size,
+                copy_arg(copy.as_deref())
             ));
         } else {
             self.emit(format!(
@@ -59,12 +64,12 @@ impl<'a> IrBuilder<'a> {
         self.conc_functions.push(tramp_ir.0);
     }
 
-    /// Returns (IrFunction, optional (closure_i8_ptr, closure_size)).
+    /// Returns (IrFunction, optional (closure_i8_ptr, closure_size, copy_fn)).
     fn emit_conc_no_capture(
         &mut self,
         body: &Block,
         tramp_name: &str,
-    ) -> (IrFunction, Option<(String, i64)>) {
+    ) -> (IrFunction, Option<(String, i64, Option<String>)>) {
         let ctx = self.save_context();
         self.current_fn_ret_ty = "void".to_string();
         self.current_fn_name = Some(tramp_name.to_string());
@@ -99,7 +104,7 @@ impl<'a> IrBuilder<'a> {
         body: &Block,
         tramp_name: &str,
         captured: &[(String, String, String, bool)],
-    ) -> (IrFunction, Option<(String, i64)>) {
+    ) -> (IrFunction, Option<(String, i64, Option<String>)>) {
         let closure_ty = format!("%closure.{}", tramp_name);
         let closure_field_tys: Vec<String> = captured
             .iter()
@@ -152,10 +157,16 @@ impl<'a> IrBuilder<'a> {
             } else {
                 let loaded = self.tmp();
                 self.emit(format!("  {} = load {}, {}* {}", loaded, ty, ty, slot));
-                let loaded = self.share_if_array(loaded, ty);
                 self.emit(format!("  store {} {}, {}* {}", ty, loaded, ty, gep));
             }
         }
+
+        let parts = closure_field_tys
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| (i, ty.clone(), None))
+            .collect();
+        let copy = self.gen_copy_fn(&closure_ty, parts);
 
         // Pass the heap-allocated closure pointer (already i8* from slab_alloc)
         let closure_i8 = raw_ptr;
@@ -234,7 +245,7 @@ impl<'a> IrBuilder<'a> {
         };
         self.restore_context(ctx);
         self.next_tmp = saved_tmp;
-        (ir, Some((closure_i8, closure_size)))
+        (ir, Some((closure_i8, closure_size, copy)))
     }
 
     // ── Drop helpers ──────────────────────────────────────────────────────────

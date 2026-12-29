@@ -5,6 +5,7 @@ pub mod codegen;
 pub mod desugar;
 pub mod driver;
 pub mod error;
+pub mod free_names;
 pub mod lexer;
 pub mod liveness;
 pub mod parser;

@@ -142,6 +142,11 @@ mod c_tests {
     );
     #[cfg(target_os = "linux")]
     c_test!(
+        test_linux_uring_failed_submit,
+        "C_TEST_PATH_TEST_LINUX_URING_FAILED_SUBMIT"
+    );
+    #[cfg(target_os = "linux")]
+    c_test!(
         test_phase4_linux_1000_coroutines,
         "C_TEST_PATH_TEST_PHASE4_LINUX_1000_COROUTINES"
     );

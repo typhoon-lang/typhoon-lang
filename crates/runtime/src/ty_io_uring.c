@@ -121,6 +121,16 @@
 #endif
 #define RING_CQ_ENTRIES 4096
 
+/* Submit happens before completion, but through the kernel: tell TSan. */
+#ifdef TY_TSAN
+#  include <sanitizer/tsan_interface.h>
+#  define TY_TSAN_RELEASE(p) __tsan_release((void*)(p))
+#  define TY_TSAN_ACQUIRE(p) __tsan_acquire((void*)(p))
+#else
+#  define TY_TSAN_RELEASE(p) ((void)0)
+#  define TY_TSAN_ACQUIRE(p) ((void)0)
+#endif
+
 /* io_uring kernel setup/enter wrappers */
 static int uring_setup(uint32_t entries, struct io_uring_params* p) {
     return (int)syscall(SYS_io_uring_setup, entries, p);
@@ -220,6 +230,7 @@ static int uring_submit_op(TyIoBackend* base, const TyIoOp* op) {
     /* Do not touch `op` once the kernel can see it. It lives on the parked
      * coroutine's stack, and another worker may reap the completion, resume
      * that coroutine and free the stack before uring_enter() returns here. */
+    TY_TSAN_RELEASE(op);
     sq_array[idx] = idx;
     __sync_synchronize();
     *sq_tail_ptr = tail + 1;
@@ -227,6 +238,10 @@ static int uring_submit_op(TyIoBackend* base, const TyIoOp* op) {
 
     int enter_rc = uring_enter(b->ring_fd, 1, 0, 0);
     int enter_errno = enter_rc < 0 ? errno : 0;
+    /* A failed enter consumed nothing. Take the entry back, or a later enter
+     * would run it after the caller has seen the error and freed `op`. The
+     * kernel reads the tail only inside enter, and we hold submit_lock. */
+    if (enter_rc < 0) *sq_tail_ptr = tail;
     TY_DEBUG("[uring] submit enter_rc=%d errno=%d\n", enter_rc, enter_errno);
 
     ty_mutex_unlock(&b->submit_lock);
@@ -241,20 +256,7 @@ static int uring_submit_op(TyIoBackend* base, const TyIoOp* op) {
          * submitted to the kernel. Propagate the failure so
          * worker_resume_coro's existing `if (rc < 0)
          * ty_io_wake_coro(op->coro, rc)` path actually fires and the
-         * coroutine gets woken with an error instead of hanging.
-         *
-         * Note: the SQ tail was already published above, before this
-         * call — uring_enter() failing doesn't un-publish it. The
-         * kernel just never got a chance to consume that slot this
-         * call; it remains queued and will be picked up by whatever
-         * uring_enter() call eventually submits past it. Since
-         * submit_lock serializes one op per call with to_submit=1, a
-         * failure here means that accounting is now one entry off
-         * until the ring is recreated or drained — acceptable for
-         * turning a silent hang into a visible, wake-able error, but
-         * worth knowing if enter failures turn out to be frequent
-         * rather than the rare/fatal case (bad fd, torn-down ring)
-         * this is meant to catch. */
+         * coroutine gets woken with an error instead of hanging. */
         TY_DEBUG("[uring] submit: uring_enter failed rc=%d errno=%d\n", enter_rc, errno);
         return -enter_errno;
     }
@@ -337,6 +339,7 @@ static int uring_poll_op(TyIoBackend* base, TySchedWakeFn wake) {
         count++;
 
         TyIoOp* op = (TyIoOp*)(uintptr_t)ud;
+        TY_TSAN_ACQUIRE(op);
         TY_DEBUG("[uring] cqe res=%d user_data=%p op_type=%s coro=%p\n",
             res, (void*)(uintptr_t)ud,
             op ? (op->type == TY_IO_OP_ACCEPT ? "ACCEPT" :

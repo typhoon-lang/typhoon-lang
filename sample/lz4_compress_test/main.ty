@@ -1,0 +1,210 @@
+namespace main
+
+use std::option::Some;
+use std::io::Stdout;
+use std::buf::Buf;
+
+// LZ4 frame compressor: greedy matching with a 4096-entry hash table and
+// independent 64 KB blocks. script/gen_compute_expected.py repeats the method
+// in Python and checks that `lz4 -d` restores every frame.
+// shortcut: frames carry no checksums; add xxHash32 to detect damaged data.
+
+fn byte(s: Str, i: Int64) -> Int64 {
+  return s.at(i) as Int64 & 255 as Int64;
+}
+
+fn le32(s: Str, i: Int64) -> Int64 {
+  let low: Int64 = byte(s, i) + byte(s, i + 1 as Int64) * 256 as Int64
+  let high: Int64 = byte(s, i + 2 as Int64) + byte(s, i + 3 as Int64) * 256 as Int64
+  return low + high * 65536 as Int64;
+}
+
+fn put_le(dst: Buf, value: Int64, count: Int32) {
+  let mut rest = value
+  let mut i = 0
+  while i < count {
+    dst.push_byte((rest % 256 as Int64) as Int8)
+    rest = rest / 256 as Int64
+    i += 1
+  }
+}
+
+// The part of a length that does not fit in its half of the token.
+fn put_length(dst: Buf, length: Int64) {
+  if length < 15 as Int64 { return; }
+  let mut rest = length - 15 as Int64
+  while rest >= 255 as Int64 {
+    dst.push_byte(255 as Int8)
+    rest = rest - 255 as Int64
+  }
+  dst.push_byte(rest as Int8)
+}
+
+fn at_most_15(n: Int64) -> Int64 {
+  if n > 15 as Int64 { return 15 as Int64; }
+  return n;
+}
+
+// Literals src[from..end], then a match. A `length` of 0 means no match, which
+// only the last sequence of a block may have.
+fn put_sequence(dst: Buf, src: Str, from: Int64, end: Int64, offset: Int64, length: Int64) {
+  let run: Int64 = end - from
+  let mut extra = 0 as Int64
+  if length > 0 as Int64 { extra = length - 4 as Int64 }
+  dst.push_byte((at_most_15(run) * 16 as Int64 + at_most_15(extra)) as Int8)
+  put_length(dst, run)
+  let mut i = from
+  while i < end {
+    dst.push_byte(src.at(i))
+    i = i + 1 as Int64
+  }
+  if length > 0 as Int64 {
+    put_le(dst, offset, 2)
+    put_length(dst, extra)
+  }
+}
+
+fn match_length(src: Str, a: Int64, b: Int64, end: Int64) -> Int64 {
+  let mut n = 0 as Int64
+  while b + n < end {
+    if byte(src, a + n) != byte(src, b + n) { return n; }
+    n = n + 1 as Int64
+  }
+  return n;
+}
+
+// Compresses src[from..end]. The format wants the last 5 bytes to be literals
+// and no match to start in the last 12.
+fn block(src: Str, from: Int64, end: Int64) -> Str {
+  let mut dst = Buf{}
+  // Position + 1 of the last place each hash was seen, 0 for never.
+  let mut table = [0 as Int64]
+  while table.len() < 4096 { table += table }
+
+  let mut anchor = from
+  let mut p = from
+  while p + 12 as Int64 <= end {
+    let h: Int64 = le32(src, p) * 40503 as Int64 % 4294967296 as Int64 / 1048576 as Int64
+    let mut Some(seen) = table[h as Int32] else { return ""; };
+    table[h as Int32] = p + 1 as Int64
+    let mut length = 0 as Int64
+    if seen > from { length = match_length(src, seen - 1 as Int64, p, end - 5 as Int64) }
+    if length >= 4 as Int64 {
+      put_sequence(dst, src, anchor, p, p + 1 as Int64 - seen, length)
+      p = p + length
+      anchor = p
+    } else {
+      p = p + 1 as Int64
+    }
+  }
+  put_sequence(dst, src, anchor, end, 0 as Int64, 0 as Int64)
+  return dst.toStr();
+}
+
+fn compress(src: Str) -> Str {
+  let mut dst = Buf{}
+  put_le(dst, 407708164 as Int64, 4)
+  // Version 1, independent blocks, 64 KB at most, and the header's checksum.
+  put_le(dst, 8536160 as Int64, 3)
+  let size: Int64 = src.length()
+  let mut from = 0 as Int64
+  while from < size {
+    let mut end = from + 65536 as Int64
+    if end > size { end = size }
+    let mut packed = block(src, from, end)
+    if packed.length() < end - from {
+      put_le(dst, packed.length(), 4)
+      dst.push_str(packed)
+    } else {
+      // Did not shrink: the top bit marks a stored block.
+      put_le(dst, end - from + 2147483648 as Int64, 4)
+      while from < end {
+        dst.push_byte(src.at(from))
+        from = from + 1 as Int64
+      }
+    }
+    from = end
+  }
+  put_le(dst, 0 as Int64, 4)
+  return dst.toStr();
+}
+
+fn adler32(s: Str) -> Int64 {
+  let mut a = 1 as Int64
+  let mut b = 0 as Int64
+  let mut i = 0 as Int64
+  while i < s.length() {
+    a = (a + byte(s, i)) % 65521 as Int64
+    b = (b + a) % 65521 as Int64
+    i = i + 1 as Int64
+  }
+  return b * 65536 as Int64 + a;
+}
+
+// `size` pseudo-random characters, using the first `letters` of the alphabet.
+fn noise(size: Int32, letters: Int64) -> Str {
+  let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"
+  let mut text = Buf{}
+  let mut seed = 42 as Int64
+  let mut i = 0
+  while i < size {
+    seed = (seed * 1103515245 as Int64 + 12345 as Int64) % 2147483648 as Int64
+    text.push_byte(alphabet.at(seed / 65536 as Int64 % letters))
+    i += 1
+  }
+  return text.toStr();
+}
+
+fn repeat(part: Str, times: Int32) -> Str {
+  let mut text = Buf{}
+  let mut i = 0
+  while i < times {
+    text.push_str(part)
+    i += 1
+  }
+  return text.toStr();
+}
+
+fn show(out: Stdout, name: Str, text: Str) {
+  let digits = "0123456789abcdef"
+  let mut frame = compress(text)
+  let mut line = Buf{}
+  line.push_str(name)
+  line.push_str(" ")
+  line.push_int(text.length())
+  line.push_str(" ")
+  line.push_int(frame.length())
+  line.push_str(" ")
+  line.push_int(adler32(frame))
+  if frame.length() < 400 as Int64 {
+    line.push_str("\n")
+    let mut i = 0 as Int64
+    while i < frame.length() {
+      line.push_byte(digits.at(byte(frame, i) / 16 as Int64))
+      line.push_byte(digits.at(byte(frame, i) % 16 as Int64))
+      i = i + 1 as Int64
+    }
+  }
+  out.println(line.toStr())
+}
+
+fn main() -> Int32 {
+  let out = Stdout{}
+  show(out, "empty", "")
+  show(out, "one", "x")
+  show(out, "short", "hello, typhoon")
+  show(out, "too_short_to_match", repeat("a", 12))
+  show(out, "shortest_match", repeat("a", 13))
+  show(out, "overlap", repeat("a", 1000))
+  show(out, "length_19", repeat("a", 25))
+  show(out, "length_274", repeat("a", 280))
+  show(out, "words", repeat("GET /item/9 not found\n", 20))
+  show(out, "high_bytes", repeat("café ", 30))
+  show(out, "stored", noise(300, 64 as Int64))
+  show(out, "long_literals", repeat(noise(300, 64 as Int64), 2))
+  show(out, "few_letters", noise(5000, 4 as Int64))
+  show(out, "one_block", noise(65536, 6 as Int64))
+  show(out, "two_blocks", noise(65537, 6 as Int64))
+  show(out, "far_match", repeat(noise(40000, 64 as Int64), 4))
+  return 0;
+}

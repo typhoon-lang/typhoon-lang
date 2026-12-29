@@ -49,6 +49,7 @@ typedef SOCKET ty_sock_t;
 static int32_t ty_net_last_error(void) { return (int32_t)WSAGetLastError(); }
 static void ty_sock_close(ty_sock_t s) { closesocket(s); }
 static void ty_sock_force_shutdown(ty_sock_t s) { shutdown(s, SD_BOTH); }
+static void ty_sock_shutdown_send(ty_sock_t s) { shutdown(s, SD_SEND); }
 
 static const char* ty_net_errstr_win32(int32_t code, char* buf, size_t buf_len) {
     if (buf_len == 0) return "";
@@ -80,6 +81,7 @@ typedef int ty_sock_t;
 static int32_t ty_net_last_error(void) { return (int32_t)errno; }
 static void ty_sock_close(ty_sock_t s) { close(s); }
 static void ty_sock_force_shutdown(ty_sock_t s) { shutdown(s, SHUT_RDWR); }
+static void ty_sock_shutdown_send(ty_sock_t s) { shutdown(s, SHUT_WR); }
 
 static const char* ty_net_errstr_errno(int32_t code, char* buf, size_t buf_len) {
     (void)buf;
@@ -882,24 +884,14 @@ static void ty_read_into_chan_coro(void* task, void* arg) {
 }
 
 /*
- * Socket__split — consumes a whole Socket, returns two directional
- * handles sharing the underlying fd. Cannot fail (no Result out param) —
- * both halves are just pool-allocated wrapper structs.
+ * Socket__split — consumes a whole Socket, returns two directional halves.
  *
- * ABI: returned BY VALUE, not via out-pointer. My first attempt guessed
- * the out-pointer convention by analogy with Result<T,E>, but the actual
- * compiler output (confirmed from the linked IR) declares this as
- * `%struct.SocketHalves @__ty_rt__Socket__split(i8*, %struct.Socket*)` —
- * a plain two-pointer struct is small enough (16 bytes) that codegen
- * returns it directly rather than through sret/out-pointer the way it
- * does for Result<T,E>'s bigger tag+value+err layout.
- *
- * TySplitResult itself is NOT redeclared here — ty_net.h already defines
- * it (same anonymous-struct-redefinition bug as TyStr above; ty_net.c
- * includes ty_net.h, so a second local typedef of the same name is a
- * conflicting, not redundant, declaration).
+ * ABI: out-pointer, like every other struct-returning __ty_rt__ function.
+ * Returning a 16-byte struct by value works on SysV and AAPCS64 but not on
+ * Windows x64, where C expects a hidden first argument that the generated
+ * LLVM call does not pass. codegen/types.rs applies the same rule.
  */
-TySplitResult __ty_rt__Socket__split(void* task, TySocket* self) {
+void __ty_rt__Socket__split(void* task, TySocket* self, TySplitResult* out) {
     (void)task;
     atomic_store_explicit(&self->half_count, 2, memory_order_relaxed);
 
@@ -910,18 +902,15 @@ TySplitResult __ty_rt__Socket__split(void* task, TySocket* self) {
     w->sock = self;
     w->closed = 0;
 
-    TySplitResult result;
-    result.read = r;
-    result.write = w;
-    return result;
+    out->read = r;
+    out->write = w;
 }
 
 /*
  * ReadSocket__into_chan — spawns the reader coroutine above and returns
  * the channel immediately; the caller doesn't wait for it to finish.
  *
- * ABI: returns struct TyChan* BY VALUE, not via out-pointer. Same class
- * of mistake as Socket__split originally was: chan<T> lowers to a bare
+ * ABI: returns struct TyChan* BY VALUE, not via out-pointer. chan<T> lowers to a bare
  * i8* (see codegen.rs: "Chan" => "i8*", same slot as Ref), not an
  * aggregate like Result<T,E> that needs sret/out-pointer treatment.
  * net.ty's own declaration (`-> ref chan<Buf>`) is what the compiler
@@ -979,6 +968,9 @@ void __ty_rt__WriteSocket__close(void* task, TyWriteSocket* self) {
 
     TySocket* sock = self->sock;
     self->sock = NULL;
+    /* Send FIN now: the fd stays open until the read half closes too, and
+     * without this the peer would wait for EOF forever. */
+    if (sock) ty_sock_shutdown_send(sock->sock);
     if (sock && atomic_fetch_sub_explicit(&sock->half_count, 1, memory_order_acq_rel) == 1) {
         __ty_rt__Socket__close(task, sock);
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import difflib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -66,7 +67,8 @@ def run_sample(ty_bin: str, root: Path, sample: Path) -> int:
 def ty_binary(root: Path) -> str:
     env = os.environ.get("TY_BIN")
     if env:
-        return env
+        # Samples build with cwd=root, so a relative TY_BIN must be made absolute.
+        return os.path.abspath(shutil.which(env) or env)
     return str((root.parent / "target" / "debug" / ("tyc.exe" if os.name == "nt" else "tyc")))
 
 

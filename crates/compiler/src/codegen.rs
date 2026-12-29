@@ -358,6 +358,20 @@ mod tests {
     }
 
     #[test]
+    fn runtime_functions_return_plain_structs_through_an_out_pointer() {
+        let text = compile("struct Pair { a: Int64, b: Int64 } extern \"C\" { fn __ty_rt__Pair__make(n: Int64) -> Pair } fn main() -> Int32 { let p = __ty_rt__Pair__make(1 as Int64); return 0; }");
+        assert!(text.contains("declare void @__ty_rt__Pair__make(i8*, i64, %struct.Pair*)"));
+        assert!(text.contains("call void @__ty_rt__Pair__make("));
+    }
+
+    #[test]
+    fn recv_builds_some_or_none_from_the_status() {
+        let text = compile("enum Option<T> { Some(T) None } fn main() -> Int32 { let ch: ref chan<Int32> = chan<Int32>(); match ch.recv() { Some(v) => { return v; } None => { return 0; } } }");
+        assert!(text.contains("= call i32 @ty_chan_recv("));
+        assert!(text.contains("recv_some") && text.contains("recv_none"));
+    }
+
+    #[test]
     fn try_recv_yields_until_value_or_close() {
         let text = compile("enum Option<T> { Some(T) None } fn main() -> Int32 { let ch: ref chan<Int32> = chan<Int32>(); match ch.try_recv() { Some(v) => { return v; } None => { return 0; } } }");
         assert!(text.contains("try_recv_poll"));

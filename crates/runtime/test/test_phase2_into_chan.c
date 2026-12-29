@@ -60,6 +60,7 @@ typedef SOCKET test_sock_t;
 # include <sys/types.h>
 # include <sys/socket.h>
 # include <arpa/inet.h>
+# include <sys/time.h>
 typedef int test_sock_t;
 #endif
 
@@ -119,7 +120,8 @@ static void order_server_coro(void* task, void* arg) {
   __ty_rt__Listener__accept(task, l.value, &accepted);
   assert(accepted.tag == 0 && accepted.value != NULL);
 
-  TySplitResult halves = __ty_rt__Socket__split(task, accepted.value);
+  TySplitResult halves;
+  __ty_rt__Socket__split(task, accepted.value, &halves);
   assert(halves.read != NULL && halves.write != NULL);
 
   struct TyChan* chunks = __ty_rt__ReadSocket__into_chan(
@@ -153,8 +155,12 @@ static void order_server_coro(void* task, void* arg) {
     ty_str_free_heap(piece);
   }
 
-  __ty_rt__ReadSocket__close(task, halves.read);
+  /* Closing only the write half must already give the peer EOF. */
   __ty_rt__WriteSocket__close(task, halves.write);
+  int32_t peer_saw_eof = 0;
+  assert(ty_chan_recv(arena, ctx->ready_chan, &peer_saw_eof) == 1);
+  assert(peer_saw_eof == 1 && "write-half close did not send FIN");
+  __ty_rt__ReadSocket__close(task, halves.read);
   __ty_rt__Listener__close(task, l.value);
   ctx->server_finished = 1;
 }
@@ -201,17 +207,24 @@ static void order_client_coro(void* task, void* arg) {
   ctx->client_total_sent = (int)sent;
   fprintf(stderr, "[phase2] client: sent total=%zu\n", sent);
 
+  /* FIN first, then wait for the server's own FIN before close(): the server
+   * only sends it after draining everything, so no sleep is needed. The
+   * timeout is not a delay, it only turns a missing FIN into a failure. */
 #if defined(_WIN32)
   shutdown(c, SD_SEND);
-  Sleep(50);
 #else
-  /* Linux/macOS: shutdown(SHUT_WR) ensures all buffered data is sent
-   * and the FIN is transmitted before close(). Without this, close()
-   * may race with kernel TCP send buffers, truncating the stream
-   * before the server's read side sees all data. */
   shutdown(c, SHUT_WR);
-  usleep(50000);
 #endif
+#if defined(_WIN32)
+  DWORD timeout = 5000;
+#else
+  struct timeval timeout = {5, 0};
+#endif
+  setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+  char byte;
+  int32_t saw_eof = recv(c, &byte, 1, 0) == 0;
+  ty_chan_send((SlabArena*)task, ctx->ready_chan, &saw_eof);
+
   fprintf(stderr, "[phase2] client: close\n");
   close_test_sock(c); /* triggers EOF on the server's read side */
 }
@@ -277,7 +290,8 @@ static void bp_server_coro(void* task, void* arg) {
   __ty_rt__Listener__accept(task, l.value, &accepted);
   assert(accepted.tag == 0 && accepted.value != NULL);
 
-  TySplitResult halves = __ty_rt__Socket__split(task, accepted.value);
+  TySplitResult halves;
+  __ty_rt__Socket__split(task, accepted.value, &halves);
   struct TyChan* chunks = __ty_rt__ReadSocket__into_chan(
       task, halves.read, CHUNK_SIZE, CHAN_CAP);
   assert(chunks != NULL);

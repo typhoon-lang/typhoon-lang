@@ -92,7 +92,7 @@ void __ty_rt__Network__dial(void* task, TyNetwork* self, TyStr* addr, TyResult_S
 void __ty_rt__Listener__accept(void* task, TyListener* self, TyResult_Socket_i32* out);
 void __ty_rt__Listener__close(void* task, TyListener* self);
 void __ty_rt__Socket__close(void* task, TySocket* self);
-TySplitResult __ty_rt__Socket__split(void* task, TySocket* self);
+void __ty_rt__Socket__split(void* task, TySocket* self, TySplitResult* out);
 
 /* Phase 4: canonical async read/write via TyIoOp.
  * Read returns (Socket, Buf, Result<Int32, IoError>).

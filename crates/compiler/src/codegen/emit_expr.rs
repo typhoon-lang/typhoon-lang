@@ -816,24 +816,51 @@ impl<'a> IrBuilder<'a> {
         let opt_infer = InferType::App(opt_name.clone(), vec![elem_infer]);
         self.reg.ensure_enum_layout_for_infer(&opt_infer);
         let opt_ty = TypeRegistry::mangle_app_struct_name(&opt_name, &[elem_ty.clone()]);
+        // The runtime writes a bare element and returns 1, or -1 once the
+        // channel is closed and drained.
         let out_slot = self.tmp();
-        self.emit_alloca(&out_slot, &opt_ty);
+        self.emit_alloca(&out_slot, &elem_ty);
         let out_raw = self.tmp();
         self.emit(format!(
             "  {} = bitcast {}* {} to i8*",
-            out_raw, opt_ty, out_slot
+            out_raw, elem_ty, out_slot
         ));
         let tv = self.emit_task_load();
+        let status = self.tmp();
         self.emit(format!(
-            "  call void @ty_chan_recv(i8* {}, i8* {}, i8* {})",
-            tv, chan_val, out_raw
+            "  {} = call i32 @ty_chan_recv(i8* {}, i8* {}, i8* {})",
+            status, tv, chan_val, out_raw
         ));
+        let some_lbl = self.label("recv_some");
+        let none_lbl = self.label("recv_none");
+        let merge_lbl = self.label("recv_merge");
+        let got_value = self.tmp();
+        self.emit(format!("  {} = icmp eq i32 {}, 1", got_value, status));
+        self.emit(format!(
+            "  br i1 {}, label %{}, label %{}",
+            got_value, some_lbl, none_lbl
+        ));
+
+        self.emit(format!("{}:", some_lbl));
         let loaded = self.tmp();
         self.emit(format!(
             "  {} = load {}, {}* {}",
-            loaded, opt_ty, opt_ty, out_slot
+            loaded, elem_ty, elem_ty, out_slot
         ));
-        loaded
+        let some_val = self.emit_enum_value(&opt_ty, "Some", Some((&elem_ty, &loaded)));
+        self.emit(format!("  br label %{}", merge_lbl));
+
+        self.emit(format!("{}:", none_lbl));
+        let none_val = self.emit_enum_value(&opt_ty, "None", None);
+        self.emit(format!("  br label %{}", merge_lbl));
+
+        self.emit(format!("{}:", merge_lbl));
+        let phi = self.tmp();
+        self.emit(format!(
+            "  {} = phi {} [ {}, %{} ], [ {}, %{} ]",
+            phi, opt_ty, some_val, some_lbl, none_val, none_lbl
+        ));
+        phi
     }
 
     fn emit_chan_try_recv(&mut self, call_expr: &Expression, chan_val: &str) -> String {

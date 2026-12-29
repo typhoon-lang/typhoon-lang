@@ -123,7 +123,8 @@ static void conn_server(void* t, void* a) {
         TyResult_Socket_i32 s;
         __ty_rt__Listener__accept(t, l.value, &s);
         CHECK(s.tag == 0);
-        TySplitResult h = __ty_rt__Socket__split(t, s.value);
+        TySplitResult h;
+        __ty_rt__Socket__split(t, s.value, &h);
         struct TyChan* chunks = __ty_rt__ReadSocket__into_chan(t, h.read, 4, 2);
         char got[32];
         int len = 0;

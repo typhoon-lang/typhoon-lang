@@ -77,7 +77,7 @@ impl<'a> IrBuilder<'a> {
             "declare void @ty_await          (i8*, i8*)",
             "declare i8*  @ty_chan_new       (i64, i64)",
             "declare void @ty_chan_send      (i8*, i8*, i8*)",
-            "declare void @ty_chan_recv      (i8*, i8*, i8*)",
+            "declare i32  @ty_chan_recv      (i8*, i8*, i8*)",
             "declare i32  @ty_chan_try_recv  (i8*, i8*, i8*)",
             "declare void @ty_chan_close     (i8*)",
             "declare %struct.TyArray* @ty_array_from_fixed (i8*, i8*, i64, i64, i64)",
@@ -114,7 +114,7 @@ impl<'a> IrBuilder<'a> {
             ("ty_safepoint", "void", &[]),
             ("ty_chan_new", "i8*", &["i64", "i64"]),
             ("ty_chan_send", "void", &["i8*", "i8*"]),
-            ("ty_chan_recv", "void", &["i8*", "i8*"]),
+            ("ty_chan_recv", "i32", &["i8*", "i8*"]),
             ("ty_chan_try_recv", "i32", &["i8*", "i8*"]),
             ("ty_chan_close", "void", &["i8*"]),
         ];
@@ -224,12 +224,20 @@ impl<'a> IrBuilder<'a> {
                                 out_result,
                                 ..
                             } = node;
-                            let out_result = *out_result || IrBuilder::needs_out_result_abi(return_type);
-                            let out_result = &out_result;
                             let ty_sig_ret = return_type
                                 .as_ref()
                                 .map(|ty| self.reg.lower_type(ty, &self.reg.opaque_structs))
                                 .unwrap_or_else(|| "void".to_string());
+                            // C returns structs by value differently per platform (Windows
+                            // passes a hidden pointer), so runtime functions never do.
+                            let returns_plain_struct = name.name.starts_with("__ty_rt__")
+                                && return_type.as_ref().is_some_and(|t| t.node.generic_args.is_empty())
+                                && ty_sig_ret.starts_with("%struct.")
+                                && !ty_sig_ret.ends_with('*');
+                            let out_result = *out_result
+                                || returns_plain_struct
+                                || IrBuilder::needs_out_result_abi(return_type);
+                            let out_result = &out_result;
                             let mut param_types: Vec<String> = params
                                 .iter()
                                 .map(|p| self.reg.lower_type(&p.type_annotation, &self.reg.opaque_structs))

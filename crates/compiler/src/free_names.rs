@@ -11,6 +11,12 @@ pub fn free_names(block: &Block) -> Vec<String> {
     names.free
 }
 
+pub fn free_names_in(exprs: &[Expression]) -> Vec<String> {
+    let mut names = FreeNames::default();
+    exprs.iter().for_each(|e| names.expr(e));
+    names.free
+}
+
 #[derive(Default)]
 struct FreeNames {
     bound: Vec<String>,

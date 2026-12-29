@@ -345,6 +345,29 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn every_function_probes_its_stack() {
+        let text = compile(
+            "fn main() -> Int32 { let ch = chan<[Str]>(); conc { ch.send([\"a\"]); } return 0; }",
+        );
+        let defines: Vec<_> = text.lines().filter(|l| l.starts_with("define ")).collect();
+        assert!(defines.iter().any(|l| l.contains("@__ty_conc_tramp_")));
+        assert!(defines.iter().all(|l| l.ends_with(") \"probe-stack\"=\"inline-asm\" {")));
+    }
+
+    #[test]
+    fn large_array_literals_do_not_grow_the_stack_frame() {
+        let items = vec!["[n, 1]"; 1000].join(", ");
+        let text = compile(&format!(
+            "fn big(n: Int32) -> Int32 {{ let xs = [{}]; return n; }} fn main() -> Int32 {{ return big(1); }}",
+            items
+        ));
+        assert!(!text.contains("alloca ["));
+        let most = text.split("\ndefine ").map(|f| f.matches("@ty_array_from_fixed(").count()).max();
+        assert!(most.unwrap() <= 100, "{:?}", most);
+    }
+
+    #[test]
     fn emits_basic_llvm_ir() {
         let text = compile("fn main() -> Int32 { return 0; }");
         assert!(text.contains("define i32 @main()"));
@@ -686,7 +709,7 @@ mod tests {
     #[test]
     fn continue_in_for_advances_the_index() {
         let text = compile("fn main() -> Int32 { for s in [\"a\", \"b\"] { continue; } return 0; }");
-        assert!(text.contains("alloca [2 x %struct.Str*]"));
+        assert!(text.contains("= load %struct.Str**, %struct.Str*** "));
         let next = text.split("for_next").nth(1).unwrap();
         assert!(text.contains(&format!("br label %for_next{}", next.lines().next().unwrap())));
     }

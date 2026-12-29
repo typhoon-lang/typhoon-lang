@@ -121,6 +121,7 @@ typedef struct TyArray {
     TyCopyFn copy_elem; /* NULL when elements hold no task memory */
 } TyArray;
 
+/* data == NULL: the caller fills in arr->data */
 TyArray* ty_array_from_fixed(SlabArena* arena, void* data,
                               int64_t len, int64_t elem_size, int64_t elem_align,
                               TyCopyFn copy_elem);

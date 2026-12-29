@@ -25,12 +25,13 @@ instead of 8080). An empty program takes 11 ms.
 
 | Test suite | Time |
 |---|---|
-| Compiler, 72 tests | 0.01 s |
-| Runtime, 18 tests, one thread | 7.4 s |
+| Compiler, 74 tests | 0.01 s |
+| Runtime, 19 tests, one thread | 5.7 s |
 | - `test_sched_races` alone | 2,774 ms |
 | - `test_net_stress` alone | 270 ms |
 | - `test_phase4_macos_coroutine_loopback` alone | 171 ms |
 | - `test_phase2_into_chan` alone | 135 ms |
+| - `test_stack_overflow` alone | 30 ms |
 | - each of the other 14 alone | 69-87 ms |
 
 Open question: the samples from grep_test down spend about half or more of their time off

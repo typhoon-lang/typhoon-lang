@@ -6,11 +6,12 @@
 use crate::ast::*;
 use crate::codegen::copy::copy_arg;
 use crate::codegen::ir_builder::IrBuilder;
-use crate::codegen::typeregistry::TypeRegistry;
+use crate::codegen::typeregistry::{IrFunction, TypeRegistry};
 use crate::codegen::{
     array_elem_type_from_str, is_no_task_intrinsic, link_symbol_name, parse_enum_from_mangled,
     runtime_intrinsic_name,
 };
+use crate::free_names::free_names_in;
 use crate::type_inference::InferType;
 
 /// Whether evaluating `expr` could assign to a variable of this function.
@@ -30,7 +31,27 @@ fn may_assign(expr: &Expression) -> bool {
         ExpressionKind::FieldAccess { base, .. } => may_assign(base),
         ExpressionKind::IndexAccess { base, index } => may_assign(base) || may_assign(index),
         ExpressionKind::Call { func, args } => may_assign(func) || args.iter().any(may_assign),
+        ExpressionKind::StructInit { fields, .. } => fields.iter().any(|(_, e)| may_assign(e)),
         _ => true,
+    }
+}
+
+/// An array literal with more values than this is filled by several functions.
+/// Unoptimized code gives every temporary its own stack slot, so one function
+/// would need more stack than a task has.
+const LITERAL_CHUNK: usize = 256;
+
+/// How many values are written out in `expr`.
+fn literal_size(expr: &Expression) -> usize {
+    match &expr.node {
+        ExpressionKind::Literal(Literal { kind: LiteralKind::Array(items), .. }) => {
+            1 + items.iter().map(literal_size).sum::<usize>()
+        }
+        ExpressionKind::StructInit { fields, .. } => {
+            1 + fields.iter().map(|(_, e)| literal_size(e)).sum::<usize>()
+        }
+        ExpressionKind::Call { args, .. } => 1 + args.iter().map(literal_size).sum::<usize>(),
+        _ => 1,
     }
 }
 
@@ -56,31 +77,24 @@ impl<'a> IrBuilder<'a> {
                 ..
             }) => {
                 let elem_ty = self.array_literal_elem_ty(expr, elems);
-                let array_ty = format!("[{} x {}]", elems.len(), elem_ty);
-                let alloca = self.tmp();
-                self.emit_alloca(&alloca, &array_ty);
-                for (i, elem) in elems.iter().enumerate() {
-                    let val = self.emit_expr(elem);
-                    let gep = self.tmp();
-                    self.emit(format!(
-                        "  {} = getelementptr inbounds {}, {}* {}, i32 0, i32 {}",
-                        gep, array_ty, array_ty, alloca, i
-                    ));
-                    self.emit(format!("  store {} {}, {}* {}", elem_ty, val, elem_ty, gep));
-                }
-
-                let raw = self.tmp();
-                self.emit(format!(
-                    "  {} = bitcast {}* {} to i8*",
-                    raw, array_ty, alloca
-                ));
-
                 let out = self.tmp();
                 let elem_size = self.reg.llvm_const_sizeof(&elem_ty);
                 let align = self.reg.llvm_const_alignof(&elem_ty);
                 let copy = self.copy_fn(&elem_ty);
                 let tv = self.emit_task_load();
-                self.emit(format!("  {} = call %struct.TyArray* @ty_array_from_fixed(i8* {}, i8* {}, i64 {}, i64 {}, i64 {}, {})", out, tv, raw, elems.len(), elem_size, align, copy_arg(copy.as_deref())));
+                // Filled in place: a task's stack is too small for a large literal.
+                self.emit(format!("  {} = call %struct.TyArray* @ty_array_from_fixed(i8* {}, i8* null, i64 {}, i64 {}, i64 {}, {})", out, tv, elems.len(), elem_size, align, copy_arg(copy.as_deref())));
+                let field = self.tmp();
+                self.emit(format!("  {} = bitcast %struct.TyArray* {} to {}**", field, out, elem_ty));
+                let data = self.tmp();
+                self.emit(format!("  {} = load {}*, {}** {}", data, elem_ty, elem_ty, field));
+                if elems.iter().map(literal_size).sum::<usize>() > LITERAL_CHUNK
+                    && !elems.iter().any(may_assign)
+                {
+                    self.emit_literal_chunks(elems, &elem_ty, &data);
+                } else {
+                    self.emit_literal_elems(elems, &elem_ty, &data);
+                }
                 out
             }
             ExpressionKind::Identifier(id) => {
@@ -1010,6 +1024,85 @@ impl<'a> IrBuilder<'a> {
             phi, opt_ty, some_val, some_lbl, none_val, none_lbl
         ));
         phi
+    }
+
+    /// Stores the elements of an array literal at `data`.
+    fn emit_literal_elems(&mut self, elems: &[Expression], elem_ty: &str, data: &str) {
+        for (i, elem) in elems.iter().enumerate() {
+            let val = self.emit_expr(elem);
+            let gep = self.tmp();
+            self.emit(format!(
+                "  {} = getelementptr inbounds {}, {}* {}, i64 {}",
+                gep, elem_ty, elem_ty, data, i
+            ));
+            self.emit(format!("  store {} {}, {}* {}", elem_ty, val, elem_ty, gep));
+        }
+    }
+
+    /// The same through helper functions of about LITERAL_CHUNK values each. They
+    /// get the address of every local the elements use.
+    fn emit_literal_chunks(&mut self, elems: &[Expression], elem_ty: &str, data: &str) {
+        let used: Vec<(String, String, String)> = free_names_in(elems)
+            .into_iter()
+            .filter(|name| name != "task")
+            .filter_map(|name| {
+                let slot = self.locals.get(&name)?.clone();
+                let ty = self.locals_type.get(&name).cloned().unwrap_or("i32".into());
+                Some((name, slot, ty))
+            })
+            .collect();
+        let mut params = vec![
+            ("task".to_string(), "i8*".to_string()),
+            ("data".to_string(), format!("{}*", elem_ty)),
+        ];
+        params.extend(used.iter().enumerate().map(|(i, (_, _, ty))| (format!("v{}", i), format!("{}*", ty))));
+
+        let mut start = 0;
+        while start < elems.len() {
+            let mut end = start;
+            let mut size = 0;
+            while end < elems.len() && size < LITERAL_CHUNK {
+                size += literal_size(&elems[end]);
+                end += 1;
+            }
+
+            let name = format!("__ty_{}", self.label("literal"));
+            let task = self.emit_task_load();
+            let first = self.tmp();
+            self.emit(format!(
+                "  {} = getelementptr inbounds {}, {}* {}, i64 {}",
+                first, elem_ty, elem_ty, data, start
+            ));
+            let mut args = format!("i8* {}, {}* {}", task, elem_ty, first);
+            for (_, slot, ty) in &used {
+                args.push_str(&format!(", {}* {}", ty, slot));
+            }
+            self.emit(format!("  call void @{}({})", name, args));
+
+            let ctx = self.save_context();
+            self.current_fn_ret_ty = "void".to_string();
+            self.current_fn_name = Some(name.clone());
+            self.mutable_vars = ctx.mutable_vars.clone();
+            self.chan_elem_tys = ctx.chan_elem_tys.clone();
+            self.emit("entry:".to_string());
+            self.emit_function_param("task".to_string(), "i8*".to_string());
+            for (i, (local, _, ty)) in used.iter().enumerate() {
+                self.locals.insert(local.clone(), format!("%v{}", i));
+                self.locals_type.insert(local.clone(), ty.clone());
+            }
+            self.emit_literal_elems(&elems[start..end], elem_ty, "%data");
+            self.emit("  ret void".to_string());
+            let body = self.finish_function_ir();
+            self.restore_context(ctx);
+            self.conc_functions.push(IrFunction {
+                name,
+                body,
+                ret_type: "void".to_string(),
+                params: params.clone(),
+                annotations: vec![],
+            });
+            start = end;
+        }
     }
 
     /// Stores `val` in a slot of the array's element type; returns it as i8*.

@@ -55,6 +55,14 @@ pub struct IrFunction {
     pub annotations: Vec<String>,
 }
 
+/// Touch a large frame page by page on entry, so that it cannot jump over the
+/// guard page below a task's stack. The Windows ABI does this by itself.
+pub const STACK_PROBE: &str = if cfg!(windows) {
+    ""
+} else {
+    "\"probe-stack\"=\"inline-asm\" "
+};
+
 impl IrModule {
     pub fn to_llvm_ir(&self) -> String {
         let mut out = self.preamble.clone();
@@ -69,8 +77,8 @@ impl IrModule {
                 out.push(ann.clone());
             }
             out.push(format!(
-                "define {} @{}({}) {{",
-                func.ret_type, func.name, params
+                "define {} @{}({}) {}{{",
+                func.ret_type, func.name, params, STACK_PROBE
             ));
             out.push(func.body.clone());
             out.push("}".to_string());

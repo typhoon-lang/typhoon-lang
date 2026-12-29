@@ -274,7 +274,7 @@ static inline void ty_preempt_install(TyPreemptHandler cb, int hz) {
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = ty__sigprof;
 	sigemptyset(&sa.sa_mask);
-	sa.sa_flags = SA_RESTART;
+	sa.sa_flags = SA_RESTART | SA_ONSTACK; /* a task's stack may be nearly full */
 	sigaction(SIGPROF, &sa, NULL);
 	struct itimerval itv;
 	itv.it_interval.tv_sec = 0;
@@ -296,6 +296,49 @@ static inline void ty_stderr_write(const char* msg) {
 	write(STDERR_FILENO, "\n", 1);
 #pragma GCC diagnostic pop
 }
+
+/* ── crash message ───────────────────────────────────────────────────────── */
+/* Calls `cb` with the address of a bad memory access, then lets the program
+ * crash as usual. The handler needs its own stack: the task's may be full. */
+typedef void(*TyCrashHandler)(const void* addr);
+static TyCrashHandler ty__crash_cb = NULL;
+static void ty__sigcrash(int sig, siginfo_t* info, void* uc) {
+	(void)uc;
+	ty__crash_cb(info->si_addr);
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+static inline void ty_crash_install(TyCrashHandler cb) {
+	struct sigaction sa;
+	/* Leave a sanitizer's or the host program's own handler alone. */
+	if (sigaction(SIGSEGV, NULL, &sa) != 0 || sa.sa_handler != SIG_DFL) return;
+	ty__crash_cb = cb;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = ty__sigcrash;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGBUS, &sa, NULL); /* what macOS sends for a guard page */
+}
+
+#define TY_CRASH_STACK_SIZE (64 * 1024) /* macOS needs at least 32 KB */
+/* The calling thread's handler stack; NULL when there is no handler. */
+static inline void* ty_crash_stack_new(void) {
+	void* p = ty__crash_cb ? ty_vm_alloc(TY_CRASH_STACK_SIZE) : NULL;
+	if (p) {
+		stack_t ss = { .ss_sp = p, .ss_size = TY_CRASH_STACK_SIZE };
+		sigaltstack(&ss, NULL);
+	}
+	return p;
+}
+static inline void ty_crash_stack_free(void* p) {
+	if (!p) return;
+	stack_t ss = { .ss_size = TY_CRASH_STACK_SIZE, .ss_flags = SS_DISABLE };
+	sigaltstack(&ss, NULL);
+	ty_vm_free(p, TY_CRASH_STACK_SIZE);
+}
+static inline void ty_crash_reserve(void) {}
 
 #endif /* TY_POSIX */
 
@@ -517,6 +560,26 @@ static inline void ty_stderr_write(const char* msg) {
 	DWORD n = (DWORD)strlen(msg);
 	WriteFile(h, msg, n, &n, NULL);
 	WriteFile(h, "\n", 1, &n, NULL);
+}
+
+/* ── crash message ───────────────────────────────────────────────────────── */
+/* Calls `cb` with NULL when a stack is full, then lets the program crash. */
+typedef void(*TyCrashHandler)(const void* addr);
+static TyCrashHandler ty__crash_cb = NULL;
+static LONG CALLBACK ty__on_exception(EXCEPTION_POINTERS* e) {
+	if (e->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) ty__crash_cb(NULL);
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+static inline void ty_crash_install(TyCrashHandler cb) {
+	if (!ty__crash_cb) AddVectoredExceptionHandler(0, ty__on_exception);
+	ty__crash_cb = cb;
+}
+static inline void* ty_crash_stack_new(void) { return NULL; }
+static inline void ty_crash_stack_free(void* p) { (void)p; }
+/* The handler runs on the full stack, so each fiber keeps some room for it. */
+static inline void ty_crash_reserve(void) {
+	ULONG size = 20 * 1024;
+	SetThreadStackGuarantee(&size);
 }
 
 #endif /* TY_WINDOWS */

@@ -583,7 +583,7 @@ TyArray* ty_array_from_fixed(SlabArena* arena, void* data, int64_t len,
 
     size_t bytes = (size_t)(len * elem_size);
     arr->data = arena_alloc(arena, bytes, (size_t)elem_align);
-    memcpy(arr->data, data, bytes);
+    if (data) memcpy(arr->data, data, bytes);
     return arr;
 }
 

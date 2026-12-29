@@ -511,6 +511,7 @@ static void ebr_force_reclaim_all(void) {
 TY_NO_ASAN
 static void coro_trampoline(uint32_t hi, uint32_t lo) {
     ctx_entered(NULL);
+    ty_crash_reserve();
     TY_DEBUG("[tramp] entered hi=%u lo=%u\n", hi, lo);
     uintptr_t ptr = ((uintptr_t)hi << 32) | (uintptr_t)lo;
     TY_DEBUG("[tramp] co=%p\n", (void*)ptr);
@@ -575,6 +576,19 @@ static TyCoro* coro_new(void (*fn)(void*, void*), void* arg) {
     ctx_san_init(&co->ctx, stack_bottom, CORO_STACK_SIZE);
 
     return co;
+}
+
+/* Runs in a signal handler. Any crash outside the task's guard page is not a
+ * stack overflow and is left alone. NULL: Windows already knows that it is one. */
+static void report_stack_overflow(const void* addr) {
+    if (addr) {
+        TyCoro* co = tl_worker ? tl_worker->current : NULL;
+        if (!co) return;
+        uintptr_t stack = (uintptr_t)co->stack_base + co->stack_total - CORO_STACK_SIZE;
+        if ((uintptr_t)addr >= stack || (uintptr_t)addr < stack - GUARD_PAGE_SIZE) return;
+    }
+    ty_stderr_write("stack overflow: a task ran out of stack space. "
+        "The usual cause is recursion that is too deep or never ends.");
 }
 
 static void idle_wake_all(void);
@@ -1058,7 +1072,9 @@ static void run_on_sched_stack(Worker* w, void (*loop)(uint32_t, uint32_t)) {
 #ifdef TY_TSAN
     worker_host_ctx[w->id].tsan_fiber = __tsan_get_current_fiber();
 #endif
+    void* crash_stack = ty_crash_stack_new();
     ctx_switch(&worker_host_ctx[w->id], &w->sched_ctx, 0);
+    ty_crash_stack_free(crash_stack);
     ctx_san_destroy(&w->sched_ctx);
     ty_vm_free(stack, size);
 }
@@ -1231,6 +1247,7 @@ void ty_sched_init(void) {
         ebr_retired_count[i] = 0;
     }
 
+    ty_crash_install(report_stack_overflow);
     ty_preempt_install(preempt_tick, SIGPROF_HZ);
 
     // main thread

@@ -18,7 +18,7 @@ typedef struct TyIoOp {
   void* buf;
   size_t len;
   void* coro;
-  int32_t cancel_token; /* reserved for Phase 5 */
+  int is_socket;      /* writes only: a peer that has gone is an error, not SIGPIPE */
   void* file_ptr;     /* For Windows FILE_FLAG_OVERLAPPED files: pointer to TyFile for position tracking */
 #ifdef __linux__
   struct iovec iov;   /* IORING_OP_READV/WRITEV need an iovec, not raw
@@ -50,15 +50,20 @@ enum {
   TY_IO_OP_CONNECT = 4
 };
 
-int ty_io_submit(const TyIoOp* op);
+/* Run `op` and park op->coro until it finishes. Every outcome, including an
+ * operation the system refused, is delivered through ty_io_take_result(). */
+void ty_io_submit(const TyIoOp* op);
 int ty_io_poll(void);
 
-/* Internal: scheduler.c's worker_resume_coro() calls this when a deferred
- * per-worker-backend submit fails (be->submit() returned <0), so the
- * TY_IO_MAX_OUTSTANDING admission-control counter in ty_io_backend.c stays
- * accurate even for ops that never reach sched_wake()'s normal completion
- * path. Not part of the public dispatcher surface for other callers. */
-void ty_io_backend_note_submit_failed(void);
+/* `op` reaches the thread that completes it through the kernel: tell TSan. */
+#ifdef TY_TSAN
+#  include <sanitizer/tsan_interface.h>
+#  define TY_TSAN_RELEASE(p) __tsan_release((void*)(p))
+#  define TY_TSAN_ACQUIRE(p) __tsan_acquire((void*)(p))
+#else
+#  define TY_TSAN_RELEASE(p) ((void)0)
+#  define TY_TSAN_ACQUIRE(p) ((void)0)
+#endif
 
 /* Testing/mock helpers */
 void ty_io_backend_use_mock(int use);

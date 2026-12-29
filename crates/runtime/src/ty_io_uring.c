@@ -78,6 +78,9 @@
 #ifndef IORING_OP_ACCEPT
 #define IORING_OP_ACCEPT 13
 #endif
+#ifndef IORING_OP_SEND
+#define IORING_OP_SEND 26
+#endif
 #ifndef IORING_ENTER_GETEVENTS
 #define IORING_ENTER_GETEVENTS 1u
 #endif
@@ -93,43 +96,15 @@
 
 #define RING_ENTRIES 256
 
-/* CQ ring sizing.
- *
- * Without IORING_SETUP_CQSIZE the kernel defaults cq_entries to 2x
- * sq_entries (~512 here). This backend is shared across every worker
- * (single reactor per process) and workers only drain it opportunistically
- * — ty_io_poll()'s try-lock means a worker skips draining entirely rather
- * than wait if another worker already holds it. Under load with many more
- * concurrent single-shot ops outstanding than the CQ has room for (e.g.
- * ~1000 parked reads in test_phase4_linux_1000_coroutines vs. a ~512-slot
- * default ring), completions that don't fit push into the kernel's
- * overflow tracking instead of the visible ring, and only surface later,
- * in large delayed bursts, once a worker's poll finally catches up —
- * confirmed against test_phase4_linux_1000_coroutines' own log, where one
- * connection's read completion didn't get drained until ~10,000 log lines
- * after it was submitted, arriving as part of a 17-deep batch.
- *
- * This alone doesn't fix that — see TY_IO_MAX_OUTSTANDING in
- * ty_io_backend.c for the actual admission-control fix that keeps
- * concurrent outstanding ops from exceeding the ring in the first place.
- * Sizing the ring generously here is defense in depth on top of that: even
- * with admission control elsewhere, a ring sized only for the "should
- * never happen" case is one bug away from silently depending on kernel
- * overflow-list behavior again. */
+/* CQ ring sizing: every operation in flight needs room for its completion, or
+ * the kernel falls back to an overflow list and, on older kernels, refuses new
+ * work. So submit never lets more operations in than the ring has entries. The
+ * first size is the kernel's maximum (1 MB); 0 is its default, 2x sq_entries,
+ * for kernels that refuse to be asked. */
 #ifndef IORING_SETUP_CQSIZE
 #define IORING_SETUP_CQSIZE (1U << 3)
 #endif
-#define RING_CQ_ENTRIES 4096
-
-/* Submit happens before completion, but through the kernel: tell TSan. */
-#ifdef TY_TSAN
-#  include <sanitizer/tsan_interface.h>
-#  define TY_TSAN_RELEASE(p) __tsan_release((void*)(p))
-#  define TY_TSAN_ACQUIRE(p) __tsan_acquire((void*)(p))
-#else
-#  define TY_TSAN_RELEASE(p) ((void)0)
-#  define TY_TSAN_ACQUIRE(p) ((void)0)
-#endif
+static const uint32_t k_cq_sizes[] = { 65536, 4096, 0 };
 
 /* io_uring kernel setup/enter wrappers */
 static int uring_setup(uint32_t entries, struct io_uring_params* p) {
@@ -157,6 +132,10 @@ static int uring_submit_op(TyIoBackend* base, const TyIoOp* op) {
     TyUringBackend* b = (TyUringBackend*)base;
     if (!b || b->ring_fd < 0 || !op) return -1;
 
+    if (atomic_fetch_add_explicit(&b->in_flight, 1, memory_order_relaxed) >= (int)b->cq_entries) {
+        atomic_fetch_sub_explicit(&b->in_flight, 1, memory_order_relaxed);
+        return -ENOBUFS;
+    }
     ty_mutex_lock(&b->submit_lock);
 
     uint32_t* sq_tail_ptr = (uint32_t*)((uint8_t*)b->sq_ring + b->sq_tail_off);
@@ -185,15 +164,14 @@ static int uring_submit_op(TyIoBackend* base, const TyIoOp* op) {
         sqe->addr = 0;
         sqe->len = 0;
         TY_DEBUG("[uring] submit ACCEPT fd=%d\n", (int)op->fd);
+    } else if (op->type == TY_IO_OP_WRITE && op->is_socket) {
+        sqe->opcode = IORING_OP_SEND;
+        sqe->fd = (int)op->fd;
+        sqe->addr = (uint64_t)(uintptr_t)op->buf;
+        sqe->len = (uint32_t)op->len;
+        sqe->msg_flags = TY_MSG_NOSIGNAL;
     } else {
-        if (op->type == TY_IO_OP_READ) {
-            sqe->opcode = IORING_OP_READV;
-        } else if (op->type == TY_IO_OP_WRITE) {
-            sqe->opcode = IORING_OP_WRITEV;
-        } else {
-            ty_mutex_unlock(&b->submit_lock);
-            return -1;
-        }
+        sqe->opcode = op->type == TY_IO_OP_WRITE ? IORING_OP_WRITEV : IORING_OP_READV;
         sqe->fd = (int)op->fd;
         /* READV and WRITEV are vectored ops — sqe->len is iovec
          * *count*, not byte count. Passing a raw buffer pointer with
@@ -247,6 +225,7 @@ static int uring_submit_op(TyIoBackend* base, const TyIoOp* op) {
     ty_mutex_unlock(&b->submit_lock);
 
     if (enter_rc < 0) {
+        atomic_fetch_sub_explicit(&b->in_flight, 1, memory_order_relaxed);
         /* Previously always `return 0` here regardless of enter_rc, so a
          * failed uring_enter() (EBADF/ENXIO/EINVAL/...) was silently
          * swallowed: the caller (worker_resume_coro's deferred-submit
@@ -373,6 +352,7 @@ static int uring_poll_op(TyIoBackend* base, TySchedWakeFn wake) {
 
     __sync_synchronize();
     *cq_head_ptr = head;
+    atomic_fetch_sub_explicit(&b->in_flight, count, memory_order_relaxed);
 
     TY_DEBUG("[uring] poll: processed %d CQE(s), new head=%u\n", count, head);
 
@@ -430,26 +410,11 @@ TyUringBackend* ty_uring_backend_new(void) {
     memset(b, 0, sizeof(*b));
 
     struct io_uring_params params;
-    memset(&params, 0, sizeof(params));
-    params.flags |= IORING_SETUP_CQSIZE;
-    params.cq_entries = RING_CQ_ENTRIES;
-
-    int rfd = uring_setup(RING_ENTRIES, &params);
-    if (rfd < 0) {
-        /* Older kernels may reject IORING_SETUP_CQSIZE (added 5.11) or a
-         * requested cq_entries value outside what they allow. Fall back
-         * to the kernel's own default (2x sq_entries) rather than fail
-         * the whole backend over a best-effort sizing hint — a smaller
-         * ring means the delayed-completion-burst symptom this is meant
-         * to prevent can still show up, but that's strictly better than
-         * refusing to start at all. Retries unconditionally on any first
-         * failure rather than trying to distinguish "failed because of
-         * CQSIZE" from other causes — params isn't guaranteed untouched
-         * on every kernel error path, so re-inspecting params.flags here
-         * to decide whether to retry isn't reliable; a second attempt
-         * with plain defaults is cheap and if that also fails, rfd < 0
-         * falls through to the real failure path below either way. */
+    int rfd = -1;
+    for (size_t i = 0; rfd < 0 && i < sizeof(k_cq_sizes) / sizeof(k_cq_sizes[0]); i++) {
         memset(&params, 0, sizeof(params));
+        params.cq_entries = k_cq_sizes[i];
+        if (params.cq_entries) params.flags = IORING_SETUP_CQSIZE;
         rfd = uring_setup(RING_ENTRIES, &params);
     }
     if (rfd < 0) {
@@ -503,6 +468,7 @@ TyUringBackend* ty_uring_backend_new(void) {
 
     ty_mutex_init(&b->submit_lock);
     atomic_init(&b->poll_lock_flag, 0);
+    atomic_init(&b->in_flight, 0);
 
     b->base.impl = b;
     b->base.submit = uring_submit_op;

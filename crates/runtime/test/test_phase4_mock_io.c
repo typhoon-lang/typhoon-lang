@@ -31,8 +31,7 @@ static void test_mock_submit_count(void) {
   op1.len = 100;
   op1.coro = NULL; /* NULL coro — no wake on complete */
 
-  int rc = ty_io_submit(&op1);
-  assert(rc == 0);
+  ty_io_submit(&op1);
   assert(ty_io_mock_count() == 1);
 
   TyIoOp op2;
@@ -43,8 +42,7 @@ static void test_mock_submit_count(void) {
   op2.len = 200;
   op2.coro = NULL;
 
-  rc = ty_io_submit(&op2);
-  assert(rc == 0);
+  ty_io_submit(&op2);
   assert(ty_io_mock_count() == 2);
 
   ty_io_backend_use_mock(0);
@@ -159,8 +157,7 @@ static void test_mock_overflow(void) {
     memset(&op, 0, sizeof(op));
     op.type = TY_IO_OP_READ;
     op.fd = (ty_fd_t)i;
-    int rc = ty_io_submit(&op);
-    assert(rc == 0);
+    ty_io_submit(&op);
   }
   assert(ty_io_mock_count() == 1024);
 
@@ -168,8 +165,8 @@ static void test_mock_overflow(void) {
   TyIoOp overflow;
   memset(&overflow, 0, sizeof(overflow));
   overflow.type = TY_IO_OP_READ;
-  int rc = ty_io_submit(&overflow);
-  assert(rc == -1);
+  ty_io_submit(&overflow);
+  assert(ty_io_mock_count() == 1024);
 
   ty_io_backend_use_mock(0);
   printf("[phase4] mock overflow cap — PASS\n");

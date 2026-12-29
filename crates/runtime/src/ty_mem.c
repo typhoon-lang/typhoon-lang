@@ -120,9 +120,16 @@ typedef struct BumpPage {
     /* mmap data follows immediately after this header */
 } BumpPage;
 
-static BumpPage* bump_page_new(size_t capacity) {
+static BumpPage* bump_page_new(size_t capacity, int first) {
     size_t total = sizeof(BumpPage) + capacity;
     BumpPage* pg = (BumpPage*)vm_reserve(total);
+#ifdef MADV_NOHUGEPAGE
+    /* Linux may back this with 2 MB huge pages, and then every task costs 2 MB.
+     * Tell it before the first write. A task that outgrows its first page can
+     * use them; small pages (messages) are never big enough. */
+    if (first && total == ARENA_PAGE_SIZE) madvise(pg, total, MADV_NOHUGEPAGE);
+#endif
+    (void)first;
     pg->next     = NULL;
     pg->bump_ptr = (uint8_t*)(pg + 1);
     pg->end      = pg->bump_ptr + capacity;
@@ -176,7 +183,7 @@ static void* arena_realloc(SlabArena* arena, void* ptr,
  */
 static SlabArena* arena_new(size_t page_size) {
     size_t cap = page_size - sizeof(BumpPage);
-    BumpPage* pg = bump_page_new(cap);
+    BumpPage* pg = bump_page_new(cap, 1);
     uint8_t* ptr = align_up(pg->bump_ptr, 16);
     SlabArena* arena = (SlabArena*)ptr;
     pg->bump_ptr = ptr + sizeof(SlabArena);
@@ -247,7 +254,7 @@ static void* arena_bump_raw(SlabArena* arena, size_t size, size_t align) {
     if (size + align + COOKIE_SIZE > new_cap)
         new_cap = size + align + COOKIE_SIZE;
 
-    BumpPage* np = bump_page_new(new_cap);
+    BumpPage* np = bump_page_new(new_cap, 0);
     np->next = arena->current_page;
     arena->current_page = np;
     return bump_take(np, arena->generation, size, align);

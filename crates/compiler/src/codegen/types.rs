@@ -98,8 +98,6 @@ impl<'a> IrBuilder<'a> {
             "declare i8*  @slab_alloc      (i8* %task, i32 %size_class)",
             "declare void @slab_free       (i8* %task, i8* %ptr, i32 %size_class)",
             "declare void @slab_arena_free (i8*)",
-            "declare void @ty_io_subsystem_init     ()",
-            "declare void @ty_io_subsystem_shutdown ()",
             "declare void @ty_net_init              ()",
             "declare void @ty_net_shutdown          ()",
             "declare i64  @ty_sys_write (i32 %fd, i8* %buf, i64 %len)",

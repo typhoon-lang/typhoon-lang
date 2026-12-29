@@ -48,129 +48,49 @@
 
 #define MAX_EVENTS 64
 
-/* Pending request pool — already process-global before this rewrite,
- * not per-worker, so no change needed here at all. Every in-flight op
- * (read/write/accept alike) gets a slot from this single pool
- * regardless of which worker submitted it or which worker's poll()
- * eventually drains its completion. */
-#define POOL_CAP 1024
-
-typedef struct {
-    _Atomic(int) in_use;
-    TyIoOp op;
-} KqPending;
-
-static KqPending g_pool[POOL_CAP];
-
-static KqPending* pool_alloc(void) {
-    for (int i = 0; i < POOL_CAP; i++) {
-        int exp = 0;
-        if (atomic_compare_exchange_strong_explicit(
-                &g_pool[i].in_use, &exp, 1,
-                memory_order_acquire, memory_order_relaxed))
-            return &g_pool[i];
-    }
-    return NULL;
-}
-
-static void pool_free(KqPending* r) {
-    atomic_store_explicit(&r->in_use, 0, memory_order_release);
-}
-
-/* ── submit ──────────────────────────────────────────────────────────────── */
-
+/* Wake us when op->fd is ready. `op` lives on the stack of the coroutine that
+ * waits for it, so it stays valid until that coroutine is woken: there is no
+ * request pool that could run out. */
 static int kq_submit(TyIoBackend* base, const TyIoOp* op) {
     TyKqBackend* b = (TyKqBackend*)base;
-    if (!b || b->kq < 0 || !op) return -1;
-
-    KqPending* req = pool_alloc();
-    if (!req) return -1;
-    req->op = *op;
-
     struct kevent64_s ev;
     memset(&ev, 0, sizeof(ev));
-    /* Phase 4: op->fd is ty_fd_t; cast to uint64 for kevent ident */
     ev.ident = (uint64_t)op->fd;
-    if (op->type == TY_IO_OP_WRITE)
-        ev.filter = EVFILT_WRITE;
-    else
-        /* EVFILT_READ for both READ and ACCEPT — listener becomes
-         * readable when a connection is pending. */
-        ev.filter = EVFILT_READ;
+    ev.filter = op->type == TY_IO_OP_WRITE ? EVFILT_WRITE : EVFILT_READ; /* ACCEPT: READ */
     ev.flags = EV_ADD | EV_ENABLE | EV_ONESHOT;
-    ev.udata = (uint64_t)(uintptr_t)req;
-
-    /* b->kq is now the one shared fd every worker submits against —
-     * kevent64() is documented safe for concurrent multi-thread use on
-     * the same kq, no locking needed here unlike io_uring's SQ ring. */
-    int n = kevent64(b->kq, &ev, 1, NULL, 0, 0, NULL);
-    if (n < 0) {
-        pool_free(req);
-        return -1;
-    }
-    return 0;
+    ev.udata = (uint64_t)(uintptr_t)op;
+    TY_TSAN_RELEASE(op);
+    /* kevent64() is safe for concurrent use on one kq. */
+    return kevent64(b->kq, &ev, 1, NULL, 0, 0, NULL) < 0 ? -errno : 0;
 }
 
 /* ── poll ─────────────────────────────────────────────────────────────────── */
 
+/* Whichever worker calls this next drains whatever is ready on the shared kq. */
 static int kq_poll(TyIoBackend* base, TySchedWakeFn wake) {
     TyKqBackend* b = (TyKqBackend*)base;
-    if (!b || b->kq < 0) return 0;
-
     struct kevent64_s events[MAX_EVENTS];
     struct timespec ts = { 0, 0 }; /* zero timeout — non-blocking */
-    /* Whichever worker calls this next drains whatever's ready on the
-     * shared kq, regardless of which worker originally submitted it —
-     * this is the actual fix. kevent64() itself handles safely handing
-     * out ready events to concurrent callers; no additional
-     * synchronization needed on this side either. */
     int n = kevent64(b->kq, NULL, 0, events, MAX_EVENTS, 0, &ts);
-    if (n <= 0) return 0;
 
     for (int i = 0; i < n; i++) {
-        KqPending* req = (KqPending*)(uintptr_t)events[i].udata;
-        if (!req) continue;
-
-        TyIoOp* op = &req->op;
+        TyIoOp* op = (TyIoOp*)(uintptr_t)events[i].udata;
+        TY_TSAN_ACQUIRE(op);
         int64_t result;
-
         /* kqueue is readiness-based: perform the actual syscall now. */
-        if (op->type == TY_IO_OP_WRITE) {
-            ssize_t w = write((int)op->fd, op->buf, op->len);
-            result = (w < 0) ? -(int64_t)errno : (int64_t)w;
-        } else if (op->type == TY_IO_OP_ACCEPT) {
-            /* Listener may be readable — call accept() to get the new fd.
-             * Spurious EVFILT_READ is possible (e.g. listen backlog
-             * signal).  If accept() returns EAGAIN, re-register the
-             * kevent and do NOT wake the coroutine. */
-            int c = accept((int)op->fd, NULL, NULL);
-            if (c < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                /* Spurious wake — re-arm EVFILT_READ and skip wake. */
-                struct kevent64_s re_ev;
-                memset(&re_ev, 0, sizeof(re_ev));
-                re_ev.ident = (uint64_t)op->fd;
-                re_ev.filter = EVFILT_READ;
-                re_ev.flags = EV_ADD | EV_ENABLE | EV_ONESHOT;
-                re_ev.udata = (uint64_t)(uintptr_t)req;
-                kevent64(b->kq, &re_ev, 1, NULL, 0, 0, NULL);
-                continue; /* skip wake + pool_free — req stays alive */
-            }
-            result = (c < 0) ? -(int64_t)errno : (int64_t)c;
-        } else {
-            /* TY_IO_OP_READ */
-            ssize_t r = read((int)op->fd, op->buf, op->len);
-            result = (r < 0) ? -(int64_t)errno : (int64_t)r;
+        if (op->type == TY_IO_OP_WRITE)       result = write((int)op->fd, op->buf, op->len);
+        else if (op->type == TY_IO_OP_ACCEPT) result = accept((int)op->fd, NULL, NULL);
+        else                                  result = read((int)op->fd, op->buf, op->len);
+        if (result < 0) result = -(int64_t)errno;
+        /* Not ready after all, interrupted, or macOS is short of network memory
+         * for a moment (the connection is fine): wait for the next event. */
+        if (result == -EAGAIN || result == -EINTR || result == -ENOBUFS) {
+            result = kq_submit(base, op);
+            if (result == 0) continue;
         }
-
-        if (wake && op->coro)
-            wake(op->coro, result);
-        else
-            ty_io_wake_coro(op->coro, result);
-
-        pool_free(req);
+        wake(op->coro, result); /* do not touch op after this */
     }
-
-    return n;
+    return n < 0 ? 0 : n;
 }
 
 /* ── shared singleton kq fd ──────────────────────────────────────────────
@@ -203,8 +123,7 @@ static int g_refcount = 0;
  * of caller pattern, not to quietly depend on that. CAS-based
  * once-guard instead: exactly one thread wins the race to actually
  * call ty_mutex_init(); everyone else spins on the state flag until
- * it's ready, rather than racing the init call itself. Same atomic
- * style already used by this file's own KqPending pool above. */
+ * it's ready, rather than racing the init call itself. */
 static _Atomic(int) g_lock_state = 0; /* 0=uninit, 1=initializing, 2=ready */
 
 static void ensure_lock_inited(void) {

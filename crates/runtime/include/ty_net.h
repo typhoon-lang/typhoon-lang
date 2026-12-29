@@ -23,7 +23,10 @@ typedef int ty_sock_t;
 #endif
 
 typedef struct TyNetwork { uint32_t _tag; } TyNetwork;
-typedef struct TyListener { ty_sock_t sock; } TyListener;
+struct TyFdSet;
+struct TyChan;
+
+typedef struct TyListener { ty_sock_t sock; struct TyFdSet* fds; } TyListener;
 typedef struct TySocket {
     ty_sock_t sock;
     int closed;
@@ -32,6 +35,11 @@ typedef struct TySocket {
      * before). set to 2 by split(); the fd is only actually closed once
      * both ReadSocket__close and WriteSocket__close have run. */
     _Atomic(int) half_count;
+    /* The fd stays open until the program has closed the socket and the
+     * into_chan() reader, if any, has stopped using it. */
+    _Atomic(int) refs;
+    struct TyChan* chunks; /* what that reader sends to, or NULL */
+    struct TyFdSet* fds;   /* the set that tracks this fd, or NULL */
 } TySocket;
 typedef struct TyReadSocket  { TySocket* sock; int closed; } TyReadSocket;
 typedef struct TyWriteSocket { TySocket* sock; int closed; } TyWriteSocket;
@@ -122,7 +130,6 @@ void __ty_rt__WriteSocket__write(void* task, TyWriteSocket* self, TyStr* buf, in
  * via their .c definitions), which is a real gap: the .ty-level extern
  * block for these must declare them with a matching out-pointer signature,
  * or codegen's auto out_result detection and this header will disagree. */
-struct TyChan;
 void __ty_rt__Socket__recv(void* task, TySocket* self, struct TyChan* chan, TyResult_i32_i32* out);
 void __ty_rt__Socket__try_recv(void* task, TySocket* self, struct TyChan* chan, TyResult_i32_i32* out);
 

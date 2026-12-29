@@ -841,14 +841,8 @@ static void worker_resume_coro(Worker* w, TyCoro* co) {
              * wake this coroutine on its own. Deliver the failure
              * through the same wake+result path a real completion
              * would use, rather than leaking a coroutine parked
-             * forever with no rescuer. Also release this op's
-             * TY_IO_MAX_OUTSTANDING reservation (taken back in
-             * ty_io_submit()) — sched_wake() never runs for a submit
-             * that failed before ever reaching the kernel, so without
-             * this the reservation would leak and permanently shrink
-             * the effective admission-control cap by one slot. */
+             * forever with no rescuer. */
              TY_DEBUG("[sched] deferred: submit failed rc=%d, waking coro=%p\n", rc, (void*)op->coro);
-             ty_io_backend_note_submit_failed();
             ty_io_wake_coro(op->coro, (int64_t)rc);
         }
     }
@@ -1346,7 +1340,9 @@ SlabArena* ty_current_arena(void) {
  * ══════════════════════════════════════════════════════════════════════════ */
 
 struct TyChan* ty_chan_new(size_t elem_size, size_t cap) {
-    struct TyChan* ch = (struct TyChan*)ty_vm_alloc(sizeof(struct TyChan));
+    /* calloc, not ty_vm_alloc: that rounds each part up to a page, and channels
+     * live until the program ends. */
+    struct TyChan* ch = (struct TyChan*)calloc(1, sizeof(struct TyChan));
     if (!ch) sched_abort("ty_chan_new: alloc failed");
     ty_mutex_init(&ch->lock);
     ch->elem_size = elem_size;
@@ -1358,7 +1354,7 @@ struct TyChan* ty_chan_new(size_t elem_size, size_t cap) {
     ch->all_next = NULL;
     ch->buf = NULL;
     if (cap > 0) {
-        ch->buf = (char*)ty_vm_alloc(cap * elem_size);
+        ch->buf = (char*)calloc(cap, elem_size);
         if (!ch->buf)
             sched_abort("ty_chan_new: alloc buf failed");
     }
@@ -1398,204 +1394,109 @@ static int chan_park(struct TyChan* ch, WaitNode** queue, WaitNode** tail, void*
     return node.ok;
 }
 
-void ty_chan_send(struct SlabArena* arena, struct TyChan* ch, void* elem) {
-    (void)arena;
-    ty_mutex_lock(&ch->lock);
-    Worker* w = current_worker();
-    TyCoro* me = w ? w->current : NULL;
-    if (ch->closed) {
-        ty_mutex_unlock(&ch->lock);
-        /* If we are shutting down, just drop the send and return.
-         * This prevents aborts/hangs during the drain loop. */
-        if (atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire))
-            return;
-        sched_abort("send on closed chan");
-    }
-
+/* Hand *elem to a waiting receiver or put it in the buffer. Called with ch->lock
+ * held. Returns 1 if done, 0 if there is no room; *wake is the task to wake
+ * once the lock is released. */
+static int chan_put(struct TyChan* ch, const void* elem, TyCoro** wake) {
+    *wake = NULL;
     if (ch->recv_q) {
         WaitNode* r = ch->recv_q;
         ch->recv_q = r->next;
         memcpy(r->elem, elem, ch->elem_size);
         r->ok = 1;
-        ty_mutex_unlock(&ch->lock);
-        sched_enqueue_wake(r->coro);
-        return;
+        *wake = r->coro;
+        return 1;
     }
-    if (ch->cap > 0 && ch->len < ch->cap) {
-        memcpy(ch->buf + ch->tail * ch->elem_size, elem, ch->elem_size);
-        ch->tail = (ch->tail + 1) % ch->cap;
-        ch->len++;
-        ty_mutex_unlock(&ch->lock);
-        return;
-    }
-    if (!me) {
-        ty_mutex_unlock(&ch->lock);
-        for (;;) {
-            ty_mutex_lock(&ch->lock);
-            if (ch->closed) {
-                ty_mutex_unlock(&ch->lock);
-                sched_abort("send on closed chan");
-            }
-            if (ch->recv_q) {
-                WaitNode* r = ch->recv_q;
-                ch->recv_q = r->next;
-                memcpy(r->elem, elem, ch->elem_size);
-                r->ok = 1;
-                ty_mutex_unlock(&ch->lock);
-                sched_enqueue_wake(r->coro);
-                return;
-            }
-            if (ch->cap > 0 && ch->len < ch->cap) {
-                memcpy(ch->buf + ch->tail * ch->elem_size, elem, ch->elem_size);
-                ch->tail = (ch->tail + 1) % ch->cap;
-                ch->len++;
-                ty_mutex_unlock(&ch->lock);
-                return;
-            }
-            ty_mutex_unlock(&ch->lock);
-            ty_sleep_ns(1000);
-        }
-    }
-    (void)chan_park(ch, &ch->send_q, &ch->send_tail, elem);
-
-    // /* If woken by close, do not silently treat send as successful. */
-    // ty_mutex_lock(&ch->lock);
-    // int closed = ch->closed;
-    // ty_mutex_unlock(&ch->lock);
-    // if (closed) {
-    //     if (atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire))
-    //         ty_coro_exit();
-    //     sched_abort("send on closed chan");
-    // }
+    if (ch->len == ch->cap) return 0;
+    memcpy(ch->buf + ch->tail * ch->elem_size, elem, ch->elem_size);
+    ch->tail = (ch->tail + 1) % ch->cap;
+    ch->len++;
+    return 1;
 }
 
-/* ty_chan_recv — blocking receive.
- *
- * Returns:
- *   1   — element received, channel still open
- *  -1   — channel closed (EOF); *out is zeroed
- *
- * Previously void; the return value is the only way for Socket__recv to
- * distinguish a real zero byte from a closed-channel EOF signal. */
-int ty_chan_recv(struct SlabArena* arena, struct TyChan* ch, void* out) {
-    (void)arena;
-    ty_mutex_lock(&ch->lock);
-    Worker* w = current_worker();
-    TyCoro* me = w ? w->current : NULL;
+/* The reverse: take the oldest element, and let a waiting sender move up.
+ * Returns 1 if received, 0 if empty, -1 if closed and drained. */
+static int chan_take(struct TyChan* ch, void* out, TyCoro** wake) {
+    WaitNode* s = ch->send_q;
+    *wake = NULL;
+    if (ch->len == 0 && !s) {
+        if (!ch->closed) return 0;
+        memset(out, 0, ch->elem_size);
+        return -1;
+    }
+    void* free_slot = out; /* unbuffered: straight from the sender */
     if (ch->len > 0) {
-        memcpy(out, ch->buf + ch->head * ch->elem_size, ch->elem_size);
+        free_slot = ch->buf + ch->head * ch->elem_size;
+        memcpy(out, free_slot, ch->elem_size);
         ch->head = (ch->head + 1) % ch->cap;
         ch->len--;
-        if (ch->send_q) {
-            WaitNode* s = ch->send_q;
-            ch->send_q = s->next;
-            memcpy(ch->buf + ch->tail * ch->elem_size, s->elem, ch->elem_size);
+    }
+    if (s) {
+        ch->send_q = s->next;
+        memcpy(free_slot, s->elem, ch->elem_size);
+        s->ok = 1;
+        *wake = s->coro;
+        if (ch->cap > 0) { /* the buffer was full, so the slot just freed is the tail */
             ch->tail = (ch->tail + 1) % ch->cap;
             ch->len++;
-            ty_mutex_unlock(&ch->lock);
-            sched_enqueue_wake(s->coro);
-        } else {
-            ty_mutex_unlock(&ch->lock);
-        }
-        return 1;
-    }
-    if (!me) {
-        /* Non-coroutine caller: spin-wait. */
-        ty_mutex_unlock(&ch->lock);
-        for (;;) {
-            ty_mutex_lock(&ch->lock);
-            if (ch->len > 0) {
-                memcpy(out, ch->buf + ch->head * ch->elem_size, ch->elem_size);
-                ch->head = (ch->head + 1) % ch->cap;
-                ch->len--;
-                if (ch->send_q) {
-                    WaitNode* s = ch->send_q;
-                    ch->send_q = s->next;
-                    memcpy(ch->buf + ch->tail * ch->elem_size, s->elem, ch->elem_size);
-                    ch->tail = (ch->tail + 1) % ch->cap;
-                    ch->len++;
-                    ty_mutex_unlock(&ch->lock);
-                    sched_enqueue_wake(s->coro);
-                } else {
-                    ty_mutex_unlock(&ch->lock);
-                }
-                return 1;
-            }
-            if (ch->send_q) {
-                WaitNode* s = ch->send_q;
-                ch->send_q = s->next;
-                memcpy(out, s->elem, ch->elem_size);
-                ty_mutex_unlock(&ch->lock);
-                sched_enqueue_wake(s->coro);
-                return 1;
-            }
-            if (ch->closed) {
-                memset(out, 0, ch->elem_size);
-                ty_mutex_unlock(&ch->lock);
-                return -1; /* EOF */
-            }
-            ty_mutex_unlock(&ch->lock);
-            ty_sleep_ns(1000);
         }
     }
-    if (ch->send_q) {
-        WaitNode* s = ch->send_q;
-        ch->send_q = s->next;
-        memcpy(out, s->elem, ch->elem_size);
+    return 1;
+}
+
+int ty_chan_send_open(struct SlabArena* arena, struct TyChan* ch, void* elem) {
+    (void)arena;
+    TyCoro* wake;
+    for (;;) {
+        ty_mutex_lock(&ch->lock);
+        if (ch->closed) {
+            ty_mutex_unlock(&ch->lock);
+            return 0;
+        }
+        if (chan_put(ch, elem, &wake)) {
+            ty_mutex_unlock(&ch->lock);
+            if (wake) sched_enqueue_wake(wake);
+            return 1;
+        }
+        if (current_coro()) return chan_park(ch, &ch->send_q, &ch->send_tail, elem) ? 1 : -1;
         ty_mutex_unlock(&ch->lock);
-        sched_enqueue_wake(s->coro);
-        return 1;
+        ty_sleep_ns(1000); /* a plain thread cannot park */
     }
-    if (ch->closed) {
-        memset(out, 0, ch->elem_size);
+}
+
+void ty_chan_send(struct SlabArena* arena, struct TyChan* ch, void* elem) {
+    /* During shutdown every channel is closed and the value is dropped. */
+    if (ty_chan_send_open(arena, ch, elem) == 0 &&
+            !atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire))
+        sched_abort("send on closed chan");
+}
+
+/* The return value is the only way to tell a real zero from a closed channel. */
+int ty_chan_recv(struct SlabArena* arena, struct TyChan* ch, void* out) {
+    (void)arena;
+    TyCoro* wake;
+    for (;;) {
+        ty_mutex_lock(&ch->lock);
+        int got = chan_take(ch, out, &wake);
+        /* Once parked, do not re-check ch->closed: the sender may have delivered
+         * our value and closed right after, and that must not read as EOF. */
+        if (got == 0 && current_coro())
+            return chan_park(ch, &ch->recv_q, &ch->recv_tail, out) ? 1 : -1;
         ty_mutex_unlock(&ch->lock);
-        return -1; /* EOF */
+        if (wake) sched_enqueue_wake(wake);
+        if (got) return got;
+        ty_sleep_ns(1000); /* a plain thread cannot park */
     }
-    /* Park until a sender hands us a value or the channel closes (which zeroes
-     * *out). Do not re-check ch->closed: the sender may have delivered our
-     * value and closed right after, and that value must not read as EOF. */
-    return chan_park(ch, &ch->recv_q, &ch->recv_tail, out) ? 1 : -1;
 }
 
 int ty_chan_try_recv(struct SlabArena* arena, struct TyChan* ch, void* out) {
     (void)arena;
+    TyCoro* wake;
     ty_mutex_lock(&ch->lock);
-
-    if (ch->len > 0) {
-        memcpy(out, ch->buf + ch->head * ch->elem_size, ch->elem_size);
-        ch->head = (ch->head + 1) % ch->cap;
-        ch->len--;
-        if (ch->send_q) {
-            WaitNode* s = ch->send_q;
-            ch->send_q = s->next;
-            memcpy(ch->buf + ch->tail * ch->elem_size, s->elem, ch->elem_size);
-            ch->tail = (ch->tail + 1) % ch->cap;
-            ch->len++;
-            ty_mutex_unlock(&ch->lock);
-            sched_enqueue_wake(s->coro);
-        } else {
-            ty_mutex_unlock(&ch->lock);
-        }
-        return 1;
-    }
-
-    if (ch->send_q) {
-        WaitNode* s = ch->send_q;
-        ch->send_q = s->next;
-        memcpy(out, s->elem, ch->elem_size);
-        ty_mutex_unlock(&ch->lock);
-        sched_enqueue_wake(s->coro);
-        return 1;
-    }
-
-    if (ch->closed) {
-        memset(out, 0, ch->elem_size);
-        ty_mutex_unlock(&ch->lock);
-        return -1;
-    }
-
+    int got = chan_take(ch, out, &wake);
     ty_mutex_unlock(&ch->lock);
-    return 0;
+    if (wake) sched_enqueue_wake(wake);
+    return got;
 }
 
 /* ── values that point into task memory ───────────────────────────────────────

@@ -138,7 +138,7 @@ typedef struct WaitNode {
 	TyCoro* coro;
 	void* elem;
 	struct WaitNode* next;
-	int ok; /* receiver only: 1 = a sender filled elem, 0 = woken by close */
+	int ok; /* 1 = the element was transferred, 0 = woken by close */
 } WaitNode;
 
 struct TyChan {
@@ -229,6 +229,10 @@ struct TyChan* ty_chan_new(size_t elem_size, size_t cap);
 /* Send `elem` (pointer to elem_size bytes) into chan.
  * Blocks (cooperative) if the channel is full. */
 void ty_chan_send(SlabArena* arena, struct TyChan* chan, void* elem);
+
+/* The same for a sender that must cope with a closed channel: returns 1 if the
+ * element was taken, 0 if the channel was closed, -1 if it closed while waiting. */
+int ty_chan_send_open(SlabArena* arena, struct TyChan* chan, void* elem);
 
 /* Receive into `out` (pointer to elem_size bytes) from chan.
  * Returns 1 if received, 0 if currently empty, -1 if closed and drained.

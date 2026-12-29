@@ -31,6 +31,7 @@ typedef struct TyUringBackend {
     uint32_t cq_head_off, cq_tail_off, cq_cqes_off;
     TyMutex submit_lock;          /* NEW — serializes SQ ring access across workers */
     _Atomic(int) poll_lock_flag;  /* NEW — try-lock flag for the CQ drain path */
+    _Atomic(int) in_flight;       /* submitted, completion not reaped yet */
 } TyUringBackend;
 
 /* Create an io_uring backend for the calling worker thread. */

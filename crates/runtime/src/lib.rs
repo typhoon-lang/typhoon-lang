@@ -86,6 +86,8 @@ mod c_tests {
 
     c_test!(test_sched_races, "C_TEST_PATH_TEST_SCHED_RACES");
 
+    c_test!(test_net_stress, "C_TEST_PATH_TEST_NET_STRESS");
+
     // Phase 2 — socket architecture rewrite
     c_test!(
         test_phase2_listener_close,

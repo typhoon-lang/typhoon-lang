@@ -50,6 +50,12 @@ static int32_t ty_net_last_error(void) { return (int32_t)WSAGetLastError(); }
 static void ty_sock_close(ty_sock_t s) { closesocket(s); }
 static void ty_sock_force_shutdown(ty_sock_t s) { shutdown(s, SD_BOTH); }
 static void ty_sock_shutdown_send(ty_sock_t s) { shutdown(s, SD_SEND); }
+/* End a read in progress, and any later one. Unlike on POSIX, shutdown() alone
+ * leaves a pending WSARecv waiting. */
+static void ty_sock_stop_reads(ty_sock_t s) {
+    shutdown(s, SD_RECEIVE);
+    CancelIoEx((HANDLE)s, NULL);
+}
 
 static const char* ty_net_errstr_win32(int32_t code, char* buf, size_t buf_len) {
     if (buf_len == 0) return "";
@@ -82,6 +88,7 @@ static int32_t ty_net_last_error(void) { return (int32_t)errno; }
 static void ty_sock_close(ty_sock_t s) { close(s); }
 static void ty_sock_force_shutdown(ty_sock_t s) { shutdown(s, SHUT_RDWR); }
 static void ty_sock_shutdown_send(ty_sock_t s) { shutdown(s, SHUT_WR); }
+static void ty_sock_stop_reads(ty_sock_t s) { shutdown(s, SHUT_RD); } /* reads return 0 */
 
 static const char* ty_net_errstr_errno(int32_t code, char* buf, size_t buf_len) {
     (void)buf;
@@ -238,9 +245,9 @@ static int split_host_port(TyStr* addr, char* host_buf, char** port_out) {
     return 1;
 }
 
-/* ── Set socket non-blocking ────────────────────────────────────────────── */
+/* ── Set up a socket for async IO ───────────────────────────────────────────── */
 
-static void ty_sock_set_nonblock(ty_sock_t s) {
+static void ty_sock_prepare(ty_sock_t s) {
 #if defined(_WIN32)
     u_long mode = 1;
     (void)ioctlsocket(s, FIONBIO, &mode);
@@ -249,7 +256,45 @@ static void ty_sock_set_nonblock(ty_sock_t s) {
     if (flags >= 0) {
         (void)fcntl(s, F_SETFL, flags | O_NONBLOCK);
     }
+# ifdef SO_NOSIGPIPE
+    int on = 1; /* writing to a peer that has gone is an error, not a signal */
+    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+# endif
 #endif
+}
+
+/* Wrap a connected socket. Takes ownership of `s`; NULL if out of memory. */
+static TySocket* socket_new(ty_sock_t s) {
+    TySocket* sock = g_socket_pool_alloc();
+    if (!sock) {
+        ty_sock_close(s);
+        return NULL;
+    }
+    ty_sock_prepare(s);
+    sock->sock = s;
+    sock->closed = 0;
+    atomic_init(&sock->half_count, 1);
+    atomic_init(&sock->refs, 1);
+    sock->chunks = NULL;
+    Worker* w = ty_sched_current_worker();
+    sock->fds = w ? &w->fd_set : NULL;
+    if (sock->fds) ty_fdset_add(sock->fds, (ty_fd_t)s);
+    return sock;
+}
+
+static void socket_unref(TySocket* sock) {
+    if (atomic_fetch_sub_explicit(&sock->refs, 1, memory_order_acq_rel) != 1) return;
+    /* Not the current worker's set: we may have moved since socket_new(). */
+    if (sock->fds) ty_fdset_remove(sock->fds, (ty_fd_t)sock->sock);
+    ty_sock_close(sock->sock);
+    sock->sock = TY_SOCK_INVALID;
+    g_socket_pool_free(sock);
+}
+
+static void accept_done(TyResult_Socket_i32* out, TySocket* sock) {
+    out->tag = sock ? 0 : 1;
+    out->value = sock;
+    out->err = sock ? 0 : -3;
 }
 
 void __ty_rt__Network__listen(void* task, TyNetwork* self, TyStr* addr, TyResult_Listener_i32* out) {
@@ -367,7 +412,7 @@ void __ty_rt__Network__listen(void* task, TyNetwork* self, TyStr* addr, TyResult
          * completions from arriving. The IOCP backend handles async
          * accept entirely via AcceptEx; non-blocking is unnecessary. */
 #if !defined(_WIN32)
-        ty_sock_set_nonblock(s);
+        ty_sock_prepare(s);
 #endif
 
         break;
@@ -406,12 +451,9 @@ void __ty_rt__Network__listen(void* task, TyNetwork* self, TyStr* addr, TyResult
         return;
     }
     listener->sock = s;
-
-    /* Phase 4: register fd in per-worker TyFdSet */
     Worker* w = ty_sched_current_worker();
-    if (w) {
-        ty_fdset_add(&w->fd_set, (ty_fd_t)s);
-    }
+    listener->fds = w ? &w->fd_set : NULL;
+    if (listener->fds) ty_fdset_add(listener->fds, (ty_fd_t)s);
 
     result.tag = 0;
     result.value = listener;
@@ -473,7 +515,6 @@ void __ty_rt__Network__dial(void* task, TyNetwork* self, TyStr* addr, TyResult_S
             continue;
         }
 
-        ty_sock_set_nonblock(s);
         break;
     }
 
@@ -493,26 +534,7 @@ void __ty_rt__Network__dial(void* task, TyNetwork* self, TyStr* addr, TyResult_S
     }
 #endif
 
-    TySocket* sock = g_socket_pool_alloc();
-    if (!sock) {
-        ty_sock_close(s);
-        result.err = -3;
-        *out = result;
-        return;
-    }
-    sock->sock = s;
-    sock->closed = 0;
-    sock->half_count = 1;
-
-    Worker* w = ty_sched_current_worker();
-    if (w) {
-        ty_fdset_add(&w->fd_set, (ty_fd_t)s);
-    }
-
-    result.tag = 0;
-    result.value = sock;
-    result.err = 0;
-    *out = result;
+    accept_done(out, socket_new(s));
 }
 
 void __ty_rt__Listener__accept(void* task, TyListener* self, TyResult_Socket_i32* out) {
@@ -536,133 +558,34 @@ void __ty_rt__Listener__accept(void* task, TyListener* self, TyResult_Socket_i32
      * The backend's poll() callback calls accept() and stores the
      * accepted fd as the io_result.
      */
-    void* drv = ty_io_global_driver();
     void* coro = ty_current_coro_raw();
-
-    if (drv && coro) {
+    if (coro) {
         for (;;) {
-#if defined(_WIN32)
-            /* On Windows, skip the initial accept() call entirely.
-             * The listener socket is NOT non-blocking (FIONBIO would
-             * break AcceptEx/IOCP), so accept() would block the worker
-             * thread. Instead, go directly to ty_io_submit() which
-             * posts AcceptEx via the per-worker IOCP backend. */
-            (void)0;
-#else
-            ty_sock_t c = (ty_sock_t)accept(self->sock, NULL, NULL);
-            if (c >= 0) {
-                /* Accepted socket inherits O_NONBLOCK from listener on
-                 * Linux; on other platforms we set it explicitly so
-                 * async read/write paths work correctly. */
-#ifdef __APPLE__
-                ty_sock_set_nonblock(c);
-#endif
-                TySocket* sock = g_socket_pool_alloc();
-                if (!sock) {
-                    ty_sock_close(c);
-                    result.err = -3;
-                    *out = result;
-                    return;
-                }
-                sock->sock = c;
-                sock->closed = 0;
-                sock->half_count = 1;
-
-                Worker* w = ty_sched_current_worker();
-                if (w) {
-                    ty_fdset_add(&w->fd_set, (ty_fd_t)c);
-                }
-
-                result.tag = 0;
-                result.value = sock;
-                result.err = 0;
-                *out = result;
-                return;
-            }
-
-            /* accept() would block — submit async and park */
-            if (!(errno == EAGAIN || errno == EWOULDBLOCK)) {
-                result.err = ty_net_last_error();
-                *out = result;
-                return;
-            }
-#endif /* _WIN32 / POSIX */
-
-            TY_DEBUG("[net] accept: would block, parking coro=%p\n", coro);
             TyIoOp op;
             memset(&op, 0, sizeof(op));
             op.type = TY_IO_OP_ACCEPT;
             op.fd = (ty_fd_t)self->sock;
-            op.buf = NULL;
-            op.len = 0;
             op.coro = coro;
-            int submit_rc = ty_io_submit(&op);
-            if (submit_rc < 0) {
-                /* No per-worker backend handles ACCEPT (global-driver-
-                 * only fallback) — yield and retry. This is the only
-                 * case ty_io_submit() still returns <0 for; the
-                 * per-worker path below always submits, parks, and
-                 * resumes internally before returning, so by the time
-                 * it returns 0 a real result is already waiting in
-                 * ty_io_take_result(). Do NOT call ty_io_park_coro()
-                 * here anymore — see ty_io_backend.c's ty_io_submit()
-                 * for why calling it a second time here would double-
-                 * park an already-resumed coroutine. */
+            ty_io_submit(&op); /* parks; the backend calls accept() */
+            int64_t got = ty_io_take_result(coro);
+            if (got >= 0) {
+                accept_done(out, socket_new((ty_sock_t)got));
+                return;
+            }
+#if defined(_WIN32)
+            if (got == -WSAEWOULDBLOCK) continue;
+#else
+            /* The client gave up before we got to it: not the server's error. */
+            if (got == -ECONNABORTED) continue;
+            /* EINVAL can come from io_uring POLL_ADD on older kernels
+             * or from accept() on a socket that lost its listen state.
+             * Fall back to yield-and-retry instead of aborting. */
+            if (got == -EINVAL) {
                 ty_yield();
                 continue;
             }
-
-            /* Resumed — io_result holds the accepted fd (>=0) or error (<0).
-             * The backend poll() performed the actual accept() syscall and
-             * stored the resulting fd as the io_result.  On error the result
-             * is the negative errno/WSA error. */
-            int64_t io_result = ty_io_take_result(coro);
-            TY_DEBUG("[net] accept: resumed coro=%p result=%lld\n", coro, (long long)io_result);
-            if (io_result < 0) {
-                int32_t wake_err = (int32_t)(-io_result);
-#if defined(_WIN32)
-                if (wake_err == WSAEWOULDBLOCK) {
-                    continue;
-                }
-#else
-                if (wake_err == EAGAIN || wake_err == EWOULDBLOCK) {
-                    continue;
-                }
-                /* EINVAL can come from io_uring POLL_ADD on older kernels
-                 * or from accept() on a socket that lost its listen state.
-                 * Fall back to yield-and-retry instead of aborting. */
-                if (wake_err == EINVAL) {
-                    ty_yield();
-                    continue;
-                }
 #endif
-                result.err = wake_err;
-                *out = result;
-                return;
-            }
-
-            ty_sock_t accepted = (ty_sock_t)io_result;
-            /* Set accepted socket non-blocking for async read/write. */
-            ty_sock_set_nonblock(accepted);
-            TySocket* sock = g_socket_pool_alloc();
-            if (!sock) {
-                ty_sock_close(accepted);
-                result.err = -3;
-                *out = result;
-                return;
-            }
-            sock->sock = accepted;
-            sock->closed = 0;
-            sock->half_count = 1;
-
-            Worker* w = ty_sched_current_worker();
-            if (w) {
-                ty_fdset_add(&w->fd_set, (ty_fd_t)accepted);
-            }
-
-            result.tag = 0;
-            result.value = sock;
-            result.err = 0;
+            result.err = (int32_t)(-got);
             *out = result;
             return;
         }
@@ -734,31 +657,7 @@ void __ty_rt__Listener__accept(void* task, TyListener* self, TyResult_Socket_i32
     }
 #undef TY_ACCEPT_SYNC_TIMEOUT_MS
 
-    /* Accepted socket needs non-blocking for async IO. */
-    ty_sock_set_nonblock(c);
-
-    TySocket* sock = g_socket_pool_alloc();
-    if (!sock) {
-        ty_sock_close(c);
-        result.err = -3;
-        *out = result;
-        return;
-    }
-    sock->sock = c;
-    sock->closed = 0;
-    sock->half_count = 1;
-
-    /* Phase 4: register fd in per-worker TyFdSet */
-    Worker* w = ty_sched_current_worker();
-    if (w) {
-        ty_fdset_add(&w->fd_set, (ty_fd_t)c);
-    }
-
-    result.tag = 0;
-    result.value = sock;
-    result.err = 0;
-    *out = result;
-    return;
+    accept_done(out, socket_new(c));
 }
 
 /* ── Socket.split() / ReadSocket.into_chan() ─────────────────────────────────
@@ -780,7 +679,7 @@ void __ty_rt__Listener__accept(void* task, TyListener* self, TyResult_Socket_i32
  */
 
 typedef struct {
-    TyReadSocket* rs;
+    TySocket* sock; /* holds a reference; never the TyReadSocket, which is reused */
     struct TyChan* chan;
     int64_t chunk_size;
     /* Chunks are allocated via ty_buf_new_heap (plain malloc, not tied
@@ -803,7 +702,7 @@ TY_NET_DEFINE_POOL(g_intochan_ctx_pool, TyIntoChanCtx)
 
 static void ty_read_into_chan_coro(void* task, void* arg) {
     TyIntoChanCtx* ctx = (TyIntoChanCtx*)arg;
-    TyReadSocket* rs = ctx->rs;
+    TySocket* sock = ctx->sock;
     struct TyChan* ch = ctx->chan;
     int64_t chunk_size = ctx->chunk_size;
     g_intochan_ctx_pool_free(ctx);
@@ -815,11 +714,6 @@ static void ty_read_into_chan_coro(void* task, void* arg) {
     SlabArena* arena = (SlabArena*)task;
 
     for (;;) {
-        TySocket* sock = rs ? rs->sock : NULL;
-        ty_sock_t fd = sock ? sock->sock : TY_SOCK_INVALID;
-        if (fd == TY_SOCK_INVALID)
-            break; /* socket was closed externally */
-
         /* Heap-allocated, not arena-allocated: this Buf crosses to a
          * different coroutine (whoever drains the channel), which the
          * scheduler can run on a different OS worker thread. Neither
@@ -829,58 +723,29 @@ static void ty_read_into_chan_coro(void* task, void* arg) {
         Buf* chunk = ty_buf_new_heap(chunk_size);
         if (!chunk) break; /* OOM */
 
-        int64_t got = 0;
-        void* coro = ty_current_coro_raw();
-        if (coro) {
-            /* Submit via the per-worker backend path (which now parks
-             * the coroutine internally before returning). Previously
-             * this called ty_io_read() — the global-driver-only path —
-             * which had a fatal flaw when the test didn't call
-             * ty_io_subsystem_init(): the global driver was uninitialized,
-             * so do_submit_or_sync's blocking fallback would recv() on
-             * a non-blocking socket and (a) deadlock the worker thread
-             * waiting for data that only another coroutine on the same
-             * worker could send, or (b) on first poll hit EAGAIN and
-             * bail out before any chunk reached the channel.
-             *
-             * ty_io_submit uses the per-worker backend (IOCP / io_uring
-             * / kqueue) which DOES have its own poll/dispatch and parks
-             * correctly regardless of whether ty_io_subsystem_init was
-             * called — the per-worker backend is set up by
-             * ty_sched_init, not ty_io_subsystem_init. */
-            TyIoOp op;
-            memset(&op, 0, sizeof(op));
-            op.type = TY_IO_OP_READ;
-            op.fd = fd;
-            op.buf = chunk->data;
-            op.len = (size_t)chunk_size;
-            op.coro = coro;
-            ty_io_submit(&op);
-            got = ty_io_take_result(coro);
-        } else {
-            /* bare-main fallback: blocking recv */
-#if defined(_WIN32)
-            int n = recv((SOCKET)fd, chunk->data, (int)chunk_size, 0);
-            got = (int64_t)n;
-#else
-            ssize_t n;
-            do { n = recv(fd, chunk->data, (size_t)chunk_size, 0); } while (n < 0 && errno == EINTR);
-            got = (int64_t)n;
-#endif
+        TyIoOp op;
+        memset(&op, 0, sizeof(op));
+        op.type = TY_IO_OP_READ;
+        op.fd = sock->sock;
+        op.buf = chunk->data;
+        op.len = (size_t)chunk_size;
+        op.coro = ty_current_coro_raw();
+        ty_io_submit(&op);
+        int64_t got = ty_io_take_result(op.coro);
+        if (got > 0) {
+            chunk->len = got;
+            chunk->data[got] = '\0';
+            /* One channel op per CHUNK, not one per byte — D4's backpressure
+             * model: chan<Buf> capacity bounds chunks in flight. */
+            if (ty_chan_send_open(arena, ch, &chunk) == 1) continue;
         }
-
-        if (got <= 0) {
-            break; /* EOF or error */
-        }
-
-        chunk->len = got;
-        chunk->data[got] = '\0';
-
-        /* One channel op per CHUNK, not one per byte — D4's backpressure
-         * model: chan<Buf> capacity bounds chunks in flight. */
-        ty_chan_send(arena, ch, &chunk);
+        /* EOF, error, or the program closed the socket: nobody took the chunk. */
+        free(chunk->data);
+        free(chunk);
+        break;
     }
     ty_chan_close(ch);
+    socket_unref(sock);
 }
 
 /*
@@ -935,7 +800,9 @@ struct TyChan* __ty_rt__ReadSocket__into_chan(void* task, TyReadSocket* self,
         ty_chan_close(ch);
         return ch;
     }
-    ctx->rs = self;
+    ctx->sock = self->sock;
+    atomic_fetch_add_explicit(&ctx->sock->refs, 1, memory_order_relaxed);
+    ctx->sock->chunks = ch;
     ctx->chan = ch;
     ctx->chunk_size = chunk_size;
 
@@ -1083,27 +950,38 @@ void __ty_rt__Socket__write(void* task, TySocket* self, char* buf, int32_t len, 
 
     if (!self || !buf) { *out = result; return; }
 
-    /* Phase 4: use async driver when inside a coroutine. */
-    SlabArena* arena = (SlabArena*)task;
-    void* drv = ty_io_global_driver();
     void* coro = ty_current_coro_raw();
-    if (drv && coro) {
-        ty_io_write(drv, arena, coro, self->sock, (const uint8_t*)buf, (size_t)len);
-        int64_t r = ty_io_take_result(coro);
-        if (r < 0) {
-            result.err = (int32_t)(-r);
-            *out = result;
-            return;
+    if (coro) {
+        /* The system may take only part of it; the caller has no way to resend
+         * the rest, so finish here. */
+        int32_t sent = 0;
+        while (sent < len) {
+            TyIoOp op;
+            memset(&op, 0, sizeof(op));
+            op.type = TY_IO_OP_WRITE;
+            op.fd = self->sock;
+            op.buf = buf + sent;
+            op.len = (size_t)(len - sent);
+            op.coro = coro;
+            op.is_socket = 1;
+            ty_io_submit(&op);
+            int64_t r = ty_io_take_result(coro);
+            if (r <= 0) {
+                result.err = r < 0 ? (int32_t)(-r) : -1;
+                *out = result;
+                return;
+            }
+            sent += (int32_t)r;
         }
         result.tag = 0;
-        result.value = (int32_t)r;
+        result.value = sent;
         result.err = 0;
         *out = result;
         return;
     }
 
     /* sync fallback */
-    int r = send(self->sock, buf, len, 0);
+    int r = send(self->sock, buf, len, TY_MSG_NOSIGNAL);
     if (r < 0) {
         result.err = ty_net_last_error();
         *out = result;
@@ -1132,7 +1010,6 @@ void __ty_rt__Socket__read(void* task, TySocket* self, char* buf, int32_t cap, T
 
     if (!self || !buf) { *out = result; return; }
 
-    SlabArena* arena = (SlabArena*)task;
     void* coro = ty_current_coro_raw();
 
     if (coro) {
@@ -1190,10 +1067,7 @@ void __ty_rt__Listener__close(void* task, TyListener* self) {
     self->sock = TY_SOCK_INVALID;
 
     if (fd_to_close != TY_SOCK_INVALID) {
-        Worker* w = ty_sched_current_worker();
-        if (w) {
-            ty_fdset_remove(&w->fd_set, (ty_fd_t)fd_to_close);
-        }
+        if (self->fds) ty_fdset_remove(self->fds, (ty_fd_t)fd_to_close);
         ty_sock_force_shutdown(fd_to_close);
         ty_sock_close(fd_to_close);
     }
@@ -1206,26 +1080,12 @@ void __ty_rt__Socket__close(void* task, TySocket* self) {
 
     /* ── Debug guard: catch double-close from liveness checker bugs ── */
     TY_ASSERT(!self->closed, "Socket__close called twice — liveness checker bug");
-    /* Mark closed immediately. Visible to concurrent readers before we
-     * invalidate the fd, giving an early signal in debug builds. */
     self->closed = 1;
-
-    /* Phase 4: remove from per-worker fd set, invalidate, close.
-     *
-     * Per-worker TyFdSet means no global lock contention.
-     * ty_net_shutdown() delegates to ty_fdset_close_all which is
-     * called per-worker by the scheduler, so no sentinel race exists.
-     * The closed flag prevents the reader coroutine from using a
-     * stale fd after we close it here. */
-    ty_sock_t fd_to_close = self->sock;
-    self->sock = TY_SOCK_INVALID;
-
-    if (fd_to_close != TY_SOCK_INVALID) {
-        Worker* w = ty_sched_current_worker();
-        if (w) {
-            ty_fdset_remove(&w->fd_set, (ty_fd_t)fd_to_close);
-        }
-        ty_sock_close(fd_to_close);
+    if (self->chunks) {
+        /* The reader may be waiting for data or for room in the channel. End
+         * both, or it would wait, and keep the program running, forever. */
+        ty_sock_stop_reads(self->sock);
+        ty_chan_close(self->chunks);
     }
-    g_socket_pool_free(self);
+    socket_unref(self);
 }

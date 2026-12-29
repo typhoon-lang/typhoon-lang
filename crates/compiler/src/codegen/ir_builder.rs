@@ -886,7 +886,6 @@ impl<'a> IrBuilder<'a> {
             // Arena + scheduler + I/O + Net init
             "  %arena = call i8* @slab_arena_new()".to_string(),
             "  call void @ty_sched_init()".to_string(),
-            "  call void @ty_io_subsystem_init()".to_string(),
             "  call void @ty_net_init()".to_string(),
             "  %exit_code = alloca i32".to_string(),
             "  store i32 0, i32* %exit_code".to_string(),
@@ -898,7 +897,6 @@ impl<'a> IrBuilder<'a> {
             "  call void @ty_sched_run()".to_string(),
             "  call void @ty_sched_shutdown()".to_string(),
             "  call void @ty_net_shutdown()".to_string(),
-            "  call void @ty_io_subsystem_shutdown()".to_string(),
             "  %code = load i32, i32* %exit_code".to_string(),
             "  ret i32 %code".to_string(),
         ]

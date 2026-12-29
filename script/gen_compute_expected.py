@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Regenerate expected.txt for the compute samples from the real tools.
 
-grep_test uses the system `grep`; regex_test uses Python's `re`. Neither uses
-Typhoon, so a wrong compiler cannot approve its own output.
+grep_test uses the system `grep`, regex_test Python's `re`, and lz4_test the
+`lz4` command line tool. None of them uses Typhoon, so a wrong compiler cannot approve its own output.
 """
 
 import re
 import subprocess
+import zlib
 from pathlib import Path
 
 SAMPLES = Path(__file__).resolve().parent.parent / "sample"
@@ -51,9 +52,28 @@ def regex_expected() -> str:
     return out
 
 
+def lz4_expected() -> str:
+    out = ""
+    for name, data in re.findall(r'show\(out, "(.*)", "(.*)"\)', source("lz4_test")):
+        run = subprocess.run(["lz4", "-dcq"], input=bytes.fromhex(data), capture_output=True)
+        out += name
+        if run.returncode != 0:
+            out += " rejected\n"
+            continue
+        text = run.stdout
+        out += f" {len(text)} {zlib.adler32(text)}\n"
+        if len(text) < 1500:
+            out += text.decode() + "\n"
+    return out
+
+
 def source(sample: str) -> str:
     return (SAMPLES / sample / "main.ty").read_text()
 
 
-for sample, expected in (("grep_test", grep_expected()), ("regex_test", regex_expected())):
+for sample, expected in (
+    ("grep_test", grep_expected()),
+    ("regex_test", regex_expected()),
+    ("lz4_test", lz4_expected()),
+):
     (SAMPLES / sample / "expected.txt").write_text(expected)

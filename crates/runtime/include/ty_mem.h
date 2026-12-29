@@ -81,6 +81,8 @@ Buf*  ty_buf_new_heap(int64_t cap);
 void  ty_buf_push_str(SlabArena* arena, Buf* b, TyStr* s);
 void  ty_buf_push_byte(SlabArena* arena, Buf* b, char c);
 TyStr* ty_buf_into_str(SlabArena* arena, Buf* b);
+int64_t ty_buf_len(SlabArena* arena, Buf* b);
+char    ty_buf_byte(SlabArena* arena, Buf* b, int64_t idx); /* 0 when out of range */
 /* Frees a TyStr produced by ty_buf_into_str() from a heap_owned Buf
  * (ty_buf_new_heap). Do NOT call this on a TyStr from an arena-owned
  * Buf — that memory belongs to the arena's bump pages, not malloc, and

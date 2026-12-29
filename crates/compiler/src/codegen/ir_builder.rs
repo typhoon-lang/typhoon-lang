@@ -842,6 +842,11 @@ impl<'a> IrBuilder<'a> {
         };
         if let (Some(a), Some(e)) = (int_rank(actual_ty), int_rank(expected_ty)) {
             if a < e {
+                // A literal is already exact in the wider type; going through
+                // i32 would cut it to 32 bits.
+                if val.parse::<i64>().is_ok() {
+                    return val.to_string();
+                }
                 let tmp = self.tmp();
                 self.emit(format!(
                     "  {} = sext {} {} to {}",

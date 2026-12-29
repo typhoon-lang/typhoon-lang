@@ -484,6 +484,17 @@ void ty_buf_push_byte(SlabArena* arena, Buf* b, char c) {
     b->data[b->len] = '\0';
 }
 
+int64_t ty_buf_len(SlabArena* arena, Buf* b) {
+    (void)arena;
+    return b ? b->len : 0;
+}
+
+char ty_buf_byte(SlabArena* arena, Buf* b, int64_t idx) {
+    (void)arena;
+    if (!b || idx < 0 || idx >= b->len) return 0;
+    return b->data[idx];
+}
+
 /*
  * ty_buf_into_str — wraps the Buf's data in a TyStr fat pointer instead
  * of handing back a bare char*. Data pointer transfers as before (no

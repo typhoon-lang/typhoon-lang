@@ -27,6 +27,12 @@ impl Buf {
     fn push_str(self: Buf, s: Str) {
         ty_buf_push_str(self, s)
     }
+    fn length(self: Buf) -> Int64 {
+        return ty_buf_len(self);
+    }
+    fn at(self: Buf, i: Int64) -> Int8 {
+        return ty_buf_byte(self, i);
+    }
     fn __push_int_inner(self: Buf, n: Int64) {
         let mut nm = n
         if nm == 0 as Int64 {
@@ -44,4 +50,6 @@ extern "C" {
     fn ty_buf_push_byte(b: Buf, c: Int8) -> Unit
     fn ty_buf_push_str(b: Buf, s: Str) -> Unit
     fn ty_buf_into_str(b: Buf) -> Str
+    fn ty_buf_len(b: Buf) -> Int64
+    fn ty_buf_byte(b: Buf, i: Int64) -> Int8
 }

@@ -1,0 +1,173 @@
+namespace main
+
+use std::io::Stdout;
+use std::buf::Buf;
+
+// LZ4 frame decoder. The inputs are hex dumps of real `lz4` output, plus three
+// damaged frames that must be rejected. expected.txt comes from `lz4 -d`; see
+// script/gen_compute_expected.py.
+// shortcut: checksums are skipped, not verified; add xxHash32 before using this
+// on data that may be silently corrupted.
+
+fn hex_digit(c: Int8) -> Int8 {
+  if c >= 97 as Int8 { return c - 87 as Int8; }
+  return c - 48 as Int8;
+}
+
+fn unhex(hex: Str) -> Str {
+  let mut raw = Buf{}
+  let mut i = 0 as Int64
+  while i < hex.length() {
+    raw.push_byte(hex_digit(hex.at(i)) * 16 as Int8 + hex_digit(hex.at(i + 1 as Int64)))
+    i = i + 2 as Int64
+  }
+  return raw.toStr();
+}
+
+fn byte(s: Str, i: Int64) -> Int64 {
+  return s.at(i) as Int64 & 255 as Int64;
+}
+
+fn le16(s: Str, i: Int64) -> Int64 {
+  return byte(s, i) + byte(s, i + 1 as Int64) * 256 as Int64;
+}
+
+fn le32(s: Str, i: Int64) -> Int64 {
+  return le16(s, i) + le16(s, i + 2 as Int64) * 65536 as Int64;
+}
+
+// Appends one compressed block, src[from..end], to `dst`. False if it is damaged.
+fn unblock(src: Str, from: Int64, end: Int64, dst: Buf) -> Bool {
+  let mut p = from
+  while p < end {
+    let token: Int64 = byte(src, p)
+    p = p + 1 as Int64
+
+    let mut run = token / 16 as Int64
+    if run == 15 as Int64 {
+      let mut more = 255 as Int64
+      while more == 255 as Int64 {
+        if p >= end { return false; }
+        more = byte(src, p)
+        run = run + more
+        p = p + 1 as Int64
+      }
+    }
+    if run > end - p { return false; }
+    while run > 0 as Int64 {
+      dst.push_byte(src.at(p))
+      p = p + 1 as Int64
+      run = run - 1 as Int64
+    }
+    if p == end { return true; }
+
+    if end - p < 2 as Int64 { return false; }
+    let offset: Int64 = le16(src, p)
+    p = p + 2 as Int64
+    if offset == 0 as Int64 { return false; }
+    if offset > dst.length() { return false; }
+
+    let mut match_len = token % 16 as Int64
+    if match_len == 15 as Int64 {
+      let mut more = 255 as Int64
+      while more == 255 as Int64 {
+        if p >= end { return false; }
+        more = byte(src, p)
+        match_len = match_len + more
+        p = p + 1 as Int64
+      }
+    }
+    match_len = match_len + 4 as Int64
+    // Byte by byte: a match may overlap the bytes it is producing.
+    while match_len > 0 as Int64 {
+      dst.push_byte(dst.at(dst.length() - offset))
+      match_len = match_len - 1 as Int64
+    }
+  }
+  return false;
+}
+
+// Decodes a whole frame into `dst`. False if it is damaged.
+fn unlz4(src: Str, dst: Buf) -> Bool {
+  let size: Int64 = src.length()
+  if size < 11 as Int64 { return false; }
+  if le32(src, 0 as Int64) != 407708164 as Int64 { return false; }
+  let flags: Int64 = byte(src, 4 as Int64)
+  if flags / 64 as Int64 != 1 as Int64 { return false; }
+
+  let mut p = 7 as Int64
+  if flags & 8 as Int64 != 0 as Int64 { p = p + 8 as Int64 }
+  if flags & 1 as Int64 != 0 as Int64 { p = p + 4 as Int64 }
+
+  while true {
+    if size - p < 4 as Int64 { return false; }
+    let header: Int64 = le32(src, p)
+    p = p + 4 as Int64
+    if header == 0 as Int64 {
+      if flags & 4 as Int64 != 0 as Int64 { p = p + 4 as Int64 }
+      if p != size { return false; }
+      return true;
+    }
+    let length: Int64 = header % 2147483648 as Int64
+    if length > size - p { return false; }
+    let end: Int64 = p + length
+    if header >= 2147483648 as Int64 {
+      while p < end {
+        dst.push_byte(src.at(p))
+        p = p + 1 as Int64
+      }
+    } else {
+      if !unblock(src, p, end, dst) { return false; }
+      p = end
+    }
+    if flags & 16 as Int64 != 0 as Int64 { p = p + 4 as Int64 }
+  }
+  return false;
+}
+
+fn adler32(s: Str) -> Int64 {
+  let mut a = 1 as Int64
+  let mut b = 0 as Int64
+  let mut i = 0 as Int64
+  while i < s.length() {
+    a = (a + byte(s, i)) % 65521 as Int64
+    b = (b + a) % 65521 as Int64
+    i = i + 1 as Int64
+  }
+  return b * 65536 as Int64 + a;
+}
+
+fn show(out: Stdout, name: Str, hex: Str) {
+  let mut line = Buf{}
+  let mut dst = Buf{}
+  line.push_str(name)
+  if unlz4(unhex(hex), dst) {
+    let mut text = dst.toStr()
+    line.push_str(" ")
+    line.push_int(text.length())
+    line.push_str(" ")
+    line.push_int(adler32(text))
+    if text.length() < 1500 as Int64 {
+      line.push_str("\n")
+      line.push_str(text)
+    }
+  } else {
+    line.push_str(" rejected")
+  }
+  out.println(line.toStr())
+}
+
+fn main() -> Int32 {
+  let out = Stdout{}
+  show(out, "empty", "04224d186440a700000000055dcc02")
+  show(out, "literal", "04224d186440a70e00008068656c6c6f2c20747970686f6f6e00000000ebaf26a3")
+  show(out, "overlap", "04224d186440a70e0000001f610100ffffffd250616161616100000000862be837")
+  show(out, "log", "04224d186440a70b010000f41130303020505554202f6974656d2f39206e6f7420666f756e640a3030312047451a00d7342074696d656f75740a3030321800273233190017331900973332206f6b0a303034140019355f001735790012342d00183641000a2e0018371b0012362f00183814001237140017395600113313002a313056000114001731270012324f002a31326300077e001831da001636f2002a31340b010147001e35aa001931d90017314100183788001930740018381b0019331b0017394f0017314f002932306e0106180008ef0019334c00283232670019381b0008f60017374e00173433001931b5002a3235e900081b001f364f02031932030108cd000801011a339a0008e6015034206f6b0a000000004fac5b04")
+  show(out, "stored", "04224d186440a75a000080435d7a7629287e7a48736a785a457c52764d235c4e366f2f60283c4531405353602b365a546744325867447b564e78513e342b37343e753e715f6c38424521335665506f6949317962707477275b7868535354532e5e7254283900000000900543af")
+  show(out, "linked_blocks", "04224d1844405e1b010000ff01303132333435363738396162636465661000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd85062636465660a0100000f1000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe8506263646566f80000000f1000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd650626364656600000000bdd8dd22")
+  show(out, "block_checksum", "04224d187440bd0e0000003f6162630300ff4e506263616263d7072e0900000000274bcca3")
+  show(out, "truncated", "04224d18604082120000008f747970686f6f6e2008000b50")
+  show(out, "bad_magic", "05224d18604082120000008f747970686f6f6e2008000b506e20656e6400000000")
+  show(out, "bad_offset", "04224d186040820a0000001041090050424344454600000000")
+  return 0;
+}

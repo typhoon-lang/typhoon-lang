@@ -6,6 +6,7 @@
  * To hunt for new races, configure CMake with -DTY_CHAOS=ON and
  * -DTY_SANITIZER=thread or address.
  */
+#include "io_driver.h"
 #include "scheduler.h"
 #include "ty_mem.h"
 #include "ty_net.h"
@@ -215,6 +216,10 @@ int main(int argc, char** argv) {
     ty_sched_run();
     ty_sched_shutdown();
     ty_net_shutdown();
+    /* Every compiled program does this. With no I/O pending, the poll thread
+     * must still notice the shutdown (it used to hang on Linux). */
+    ty_io_subsystem_init();
+    ty_io_subsystem_shutdown();
 #if !defined(_WIN32)
     if (!getenv("TY_WORKERS")) {
         puts("again with TY_WORKERS=1");

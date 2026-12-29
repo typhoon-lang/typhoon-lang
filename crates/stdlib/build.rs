@@ -43,6 +43,10 @@ fn main() {
     // Create output directory
     std::fs::create_dir_all(&stdlib_out).expect("Failed to create output dir");
 
+    // tyc also loads this file when present, and a stale copy hides extern
+    // functions added since it was built.
+    let _ = std::fs::remove_file(stdlib_out.with_extension("ll"));
+
     // Run compiler
     let status = Command::new(&tyc)
         .arg("build")

@@ -365,6 +365,13 @@ mod tests {
     }
 
     #[test]
+    fn int64_literals_are_not_cut_to_32_bits() {
+        let text = compile("fn main() -> Int32 { let a = 2147483648 as Int64; let b: Int64 = 5000000000; return 0; }");
+        assert!(text.contains("store i64 2147483648,"));
+        assert!(text.contains("store i64 5000000000,"));
+    }
+
+    #[test]
     fn recv_builds_some_or_none_from_the_status() {
         let text = compile("enum Option<T> { Some(T) None } fn main() -> Int32 { let ch: ref chan<Int32> = chan<Int32>(); match ch.recv() { Some(v) => { return v; } None => { return 0; } } }");
         assert!(text.contains("= call i32 @ty_chan_recv("));

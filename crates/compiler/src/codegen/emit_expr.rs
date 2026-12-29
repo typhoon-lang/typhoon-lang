@@ -228,6 +228,9 @@ impl<'a> IrBuilder<'a> {
         if actual_src_ty == dst_ty {
             return src_val;
         }
+        if dst_ty == "i64" && actual_src_ty != "i1" && src_val.parse::<i64>().is_ok() {
+            return self.emit_widen(&src_val, &actual_src_ty, &dst_ty);
+        }
 
         let int_bits = |t: &str| -> Option<u32> {
             match t {

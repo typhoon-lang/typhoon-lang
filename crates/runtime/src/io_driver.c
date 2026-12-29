@@ -304,8 +304,28 @@ static void uring_submit(UringDriver* d, PendingReq* req) {
   (void)iov; /* will be freed by the poll loop via the sqe->addr stored above */
 }
 
+/* Complete a no-op so a poll thread blocked in uring_poll() returns.
+ * user_data 0 is never a real token (next_token starts at 1). */
+static void uring_wake_poller(UringDriver* d) {
+  ty_mutex_lock(&d->submit_lock);
+  uint32_t* sq_tail_ptr = (uint32_t*)(d->sq_ring + d->layout.sq_tail_off);
+  uint32_t* sq_array = (uint32_t*)(d->sq_ring + d->layout.sq_array_off);
+  uint32_t tail = *sq_tail_ptr;
+  uint32_t idx = tail & d->sq_mask;
+
+  memset(&d->sqes[idx], 0, sizeof(d->sqes[idx]));
+  d->sqes[idx].opcode = IORING_OP_NOP;
+  sq_array[idx] = idx;
+  __sync_synchronize();
+  *sq_tail_ptr = tail + 1;
+  __sync_synchronize();
+
+  uring_enter(d->ring_fd, 1, 0, 0);
+  ty_mutex_unlock(&d->submit_lock);
+}
+
 static void uring_poll(UringDriver* d) {
-  /* Block briefly waiting for at least one event */
+  /* Blocks until a completion arrives; shutdown uses uring_wake_poller(). */
   uring_enter(d->ring_fd, 0, 1, IORING_ENTER_GETEVENTS);
 
   uint32_t* cq_head_ptr = (uint32_t*)(d->cq_ring + d->layout.cq_head_off);
@@ -323,7 +343,7 @@ static void uring_poll(UringDriver* d) {
     int32_t res = cqe->res;
     head++;
 
-    PendingReq* req = d->token_map[token % PENDING_CAP];
+    PendingReq* req = token ? d->token_map[token % PENDING_CAP] : NULL;
     if (req && (uintptr_t)req->coro) {
       /* Free the iovec that was allocated in uring_submit */
       /* We stored iov pointer in sqe->addr; retrieve via token_map */
@@ -687,6 +707,9 @@ void ty_io_subsystem_init(void) {
 void ty_io_subsystem_shutdown(void) {
   atomic_store_explicit(&g_poll_running, 0, memory_order_release);
   if (g_driver.impl) {
+#if defined(__linux__)
+    uring_wake_poller(g_driver.impl);
+#endif
     ty_thread_join(g_poll_thread);
 #if defined(__linux__)
     uring_destroy(g_driver.impl);

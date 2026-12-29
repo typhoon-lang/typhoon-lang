@@ -214,6 +214,12 @@ static int uring_submit_op(TyIoBackend* base, const TyIoOp* op) {
      * again here since this pass touched every other line around it. */
     sqe->user_data = (uint64_t)(uintptr_t)op;
 
+    TY_DEBUG("[uring] submit op_type=%d fd=%d opcode=%u user_data=%p\n",
+        op->type, (int)op->fd, (unsigned)sqe->opcode, (void*)(uintptr_t)op->coro);
+
+    /* Do not touch `op` once the kernel can see it. It lives on the parked
+     * coroutine's stack, and another worker may reap the completion, resume
+     * that coroutine and free the stack before uring_enter() returns here. */
     sq_array[idx] = idx;
     __sync_synchronize();
     *sq_tail_ptr = tail + 1;
@@ -221,9 +227,7 @@ static int uring_submit_op(TyIoBackend* base, const TyIoOp* op) {
 
     int enter_rc = uring_enter(b->ring_fd, 1, 0, 0);
     int enter_errno = enter_rc < 0 ? errno : 0;
-    TY_DEBUG("[uring] submit op_type=%d fd=%d opcode=%u user_data=%p enter_rc=%d errno=%d\n",
-        op->type, (int)op->fd, (unsigned)sqe->opcode, (void*)(uintptr_t)op->coro,
-        enter_rc, enter_errno);
+    TY_DEBUG("[uring] submit enter_rc=%d errno=%d\n", enter_rc, enter_errno);
 
     ty_mutex_unlock(&b->submit_lock);
 

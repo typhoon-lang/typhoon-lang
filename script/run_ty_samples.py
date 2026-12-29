@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import subprocess
 import sys
@@ -44,8 +45,22 @@ def run_sample(ty_bin: str, root: Path, sample: Path) -> int:
     proc = subprocess.run([ty_bin, "build", str(sample), str(out)], cwd=str(root))
     if proc.returncode != 0:
         return proc.returncode
-    proc = subprocess.run([str(out)])
-    return proc.returncode
+    expected = sample.with_name("expected.txt")
+    if not expected.exists():
+        return subprocess.run([str(out)]).returncode
+
+    # stderr carries the runtime's debug log; show it only when something is wrong.
+    proc = subprocess.run([str(out)], capture_output=True, text=True, timeout=60)
+    want = expected.read_text()
+    if proc.returncode == 0 and proc.stdout == want:
+        print(f"    ok: {len(want.splitlines())} lines match {expected.name}")
+        return 0
+    diff = difflib.unified_diff(
+        want.splitlines(), proc.stdout.splitlines(), "expected", "actual", lineterm=""
+    )
+    print("\n".join(list(diff)[:40]))
+    print(f"    FAILED (exit code {proc.returncode})\n{proc.stderr[-2000:]}")
+    return proc.returncode or 1
 
 
 def ty_binary(root: Path) -> str:

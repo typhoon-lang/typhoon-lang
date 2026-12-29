@@ -295,3 +295,322 @@ pub use crate::span::Span;
 pub use crate::type_inference::InferType;
 pub use crate::liveness::DropInfo;
 use std::collections::HashMap;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn compile(source: &str) -> String {
+        let mut src = source.trim().to_string();
+        if !src.starts_with("namespace main") {
+            src = format!("namespace main\n{}", src);
+        }
+        if !src.contains("fn main") {
+            src.push_str("\nfn main() -> Int32 { return 0; }");
+        }
+        let module = Parser::new(Lexer::new(src).tokenize())
+            .parse_module()
+            .unwrap();
+        let mut checker = crate::type_inference::TypeChecker::new();
+        checker
+            .check_module(&module, &std::collections::HashMap::new())
+            .unwrap();
+        let mut liveness = crate::liveness::LiveAnalyzer::new();
+        let drop_map = liveness
+            .analyze_module(&module)
+            .unwrap_or(&std::collections::HashMap::new())
+            .clone();
+        Codegen::lower_module(
+            &module,
+            checker.types(),
+            &checker.specializations,
+            &drop_map,
+            &std::collections::HashMap::new(),
+            &checker.registry.enum_variants,
+        )
+        .to_llvm_ir()
+    }
+
+    #[test]
+    fn lowers_function_declarations() {
+        assert!(compile("fn id(a: Int32) -> Int32 { return a; }")
+            .contains("define i32 @id(i8* %task, i32 %a)"));
+    }
+
+    #[test]
+    fn emits_basic_llvm_ir() {
+        let text = compile("fn main() -> Int32 { return 0; }");
+        assert!(text.contains("define i32 @main()"));
+        assert!(text.contains("ret i32 0"));
+    }
+
+    #[test]
+    fn lowers_let_bindings() {
+        let text = compile("fn main() -> Int32 { let x: Int32 = 3; return x; }");
+        assert!(
+            text.contains("alloca i32"),
+            "expected alloca for immutable scalar let"
+        );
+        assert!(text.contains("store i32 3"));
+        assert!(text.contains("load i32"));
+    }
+
+    #[test]
+    fn try_recv_yields_until_value_or_close() {
+        let text = compile("enum Option<T> { Some(T) None } fn main() -> Int32 { let ch: ref chan<Int32> = chan<Int32>(); match ch.try_recv() { Some(v) => { return v; } None => { return 0; } } }");
+        assert!(text.contains("try_recv_poll"));
+        assert!(text.contains("call void @ty_yield()"));
+        assert!(text.contains("icmp slt i32"));
+    }
+
+    #[test]
+    fn emits_if_branches() {
+        let text =
+            compile("fn main(flag: Bool) -> Int32 { if flag { return 1; } else { return 2; } }");
+        assert!(text.contains("br i1"));
+        assert!(text.contains("if_merge"));
+    }
+
+    #[test]
+    fn lowers_struct_init_and_merge() {
+        let text = compile("struct User { id: Int32, age: Int32 } fn main() -> Int32 { let user: User = User { id: 1, age: 2 }; let updated: User = { ...user, age: 3 }; return 0; }");
+        assert!(text.contains("%struct.User = type"));
+        assert!(text.contains("insertvalue %struct.User"));
+    }
+
+    #[test]
+    fn heap_allocates_mutable_struct_lets() {
+        let text = compile("struct Point { x: Int32, y: Int32 } fn main() -> Int32 { let mut p: Point = Point { x: 1, y: 2 }; return 0; }");
+        assert!(text.contains("call i8* @slab_alloc"));
+        assert!(text.contains("bitcast i8*"));
+        assert!(text.contains("%struct.Point*"));
+    }
+
+    #[test]
+    fn widens_mutable_array_literals_to_tyarray() {
+        let text = compile("fn main() -> Int32 { let mut xs: Array<Int32> = [1,2,3]; return 0; }");
+        assert!(text.contains("%struct.TyArray = type"));
+        assert!(text.contains("@ty_array_from_fixed"));
+    }
+
+    #[test]
+    fn lowers_struct_method_calls_as_function_calls() {
+        let text = compile("struct User { id: Int32 } fn __ty_method__User__get_id(self: User) -> Int32 { return self.id; } fn main() -> Int32 { let u: User = User { id: 1 }; return u.get_id(); }");
+        assert!(text.contains("call i32 @__ty_method__User__get_id"));
+    }
+
+    #[test]
+    fn lowers_array_push_and_index_to_runtime_calls() {
+        let text = compile("enum Option<T> { Some(T) None } fn main() -> Int32 { let mut xs: Array<Int32> = [1,2]; xs.push(3); let v: Option<Int32> = xs[0]; return 0; }");
+        assert!(text.contains("@ty_array_push"));
+        assert!(text.contains("@ty_array_get_ptr"));
+    }
+
+    #[test]
+    fn push_type_decl_upgrades_annotated_opaque_stub_instead_of_duplicating() {
+        // Reproduces the exact shape driver.rs produces: an opaque stub
+        // carrying a glued-on `@ty_ns` comment (one Vec entry, embedded \n),
+        // followed later by ensure_enum_layout's concrete definition for the
+        // same mangled symbol. Before the fix this silently duplicated the
+        // type line and clang/llvm rejected the .ll with "redefinition of
+        // type" — see main_ll_linked.ll:26 vs :39.
+        let mut reg = TypeRegistry::new();
+        let name = "Result__struct_Handleptr__i32";
+        let opaque_annotated = format!("; @ty_ns: std::result\n%struct.{} = type opaque", name);
+        assert!(reg.push_type_decl(name, opaque_annotated));
+
+        let concrete = format!("%struct.{} = type {{ i32, %struct.Handle*, i32 }}", name);
+        assert!(reg.push_type_decl(&format!("%struct.{}", name), concrete.clone()));
+
+        let matching: Vec<_> = reg
+            .type_decls
+            .iter()
+            .filter(|d| d.contains(name) && d.contains("= type"))
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "expected exactly one type_decls entry for {}, found {:?}",
+            name,
+            matching
+        );
+        assert!(matching[0].ends_with(&concrete));
+    }
+
+    #[test]
+    fn lowers_struct_field_of_generic_array_type_to_tyarray_pointer() {
+        // Reproduces main_ll_linked.ll:505 "Cannot allocate unsized type
+        // %struct.main__Popcount" — a struct with an `Array<Int32>` field
+        // must lower that field to the concrete %struct.TyArray* runtime
+        // pointer, not fall through to mangle_app_struct_name and produce
+        // an undefined %struct.Array__i32 with no body anywhere in the IR.
+        let text =
+            compile("struct Popcount { counts: Array<Int32> } fn main() -> Int32 { return 0; }");
+        assert!(
+            text.contains("%struct.main__Popcount = type { %struct.TyArray* }")
+                || text.contains("%struct.Popcount = type { %struct.TyArray* }"),
+            "expected Popcount's Array<Int32> field lowered to %struct.TyArray*, got:\n{}",
+            text
+        );
+        assert!(
+            !text.contains("%struct.Array__i32"),
+            "must not emit the undefined monomorphized Array__i32 struct name"
+        );
+    }
+
+    #[test]
+    fn lowers_empty_struct_as_opaque_handle_without_name_allowlist() {
+        let text = compile(
+            "struct Handle {} fn identity(value: Handle) -> Handle { return value; } fn main() -> Int32 { return 0; }",
+        );
+        assert!(
+            text.contains("define %struct.Handle* @identity(i8* %task, %struct.Handle* %value)"),
+            "expected empty struct to lower as opaque handle pointer, got:\n{}",
+            text
+        );
+    }
+
+    #[test]
+    fn lowers_result_constructors_to_aggregate_values() {
+        let text = compile(
+            "enum Result<T, E> { Ok(T) Err(E) } fn main() -> Result<Int32, Str> { return Ok(1); }",
+        );
+        assert!(text.contains("%struct.Result__"));
+        assert!(text.contains("insertvalue %struct.Result__"));
+    }
+
+    #[test]
+    fn needs_out_result_abi_flags_large_result_but_not_small_one() {
+        // Result<Handle, Int32>-shaped types (a pointer + tag + small int,
+        // 24 bytes) must be forced onto the out-pointer ABI convention on
+        // every target — a bare by-value return of this size crosses the
+        // register-return limit on both SysV (>16) and Windows x64 (>8),
+        // and disagreeing with the real C ABI is exactly what caused
+        // the first user argument to arrive as NULL on Windows:
+        // the caller and the separately-compiled C runtime function
+        // disagreed about whether a hidden return pointer occupied the
+        // first argument register, shifting every subsequent argument by
+        // one slot.
+        let big = Spanned::new_dummy(
+            TypeKind {
+                name: "Result".to_string(),
+                generic_args: vec![
+                    Spanned::new_dummy(
+                        TypeKind {
+                            name: "Handle".to_string(),
+                            generic_args: vec![],
+                        },
+                        Span::default(),
+                    ),
+                    Spanned::new_dummy(
+                        TypeKind {
+                            name: "Int32".to_string(),
+                            generic_args: vec![],
+                        },
+                        Span::default(),
+                    ),
+                ],
+            },
+            Span::default(),
+        );
+        assert!(IrBuilder::needs_out_result_abi(&Some(big)));
+
+        // Two Int32 fields (tag=4 + pad0 + i32=4 = 8 bytes) fits in a single
+        // register-return slot on every target — must NOT be forced.
+        let small = Spanned::new_dummy(
+            TypeKind {
+                name: "Option".to_string(),
+                generic_args: vec![Spanned::new_dummy(
+                    TypeKind {
+                        name: "Int32".to_string(),
+                        generic_args: vec![],
+                    },
+                    Span::default(),
+                )],
+            },
+            Span::default(),
+        );
+        assert!(!IrBuilder::needs_out_result_abi(&Some(small)));
+
+        // tag + padding + Int64 payload is 16 bytes and exceeds the portable
+        // 8-byte direct-return limit.
+        let boundary = Spanned::new_dummy(
+            TypeKind {
+                name: "Option".to_string(),
+                generic_args: vec![Spanned::new_dummy(
+                    TypeKind {
+                        name: "Int64".to_string(),
+                        generic_args: vec![],
+                    },
+                    Span::default(),
+                )],
+            },
+            Span::default(),
+        );
+        assert!(IrBuilder::needs_out_result_abi(&Some(boundary)));
+
+        // Non-generic / no return type: never forced.
+        assert!(!IrBuilder::needs_out_result_abi(&None));
+    }
+
+    #[test]
+    fn lowers_bare_colon_variant_payload_same_as_single_tuple() {
+        // `Code: Int32` (new bare-type payload) must produce the exact same
+        // struct layout as `Code(Int32)` would — same field count, same
+        // payload type, same tag rules. Confirms EnumVariantPayloadKind::Unit
+        // is not a second-class citizen next to Tuple/Struct.
+        let text = compile(
+            "enum Reading { Temperature: Float32, Offline } fn main() -> Reading { return Temperature(1.5); }",
+        );
+        assert!(text.contains("%struct.Reading = type"));
+        assert!(
+            text.contains("insertvalue %struct.Reading"),
+            "expected Reading constructor insertion, got:\n{}",
+            text
+        );
+    }
+
+    #[test]
+    fn lowers_match_block_to_control_flow() {
+        let text = compile("namespace main\nfn main(x: Int32) -> Int32 { match x { 0 => { return 1; }, _ => { return 2; } } }");
+        assert!(text.contains("br label %match_check"));
+        assert!(text.contains("icmp eq i32"));
+        assert!(text.contains("match_merge"));
+    }
+
+    #[test]
+    fn lowers_match_exp_to_control_flow() {
+        let text = compile(
+            "namespace main\nfn main(x: Int32) -> Int32 { return match x { 0 => 1, _ => 2, } }",
+        );
+        assert!(text.contains("br label %match_check"));
+        assert!(text.contains("icmp eq i32"));
+        assert!(text.contains("match_merge"));
+    }
+
+    #[test]
+    fn lowers_if_let_to_control_flow() {
+        let text = compile("enum Result<T, E> { Ok(T) Err(E) } fn main(x: Result<Int32, Str>) -> Int32 { if let Ok(v) = x { return v; } else { return 0; } }");
+        assert!(text.contains("iflet_then"));
+        assert!(text.contains("extractvalue"));
+        assert!(text.contains("iflet_merge"));
+    }
+
+    #[test]
+    fn main_return_value_is_the_exit_code() {
+        let text = compile("fn main() -> Int32 { while true { return 3; } return 0; }");
+        assert!(text.contains("define i32 @__ty_main_body("));
+        assert!(text.contains("ret i32 3"), "return inside a loop must return");
+        assert!(text.contains("ret i32 %code"));
+    }
+
+    #[test]
+    fn continue_in_for_advances_the_index() {
+        let text = compile("fn main() -> Int32 { for s in [\"a\", \"b\"] { continue; } return 0; }");
+        assert!(text.contains("alloca [2 x %struct.Str*]"));
+        let next = text.split("for_next").nth(1).unwrap();
+        assert!(text.contains(&format!("br label %for_next{}", next.lines().next().unwrap())));
+    }
+}

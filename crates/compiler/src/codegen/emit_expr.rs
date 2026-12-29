@@ -33,7 +33,7 @@ impl<'a> IrBuilder<'a> {
                 kind: LiteralKind::Array(elems),
                 ..
             }) => {
-                let elem_ty = self.reg.infer_elem_ty(elems);
+                let elem_ty = self.array_literal_elem_ty(elems);
                 let array_ty = format!("[{} x {}]", elems.len(), elem_ty);
                 let alloca = self.tmp();
                 self.emit_alloca(&alloca, &array_ty);
@@ -73,7 +73,39 @@ impl<'a> IrBuilder<'a> {
                 }
                 "0".to_string()
             }
+            ExpressionKind::Block(block) => {
+                let ret_ty = self.current_fn_ret_ty.clone();
+                let saved_locals = self.locals.clone();
+                let saved_types = self.locals_type.clone();
+                self.emit_block_stmts(block, &ret_ty);
+                let result = block
+                    .trailing_expression
+                    .as_ref()
+                    .map(|e| self.emit_expr(e))
+                    .unwrap_or_else(|| "0".to_string());
+                self.locals = saved_locals;
+                self.locals_type = saved_types;
+                result
+            }
             ExpressionKind::StructInit { name, fields } => {
+                if fields.is_empty() && self.reg.opaque_structs.contains(&name.name) {
+                    let struct_ty = format!("%struct.{}*", name.name);
+                    if let Some(factory) = self.reg.default_factories.get(&struct_ty).cloned() {
+                        let tmp = self.tmp();
+                        let args = self
+                            .reg
+                            .func_sigs
+                            .get(&factory)
+                            .filter(|(_, params)| params.is_empty())
+                            .map_or("i8* %task", |_| "");
+                        self.emit(format!(
+                            "  {} = call {} @{}({})",
+                            tmp, struct_ty, factory, args
+                        ));
+                        return tmp;
+                    }
+                    return "null".to_string();
+                }
                 let struct_ty = format!("%struct.{}", name.name);
                 let mut cur = "undef".to_string();
                 for (field_name, field_expr) in fields {
@@ -681,7 +713,7 @@ impl<'a> IrBuilder<'a> {
         ));
         let result = self.tmp();
         self.emit(format!("  {} = load i32, i32* {}", result, len_field));
-        result
+        self.emit_widen(&result, "i32", "i64")
     }
 
     fn emit_str_at(&mut self, str_val: &str, args: &[Expression]) -> String {

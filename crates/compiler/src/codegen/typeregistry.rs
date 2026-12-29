@@ -368,7 +368,8 @@ impl TypeRegistry {
                 self.ensure_enum_layout_for_infer(ty);
                 Self::mangle_app_struct_name(name, &llvm_args)
             }
-            InferType::FixedArray(elem, n) => format!("[{} x {}]", n, self.lower_infer_type(elem)),
+            // Array literals are always built as TyArray values.
+            InferType::FixedArray(..) => "%struct.TyArray*".to_string(),
             _ => "i32".to_string(),
         }
     }
@@ -556,32 +557,6 @@ impl TypeRegistry {
         let end = array_ty.find(']')?;
         let inner = &array_ty[1..end];
         inner[..inner.find(' ')?].trim().parse().ok()
-    }
-
-    pub fn infer_elem_ty(&self, elems: &[Expression]) -> String {
-        elems
-            .first()
-            .map(|e| match &e.node {
-                ExpressionKind::Literal(Literal {
-                    kind: LiteralKind::Int(_, suffix),
-                    ..
-                }) => int_suffix_to_llvm(suffix.as_deref().unwrap_or("")).to_string(),
-                ExpressionKind::Literal(Literal {
-                    kind: LiteralKind::Float(_, suffix),
-                    ..
-                }) => if suffix.as_deref() == Some("f64") {
-                    "double"
-                } else {
-                    "float"
-                }
-                .to_string(),
-                ExpressionKind::Literal(Literal {
-                    kind: LiteralKind::Bool(_),
-                    ..
-                }) => "i1".to_string(),
-                _ => "i32".to_string(),
-            })
-            .unwrap_or_else(|| "i32".to_string())
     }
 }
 

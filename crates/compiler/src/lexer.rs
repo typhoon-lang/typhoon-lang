@@ -324,7 +324,19 @@ impl Lexer {
                 self.line += 1;
                 self.col = 1;
             }
-            val.push(self.advance());
+            let c = self.advance();
+            if c != '\\' || self.is_at_end() {
+                val.push(c);
+                continue;
+            }
+            match self.advance() {
+                'n' => val.push('\n'),
+                'r' => val.push('\r'),
+                't' => val.push('\t'),
+                '0' => val.push('\0'),
+                e @ ('\\' | '"') => val.push(e),
+                other => val.extend(['\\', other]),
+            }
         }
         if self.is_at_end() {
             return Token {
@@ -458,6 +470,13 @@ impl Lexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn string_escapes() {
+        let token = Lexer::new(r#""a\n\t\\.\"b\q""#.to_string()).tokenize().remove(0);
+        assert_eq!(token.token_type, TokenType::StrLit);
+        assert_eq!(token.lexeme, "a\n\t\\.\"b\\q");
+    }
 
     #[test]
     fn test_keywords() {

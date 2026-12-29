@@ -1211,7 +1211,16 @@ impl TypeChecker {
         Ok(())
     }
 
+    /// Codegen reads `types`, so every expression must be recorded, including
+    /// the ones `infer_expression_kind` returns early for (method calls).
     fn infer_expression(&mut self, expr: &Expression) -> Result<InferType, TypeError> {
+        let ty = self.infer_expression_kind(expr)?;
+        let applied = self.solver.apply(&ty);
+        self.types.insert(expr.id, applied.clone());
+        Ok(applied)
+    }
+
+    fn infer_expression_kind(&mut self, expr: &Expression) -> Result<InferType, TypeError> {
         let ty = match &expr.node {
             ExpressionKind::Literal(lit) => self.literal_type(lit, expr.span)?,
             ExpressionKind::Identifier(id) => {
@@ -1278,14 +1287,19 @@ impl TypeChecker {
             ExpressionKind::UnaryOp { op, expr: inner } => {
                 let ty = self.infer_expression(inner)?;
                 match op {
-                    Operator::Sub => {
-                        self.solver.unify(
-                            &ty,
-                            &InferType::Con("Int32".into()),
-                            Some(inner.span),
-                        )?;
-                        InferType::Con("Int32".into())
-                    }
+                    Operator::Sub => match self.solver.apply(&ty) {
+                        InferType::Con(name) if numeric_rank(&name).is_some() => {
+                            InferType::Con(name)
+                        }
+                        _ => {
+                            self.solver.unify(
+                                &ty,
+                                &InferType::Con("Int32".into()),
+                                Some(inner.span),
+                            )?;
+                            InferType::Con("Int32".into())
+                        }
+                    },
                     Operator::Not => {
                         self.solver
                             .unify(&ty, &InferType::Con("Bool".into()), Some(inner.span))?;
@@ -1573,7 +1587,6 @@ impl TypeChecker {
             ExpressionKind::Placeholder(_) => self.solver.fresh_var(),
         };
         let applied = self.solver.apply(&ty);
-        self.types.insert(expr.id, applied.clone());
         self.debug_type_event("expression", expr.span, &applied);
         Ok(applied)
     }

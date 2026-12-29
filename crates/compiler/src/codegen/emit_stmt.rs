@@ -1,7 +1,9 @@
 //! Statement emission helpers (Let, If, Loop, Match, Conc, etc.)
 
 use crate::ast::*;
+use crate::codegen::get_size_class;
 use crate::codegen::ir_builder::IrBuilder;
+use crate::type_inference::InferType;
 
 impl<'a> IrBuilder<'a> {
     // ── Function emission ──────────────────────────────────────────────────────
@@ -79,6 +81,14 @@ impl<'a> IrBuilder<'a> {
 
     // ── Conc emission is handled by the pattern module
 
+    /// LLVM type of an array literal's elements, from its first element.
+    pub fn array_literal_elem_ty(&mut self, elems: &[Expression]) -> String {
+        elems
+            .first()
+            .map(|e| self.expr_llvm_type(e))
+            .unwrap_or_else(|| "i32".to_string())
+    }
+
     // ── Let binding ───────────────────────────────────────────────────────────
 
     pub fn emit_let(
@@ -88,60 +98,166 @@ impl<'a> IrBuilder<'a> {
         type_annotation: Option<&Type>,
         mutable: bool,
     ) {
+        // Track mutable variables for closure capture purposes
         if mutable {
             self.mutable_vars.insert(name.name.clone());
         }
 
-        // Array literal: build fixed or growable array
+        // Array literal: always a TyArray, which is what `for`, indexing and
+        // push expect.
         if let ExpressionKind::Literal(Literal {
-            kind: LiteralKind::Array(elems),
+            kind: LiteralKind::Array(_),
             ..
         }) = &initializer.node
         {
-            let _wants_growable =
-                mutable || type_annotation.map_or(false, |ty| ty.node.name == "Array");
-            let elem_ty = self.reg.infer_elem_ty(elems);
-            let array_ty = format!("[{} x {}]", elems.len(), elem_ty);
-            let alloca = self.tmp();
-            self.emit_alloca(&alloca, &array_ty);
-            for (i, elem) in elems.iter().enumerate() {
-                let val = self.emit_expr(elem);
-                let gep = self.tmp();
-                self.emit(format!(
-                    "  {} = getelementptr inbounds {}, {}* {}, i32 0, i32 {}",
-                    gep, array_ty, array_ty, alloca, i
-                ));
-                self.emit(format!("  store {} {}, {}* {}", elem_ty, val, elem_ty, gep));
-            }
-
-            let raw = self.tmp();
-            self.emit(format!(
-                "  {} = bitcast {}* {} to i8*",
-                raw, array_ty, alloca
-            ));
-
-            let out = self.tmp();
-            let elem_size = self.reg.llvm_const_sizeof(&elem_ty);
-            let align = self.reg.llvm_const_alignof(&elem_ty);
-            let tv = self.emit_task_load();
-            self.emit(format!("  {} = call %struct.TyArray* @ty_array_from_fixed(i8* {}, i8* {}, i64 {}, i64 {}, i64 {})", out, tv, raw, elems.len(), elem_size, align));
-            self.locals.insert(name.name.clone(), out);
-            self.locals_type
-                .insert(name.name.clone(), "%struct.TyArray*".to_string());
+            let ty = "%struct.TyArray*";
+            let arr = self.emit_expr(initializer);
+            let slot = self.tmp();
+            self.emit_alloca(&slot, ty);
+            self.emit(format!("  store {} {}, {}* {}", ty, arr, ty, slot));
+            self.locals.insert(name.name.clone(), slot);
+            self.locals_type.insert(name.name.clone(), ty.to_string());
             return;
         }
 
-        // Regular let
-        let val = self.emit_expr(initializer);
-        let ty = self
-            .actual_inferred_type(initializer)
-            .map(|t| self.reg.lower_infer_type(&t))
-            .or_else(|| self.value_llvm_type(&val))
-            .unwrap_or_else(|| self.expr_llvm_type(initializer));
-        let slot = self.tmp();
-        self.emit_alloca(&slot, &ty);
-        self.emit(format!("  store {} {}, {}* {}", ty, val, ty, slot));
-        self.locals.insert(name.name.clone(), slot);
-        self.locals_type.insert(name.name.clone(), ty);
+        // General case
+        // Special-case chan constructor so we can use the annotated element type to size the channel.
+        if let ExpressionKind::Call { func, args } = &initializer.node {
+            if args.is_empty() {
+                if let ExpressionKind::Identifier(id) = &func.node {
+                    if id.name == "chan" {
+                        let elem_ty = type_annotation
+                            .and_then(Self::chan_elem_type_from_annotation)
+                            .map(|t| self.lower_type(t))
+                            .unwrap_or_else(|| "i8".to_string());
+                        let elem_size = self.llvm_const_sizeof(&elem_ty);
+                        let chan_ptr = self.tmp();
+                        let chan_elem_src = type_annotation
+                            .and_then(Self::chan_elem_type_from_annotation)
+                            .map(|t| t.node.name.clone())
+                            .unwrap_or_else(|| "Int8".to_string());
+                        // Default to a small buffered channel to avoid deadlocks when producers run
+                        // synchronously (e.g. when `conc` is lowered without spawning).
+                        self.emit(format!(
+                            "  {} = call i8* @ty_chan_new(i64 {}, i64 64)",
+                            chan_ptr, elem_size
+                        ));
+
+                        let ty = type_annotation
+                            .map(|t| self.lower_type(t))
+                            .unwrap_or_else(|| "i8*".to_string());
+                        let slot = self.tmp();
+                        self.emit_alloca(&slot, &ty);
+                        self.emit(format!("  store {} {}, {}* {}", ty, chan_ptr, ty, slot));
+                        self.locals.insert(name.name.clone(), slot);
+                        self.locals_type.insert(name.name.clone(), ty);
+                        // elem_ty for sizing stays as before (lowered LLVM type)
+                        self.chan_elem_tys.insert(name.name.clone(), chan_elem_src);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // General case
+        let value = self.emit_expr(initializer);
+        let init_ty = {
+            let t = self.expr_llvm_type(initializer);
+            if t == "void" {
+                // expr_llvm_type returns "void" for match/block expressions whose
+                // type checker entry is Unit due to NodeId collision or statement-
+                // level match. Recover the real type from the last emitted load
+                // (emit_match_expression always ends with `%tN = load <ty>, <ty>* <slot>`).
+                self.lines
+                    .iter()
+                    .rev()
+                    .find_map(|l| {
+                        let t = l.trim_start();
+                        if t.starts_with(&format!("{} = load ", value)) {
+                            t.strip_prefix(&format!("{} = load ", value))
+                                .and_then(|rest| rest.split(',').next())
+                                .map(|ty| ty.trim().to_string())
+                                .filter(|ty| ty != "void")
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| "i32".to_string())
+            } else {
+                t
+            }
+        };
+        let ty = type_annotation
+            .map(|t| self.lower_type(t))
+            .unwrap_or_else(|| init_ty.clone());
+        let value = self.emit_widen(&value, &init_ty, &ty);
+        let chan_elem_src = type_annotation
+            .and_then(Self::chan_elem_type_from_annotation)
+            .map(|t| t.node.name.clone())
+            .or_else(|| {
+                self.actual_inferred_type(initializer).and_then(|t| {
+                    let elem = Self::chan_elem_infer_type(&t)?;
+                    Some(match elem {
+                        InferType::Con(name) => name.clone(),
+                        _ => self.lower_infer_type(elem),
+                    })
+                })
+            });
+
+        if !ty.ends_with('*')
+            && ty != "void"
+            && mutable
+            && ty.starts_with("%struct.")
+            && !self.reg.enum_layouts.contains_key(&ty)
+        {
+            // Slab allocation for mutable user struct values only (not enum aggregates)
+            let size = self.llvm_const_sizeof(&ty);
+            let class_id = get_size_class(size);
+            let tv = self.emit_task_load();
+            let raw_ptr = self.tmp();
+            self.emit(format!(
+                "  {} = call i8* @slab_alloc(i8* {}, i32 {})",
+                raw_ptr, tv, class_id
+            ));
+            let typed_ptr = self.tmp();
+            self.emit(format!(
+                "  {} = bitcast i8* {} to {}*",
+                typed_ptr, raw_ptr, ty
+            ));
+
+            self.emit(format!("  store {} {}, {}* {}", ty, value, ty, typed_ptr));
+            self.locals.insert(name.name.clone(), typed_ptr);
+            self.locals_type.insert(name.name.clone(), ty.clone());
+        } else {
+            // Default stack allocation (alloca)
+            let slot = self.tmp();
+            self.emit_alloca(&slot, &ty);
+            self.emit(format!("  store {} {}, {}* {}", ty, value, ty, slot));
+            self.locals.insert(name.name.clone(), slot);
+            self.locals_type.insert(name.name.clone(), ty.clone());
+        }
+        if let Some(elem_src) = chan_elem_src {
+            self.chan_elem_tys.insert(name.name.clone(), elem_src);
+        }
+    }
+
+    fn chan_elem_type_from_annotation(ty: &Type) -> Option<&Type> {
+        match ty.node.name.as_str() {
+            "Ref" if ty.node.generic_args.len() == 1 => {
+                Self::chan_elem_type_from_annotation(&ty.node.generic_args[0])
+            }
+            "Chan" if ty.node.generic_args.len() == 1 => Some(&ty.node.generic_args[0]),
+            _ => None,
+        }
+    }
+
+    fn chan_elem_infer_type(ty: &InferType) -> Option<&InferType> {
+        match ty {
+            InferType::App(name, args) if name == "Ref" && args.len() == 1 => {
+                Self::chan_elem_infer_type(&args[0])
+            }
+            InferType::App(name, args) if name == "Chan" && args.len() == 1 => Some(&args[0]),
+            _ => None,
+        }
     }
 }

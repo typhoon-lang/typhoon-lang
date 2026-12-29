@@ -118,6 +118,14 @@ jobs:
             Write-Host "Killed stale process on :8080"
           }
 
+      # ---- Compiler and compute samples (no network, no scheduler load) ----
+
+      - name: Run compiler tests
+        run: cargo test -p typhoon-compiler
+
+      - name: Run compute samples
+        run: python script/run_ty_samples.py sample/grep_test/main.ty sample/regex_test/main.ty
+
       # ---- Compile and run the network sample ----
       # It connects to itself on :8080 and exits non-zero unless every check passes.
       # stdout -> server.log, stderr -> server-err.log ([sched]/[coro] debug output)

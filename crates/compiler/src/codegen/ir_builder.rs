@@ -787,6 +787,9 @@ impl<'a> IrBuilder<'a> {
                 return Some(self.lower_infer_type(&args[0]));
             }
         }
+        if let InferType::FixedArray(elem, _) = ty {
+            return Some(self.lower_infer_type(elem));
+        }
         None
     }
 
@@ -902,10 +905,23 @@ impl<'a> IrBuilder<'a> {
                 .unwrap_or_else(|| "void".to_string());
 
             if is_main(&name.name) {
-                let body_ir = b.emit_main_body(params, body);
+                // An Int32 main returns the exit code; anything else exits 0.
+                let has_exit_code = ret_ty == "i32";
+                let body_ret = if has_exit_code { "i32" } else { "void" };
+                let body_ir = b.emit_main_body(params, body, body_ret);
                 b.conc_functions.push(IrFunction {
                     name: "__ty_main_body".to_string(),
                     body: body_ir,
+                    ret_type: body_ret.to_string(),
+                    params: vec![
+                        ("task".to_string(), "i8*".to_string()),
+                        ("arg".to_string(), "i8*".to_string()),
+                    ],
+                    annotations: vec![],
+                });
+                b.conc_functions.push(IrFunction {
+                    name: "__ty_main_entry".to_string(),
+                    body: IrBuilder::emit_main_entry(has_exit_code),
                     ret_type: "void".to_string(),
                     params: vec![
                         ("task".to_string(), "i8*".to_string()),
@@ -987,12 +1003,26 @@ impl<'a> IrBuilder<'a> {
     }
 }
 
-    /// Emit the user's `main` body as a void coroutine named `__ty_main_body`.
-    /// It receives `(task: i8*, arg: i8*)` like every other spawned trampoline,
-    /// ignores `arg`, and returns void.  Scheduler init/shutdown are NOT emitted
-    /// here — the thin bootstrap `main()` owns those.
-    pub fn emit_main_body(&mut self, params: &[Parameter], body: &Block) -> String {
-        self.reset_for_function("__ty_main_body", "void");
+    /// Emit the coroutine that runs the user's `main`. `arg` points at the exit
+    /// code slot owned by the bootstrap `main()`.
+    fn emit_main_entry(has_exit_code: bool) -> String {
+        if has_exit_code {
+            "entry:\n  \
+               %code = call i32 @__ty_main_body(i8* %task, i8* %arg)\n  \
+               %slot = bitcast i8* %arg to i32*\n  \
+               store i32 %code, i32* %slot\n  \
+               ret void"
+        } else {
+            "entry:\n  call void @__ty_main_body(i8* %task, i8* %arg)\n  ret void"
+        }
+        .to_string()
+    }
+
+    /// Emit the user's `main` body as `__ty_main_body(task: i8*, arg: i8*)`,
+    /// which ignores `arg`.  Scheduler init/shutdown are NOT emitted here — the
+    /// thin bootstrap `main()` owns those.
+    pub fn emit_main_body(&mut self, params: &[Parameter], body: &Block, ret_ty: &str) -> String {
+        self.reset_for_function("__ty_main_body", ret_ty);
         self.emit("entry:".to_string());
         self.emit("  call void @ty_safepoint()".to_string());
         // Bind task and arg params (arg is unused but must be accepted).
@@ -1021,8 +1051,16 @@ impl<'a> IrBuilder<'a> {
             self.locals.insert(param.name.name.clone(), slot.clone());
             self.locals_type.insert(param.name.name.clone(), ty);
         }
-        if !self.emit_block_stmts(body, "void") {
-            self.emit("  ret void".to_string());
+        if !self.emit_block_stmts(body, ret_ty) {
+            if ret_ty == "void" {
+                self.emit("  ret void".to_string());
+            } else {
+                let code = match &body.trailing_expression {
+                    Some(expr) => self.emit_expr(expr),
+                    None => self.zero_value(ret_ty),
+                };
+                self.emit(format!("  ret {} {}", ret_ty, code));
+            }
         }
 
         self.finish_function_ir()
@@ -1030,9 +1068,9 @@ impl<'a> IrBuilder<'a> {
 
     /// Emit the thin C-style `main()` that:
     ///   1. initialises the arena, scheduler, and I/O subsystem
-    ///   2. spawns `__ty_main_body` as a coroutine (Go-style: main IS a goroutine)
+    ///   2. spawns `__ty_main_entry` as a coroutine (Go-style: main IS a goroutine)
     ///   3. runs the scheduler to completion
-    ///   4. tears down I/O and returns 0
+    ///   4. tears down I/O and returns the exit code from the user's `main`
     pub fn emit_bootstrap_main(&mut self) -> String {
         vec![
             "entry:".to_string(),
@@ -1041,15 +1079,19 @@ impl<'a> IrBuilder<'a> {
             "  call void @ty_sched_init()".to_string(),
             "  call void @ty_io_subsystem_init()".to_string(),
             "  call void @ty_net_init()".to_string(),
-            // Cast __ty_main_body to i8* function pointer and spawn it
-            "  %main_fn = bitcast void(i8*, i8*)* @__ty_main_body to i8*".to_string(),
-            "  call i8* @ty_spawn(i8* %arena, i8* %main_fn, i8* null)".to_string(),
+            "  %exit_code = alloca i32".to_string(),
+            "  store i32 0, i32* %exit_code".to_string(),
+            "  %exit_arg = bitcast i32* %exit_code to i8*".to_string(),
+            // Cast __ty_main_entry to i8* function pointer and spawn it
+            "  %main_fn = bitcast void(i8*, i8*)* @__ty_main_entry to i8*".to_string(),
+            "  call i8* @ty_spawn(i8* %arena, i8* %main_fn, i8* %exit_arg)".to_string(),
             // Run scheduler until all coroutines finish
             "  call void @ty_sched_run()".to_string(),
             "  call void @ty_sched_shutdown()".to_string(),
             "  call void @ty_net_shutdown()".to_string(),
             "  call void @ty_io_subsystem_shutdown()".to_string(),
-            "  ret i32 0".to_string(),
+            "  %code = load i32, i32* %exit_code".to_string(),
+            "  ret i32 %code".to_string(),
         ]
         .join("\n")
     }

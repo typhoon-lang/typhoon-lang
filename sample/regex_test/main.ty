@@ -1,0 +1,130 @@
+namespace main
+
+use std::io::Stdout;
+use std::buf::Buf;
+
+// Backtracking matcher: literals, . [a-z] [^x] \x * + ? ^ $. Every pattern is
+// tried on every text. expected.txt comes from Python's re; see
+// script/gen_compute_expected.py.
+
+// Index just past the single-character item that starts at `p`.
+fn item_end(re: Str, p: Int64) -> Int64 {
+  if re.at(p) == 92 as Int8 { return p + 2 as Int64; }
+  if re.at(p) != 91 as Int8 { return p + 1 as Int64; }
+  let mut i = p + 1 as Int64
+  while re.at(i) != 93 as Int8 { i = i + 1 as Int64 }
+  return i + 1 as Int64;
+}
+
+fn class_has(re: Str, p: Int64, end: Int64, c: Int8) -> Bool {
+  let mut i = p + 1 as Int64
+  let mut hit = true
+  if re.at(i) == 94 as Int8 {
+    hit = false
+    i = i + 1 as Int64
+  }
+  while i < end - 1 as Int64 {
+    if re.at(i + 1 as Int64) == 45 as Int8 {
+      if c >= re.at(i) {
+        if c <= re.at(i + 2 as Int64) { return hit; }
+      }
+      i = i + 3 as Int64
+    } else {
+      if c == re.at(i) { return hit; }
+      i = i + 1 as Int64
+    }
+  }
+  return !hit;
+}
+
+fn item_matches(re: Str, p: Int64, end: Int64, s: Str, i: Int64) -> Bool {
+  if i >= s.length() { return false; }
+  let c: Int8 = s.at(i)
+  let k: Int8 = re.at(p)
+  if k == 46 as Int8 { return true; }
+  if k == 91 as Int8 { return class_has(re, p, end, c); }
+  if k == 92 as Int8 { return c == re.at(p + 1 as Int64); }
+  return c == k;
+}
+
+// End of the match of re[p..] at s[i..], or -1.
+fn match_here(re: Str, p: Int64, s: Str, i: Int64) -> Int64 {
+  if p == re.length() { return i; }
+  if re.at(p) == 36 as Int8 {
+    if p + 1 as Int64 == re.length() {
+      if i == s.length() { return i; }
+      return -1 as Int64;
+    }
+  }
+  let end: Int64 = item_end(re, p)
+  let mut op = 0 as Int8
+  if end < re.length() { op = re.at(end) }
+
+  let mut min = 1 as Int64
+  let mut max = 1 as Int64
+  let mut rest = end
+  if op == 42 as Int8 {
+    min = 0 as Int64
+    max = s.length()
+    rest = end + 1 as Int64
+  }
+  if op == 43 as Int8 {
+    max = s.length()
+    rest = end + 1 as Int64
+  }
+  if op == 63 as Int8 {
+    min = 0 as Int64
+    rest = end + 1 as Int64
+  }
+
+  let mut n = 0 as Int64
+  while n < max {
+    if !item_matches(re, p, end, s, i + n) { break; }
+    n = n + 1 as Int64
+  }
+  while n >= min {
+    let r: Int64 = match_here(re, rest, s, i + n)
+    if r >= 0 as Int64 { return r; }
+    n = n - 1 as Int64
+  }
+  return -1 as Int64;
+}
+
+fn search(out: Stdout, re: Str, s: Str) {
+  let mut start = 0 as Int64
+  let mut end = -1 as Int64
+  if re.at(0 as Int64) == 94 as Int8 {
+    end = match_here(re, 1 as Int64, s, 0 as Int64)
+  } else {
+    while start <= s.length() {
+      end = match_here(re, 0 as Int64, s, start)
+      if end >= 0 as Int64 { break; }
+      start = start + 1 as Int64
+    }
+  }
+  let mut b = Buf{}
+  b.push_str(re)
+  b.push_byte(9 as Int8)
+  b.push_str(s)
+  b.push_byte(9 as Int8)
+  if end >= 0 as Int64 {
+    b.push_int(start)
+    b.push_byte(45 as Int8)
+    b.push_int(end)
+  } else {
+    b.push_byte(45 as Int8)
+  }
+  out.println(b.toStr())
+}
+
+fn main() -> Int32 {
+  let out = Stdout{}
+  let patterns = ["abc", "a.c", "ab*c", "ab+c", "ab?c", "^abc", "abc$", "^a.*c$", "[a-c]+[0-9]", "[^a-z ]+", "x*", "a\\.b", "[a-z]+@[a-z]+\\.com", "a*a*a*a*a*b"]
+  let texts = ["abc", "xxabcxx", "ac", "abbbbc", "a.b", "axb", "cab42", "mail bob@site.com now", "", "aaaaaaaaaaaaaaaaaaaaaaaa", "ABC-123"]
+  for re in patterns {
+    for s in texts {
+      search(out, re, s)
+    }
+  }
+  return 0;
+}

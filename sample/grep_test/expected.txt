@@ -1,0 +1,77 @@
+== abc
+2:dcbdebbcaaabcd  ddaccad  bdda
+26: aabce  aa bbdeab aad ceaaa eb
+28:   abedbaadabcdbeebaaea d b ce adbda
+43:b aeedbdbe adea  ada e baabce bca cdbd
+47:abde aabcd
+59:cbcccacabdcbebdeaccd abc
+117:eaaabcaebdaeea e  b bac 
+129:cabcdacbdedcda cbb ba
+150:ea dba cbaab d acacd b abceca
+152:daabccdaca  acbd ddceeadd ddbebceebe d
+153:be dcacdcbeddcacdeab dabcbbcae ca aca
+164:bebbddaedecbebbdbacabc
+165:e bbedaabcedcbca bce b dbeabadea 
+167:beeade baddbd aebadbac cbae   abceac
+169:ceddbbbb a cddbbd  beab aabcba
+182:ecacabb dddaebeeedeeeacecabcce
+184:dcdabc  dddececdacced baebccb ebdda
+198:daaccccbccae dbabbcd bcedaeccabccebeeda
+203:aa ae dadee edaa ac eacbcdabccba
+215:bbabcedab b
+227:aea accacbbcabcbb d bc
+230:ab c dd abcac ab
+233:ceded ababdeca aabccebbbcde 
+239:caed ed abcdc  bc
+253:ebadceeeabcd cbacccabeda bad
+325:abccbbeabdc
+335:eda dccdabca 
+341:ec adbabbda  b acc deabccec cdbdea acde
+364: cac adbe ebabcabbbadada ee cc
+381:bebb  cabecb eadcbeccebabc
+397:abcdadeabd
+== dead
+87:e d aadde eaddabbdb a ddeaddeaabbd eba
+108:a deebca bedead dacdbec
+324:ecabbbddacbbbdbaeebccddeadaadeaadcbeeb
+360:d b b deadbe  d  ed b a eea dbcb d
+== e e
+23:d a edecebbcb  ecd ca e eb  bcabeebabdd
+40:aec baaeeee e edcecbeda b 
+44:ee b eecdbd ddeb e eeae da  aeb adebc
+57:be d db  edcebddccabb ee eaacaab aac
+63:bc   bcddaec e eadce ccacd ed edbb
+66:abddeeae ed e ddab
+74:ce ecbca  ce
+87:e d aadde eaddabbdb a ddeaddeaabbd eba
+89:cc c b cbeeadaccd  cdb e ebc
+101:ceb e ee
+114:ccccb b ccdbaeba abaaedb adde edacaaae
+118: ca a bcbb  e ecdaaeebedaba
+120:ce c  beccebe ae eb abdc b ab
+121:ecaec eadabaae e baceeecedeeba
+122:a dcaaababe ed  edd ccca bd
+123:e ec d abecccbcc edaed adc
+139:dbcddcada c e eaacaa
+203:aa ae dadee edaa ac eacbcdabccba
+204:d aad eaeee eedacb ed  ceacce 
+224: dceacaeddaedcccaaae ae ec eceda dd ce
+228:eee ebecdaceedec bdbbe baed
+237:de eb aebabd baadaa eea
+289:bdac abbaca  cedccbcee ae ed
+295:cbeeba e ee  bbad bab
+311:eddbd cbce edeebbea
+316:ebacaae ec acbed bdaa daacabbbdac  
+318:caeaaccb bd  daccddaed cdde ecccc 
+328:e eb ac
+330:e e c eeddcaeedea ed c ae
+342:ed eccde ddccdecbbddd be eccc
+346: be eede d d
+364: cac adbe ebabcabbbadada ee cc
+386:dbdad  e ebbddecabea dcebb d a eda
+== aaaa
+14: e cebeceddbeeadcecaeebaeaaaaaacdcb
+97:ddc beddaaaabddcebbbadddcea 
+222:e cebdaabecdebdaaaab edcbbb
+399:ceaaaa c d dbdc dcbce bcbdecaaed 
+== nothing

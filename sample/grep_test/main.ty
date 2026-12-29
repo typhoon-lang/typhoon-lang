@@ -1,0 +1,89 @@
+namespace main
+
+use std::io::Stdout;
+use std::buf::Buf;
+
+// grep -n over generated text. expected.txt comes from the real grep; see
+// script/gen_compute_expected.py, which builds the same text.
+
+fn next(seed: Int64) -> Int64 {
+  return (seed * 1103515245 as Int64 + 12345 as Int64) % 2147483648 as Int64;
+}
+
+// 400 lines of 0-39 characters from "abcde ".
+fn make_text() -> Str {
+  let mut b = Buf{}
+  let mut seed = 42 as Int64
+  let mut line = 0
+  while line < 400 {
+    seed = next(seed)
+    let mut left = (seed >> 16 as Int64) % 40 as Int64
+    while left > 0 as Int64 {
+      seed = next(seed)
+      let c = (seed >> 16 as Int64) % 6 as Int64
+      if c == 5 as Int64 {
+        b.push_byte(32 as Int8)
+      } else {
+        b.push_byte((97 as Int64 + c) as Int8)
+      }
+      left = left - 1 as Int64
+    }
+    b.push_byte(10 as Int8)
+    line += 1
+  }
+  return b.toStr();
+}
+
+fn matches_at(text: Str, pos: Int64, end: Int64, pat: Str) -> Bool {
+  if pos + pat.length() > end { return false; }
+  let mut i = 0 as Int64
+  while i < pat.length() {
+    if text.at(pos + i) != pat.at(i) { return false; }
+    i = i + 1 as Int64
+  }
+  return true;
+}
+
+fn line_matches(text: Str, start: Int64, end: Int64, pat: Str) -> Bool {
+  let mut pos = start
+  while pos <= end {
+    if matches_at(text, pos, end, pat) { return true; }
+    pos = pos + 1 as Int64
+  }
+  return false;
+}
+
+fn grep(out: Stdout, text: Str, pat: Str) {
+  out.print("== ")
+  out.println(pat)
+  let mut start = 0 as Int64
+  let mut number = 1 as Int64
+  while start < text.length() {
+    let mut end = start
+    while text.at(end) != 10 as Int8 { end = end + 1 as Int64 }
+    if line_matches(text, start, end, pat) {
+      let mut b = Buf{}
+      b.push_int(number)
+      b.push_byte(58 as Int8)
+      let mut i = start
+      while i < end {
+        b.push_byte(text.at(i))
+        i = i + 1 as Int64
+      }
+      out.println(b.toStr())
+    }
+    start = end + 1 as Int64
+    number = number + 1 as Int64
+  }
+}
+
+fn main() -> Int32 {
+  let out = Stdout{}
+  let mut text = make_text()
+  grep(out, text, "abc")
+  grep(out, text, "dead")
+  grep(out, text, "e e")
+  grep(out, text, "aaaa")
+  grep(out, text, "nothing")
+  return 0;
+}

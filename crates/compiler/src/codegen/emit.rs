@@ -33,16 +33,8 @@ impl<'a> IrBuilder<'a> {
         match &stmt.node {
             StatementKind::Return(Some(expr)) => {
                 let val = self.emit_expr(expr);
-                if self.current_fn_name.as_deref() == Some("__ty_main_body") {
-                    if let Some((_, end_lbl)) = self.loop_labels.last().cloned() {
-                        self.emit(
-                            "  ; CODEGEN WARNING: return inside loop treated as break in coroutine"
-                                .to_string(),
-                        );
-                        self.emit(format!("  br label %{}", end_lbl));
-                    } else {
-                        self.emit("  ret void".to_string());
-                    }
+                if ret_ty == "void" {
+                    self.emit("  ret void".to_string());
                 } else {
                     let ty = self.expr_llvm_type(expr);
                     self.emit(format!("  ret {} {}", ty, val));
@@ -231,7 +223,9 @@ impl<'a> IrBuilder<'a> {
                 let start = self.label("for_start");
                 let body_lbl = self.label("for_body");
                 let end = self.label("for_end");
-                self.loop_labels.push((start.clone(), end.clone()));
+                // `continue` must still advance the index.
+                let next_lbl = self.label("for_next");
+                self.loop_labels.push((next_lbl.clone(), end.clone()));
                 self.emit(format!("  br label %{}", start));
                 self.emit(format!("{}:", start));
 
@@ -271,15 +265,16 @@ impl<'a> IrBuilder<'a> {
                     self.locals_type.insert(id.name.clone(), elem_ty.clone());
                 }
 
-                let body_term = self.emit_block_stmts(body, ret_ty);
-                if !body_term {
-                    let idx2 = self.tmp();
-                    self.emit(format!("  {} = load i64, i64* {}", idx2, idx_slot));
-                    let next = self.tmp();
-                    self.emit(format!("  {} = add i64 {}, 1", next, idx2));
-                    self.emit(format!("  store i64 {}, i64* {}", next, idx_slot));
-                    self.emit(format!("  br label %{}", start));
+                if !self.emit_block_stmts(body, ret_ty) {
+                    self.emit(format!("  br label %{}", next_lbl));
                 }
+                self.emit(format!("{}:", next_lbl));
+                let idx2 = self.tmp();
+                self.emit(format!("  {} = load i64, i64* {}", idx2, idx_slot));
+                let next = self.tmp();
+                self.emit(format!("  {} = add i64 {}, 1", next, idx2));
+                self.emit(format!("  store i64 {}, i64* {}", next, idx_slot));
+                self.emit(format!("  br label %{}", start));
                 self.emit(format!("{}:", end));
                 self.loop_labels.pop();
             }

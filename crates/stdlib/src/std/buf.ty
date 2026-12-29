@@ -24,6 +24,9 @@ impl Buf {
     fn push_byte(self: Buf, c: Int8) {
         ty_buf_push_byte(self, c)
     }
+    fn push_str(self: Buf, s: Str) {
+        ty_buf_push_str(self, s)
+    }
     fn __push_int_inner(self: Buf, n: Int64) {
         let mut nm = n
         if nm == 0 as Int64 {

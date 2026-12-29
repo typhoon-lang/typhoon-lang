@@ -1,0 +1,154 @@
+abc	abc	0-3
+abc	xxabcxx	2-5
+abc	ac	-
+abc	abbbbc	-
+abc	a.b	-
+abc	axb	-
+abc	cab42	-
+abc	mail bob@site.com now	-
+abc		-
+abc	aaaaaaaaaaaaaaaaaaaaaaaa	-
+abc	ABC-123	-
+a.c	abc	0-3
+a.c	xxabcxx	2-5
+a.c	ac	-
+a.c	abbbbc	-
+a.c	a.b	-
+a.c	axb	-
+a.c	cab42	-
+a.c	mail bob@site.com now	-
+a.c		-
+a.c	aaaaaaaaaaaaaaaaaaaaaaaa	-
+a.c	ABC-123	-
+ab*c	abc	0-3
+ab*c	xxabcxx	2-5
+ab*c	ac	0-2
+ab*c	abbbbc	0-6
+ab*c	a.b	-
+ab*c	axb	-
+ab*c	cab42	-
+ab*c	mail bob@site.com now	-
+ab*c		-
+ab*c	aaaaaaaaaaaaaaaaaaaaaaaa	-
+ab*c	ABC-123	-
+ab+c	abc	0-3
+ab+c	xxabcxx	2-5
+ab+c	ac	-
+ab+c	abbbbc	0-6
+ab+c	a.b	-
+ab+c	axb	-
+ab+c	cab42	-
+ab+c	mail bob@site.com now	-
+ab+c		-
+ab+c	aaaaaaaaaaaaaaaaaaaaaaaa	-
+ab+c	ABC-123	-
+ab?c	abc	0-3
+ab?c	xxabcxx	2-5
+ab?c	ac	0-2
+ab?c	abbbbc	-
+ab?c	a.b	-
+ab?c	axb	-
+ab?c	cab42	-
+ab?c	mail bob@site.com now	-
+ab?c		-
+ab?c	aaaaaaaaaaaaaaaaaaaaaaaa	-
+ab?c	ABC-123	-
+^abc	abc	0-3
+^abc	xxabcxx	-
+^abc	ac	-
+^abc	abbbbc	-
+^abc	a.b	-
+^abc	axb	-
+^abc	cab42	-
+^abc	mail bob@site.com now	-
+^abc		-
+^abc	aaaaaaaaaaaaaaaaaaaaaaaa	-
+^abc	ABC-123	-
+abc$	abc	0-3
+abc$	xxabcxx	-
+abc$	ac	-
+abc$	abbbbc	-
+abc$	a.b	-
+abc$	axb	-
+abc$	cab42	-
+abc$	mail bob@site.com now	-
+abc$		-
+abc$	aaaaaaaaaaaaaaaaaaaaaaaa	-
+abc$	ABC-123	-
+^a.*c$	abc	0-3
+^a.*c$	xxabcxx	-
+^a.*c$	ac	0-2
+^a.*c$	abbbbc	0-6
+^a.*c$	a.b	-
+^a.*c$	axb	-
+^a.*c$	cab42	-
+^a.*c$	mail bob@site.com now	-
+^a.*c$		-
+^a.*c$	aaaaaaaaaaaaaaaaaaaaaaaa	-
+^a.*c$	ABC-123	-
+[a-c]+[0-9]	abc	-
+[a-c]+[0-9]	xxabcxx	-
+[a-c]+[0-9]	ac	-
+[a-c]+[0-9]	abbbbc	-
+[a-c]+[0-9]	a.b	-
+[a-c]+[0-9]	axb	-
+[a-c]+[0-9]	cab42	0-4
+[a-c]+[0-9]	mail bob@site.com now	-
+[a-c]+[0-9]		-
+[a-c]+[0-9]	aaaaaaaaaaaaaaaaaaaaaaaa	-
+[a-c]+[0-9]	ABC-123	-
+[^a-z ]+	abc	-
+[^a-z ]+	xxabcxx	-
+[^a-z ]+	ac	-
+[^a-z ]+	abbbbc	-
+[^a-z ]+	a.b	1-2
+[^a-z ]+	axb	-
+[^a-z ]+	cab42	3-5
+[^a-z ]+	mail bob@site.com now	8-9
+[^a-z ]+		-
+[^a-z ]+	aaaaaaaaaaaaaaaaaaaaaaaa	-
+[^a-z ]+	ABC-123	0-7
+x*	abc	0-0
+x*	xxabcxx	0-2
+x*	ac	0-0
+x*	abbbbc	0-0
+x*	a.b	0-0
+x*	axb	0-0
+x*	cab42	0-0
+x*	mail bob@site.com now	0-0
+x*		0-0
+x*	aaaaaaaaaaaaaaaaaaaaaaaa	0-0
+x*	ABC-123	0-0
+a\.b	abc	-
+a\.b	xxabcxx	-
+a\.b	ac	-
+a\.b	abbbbc	-
+a\.b	a.b	0-3
+a\.b	axb	-
+a\.b	cab42	-
+a\.b	mail bob@site.com now	-
+a\.b		-
+a\.b	aaaaaaaaaaaaaaaaaaaaaaaa	-
+a\.b	ABC-123	-
+[a-z]+@[a-z]+\.com	abc	-
+[a-z]+@[a-z]+\.com	xxabcxx	-
+[a-z]+@[a-z]+\.com	ac	-
+[a-z]+@[a-z]+\.com	abbbbc	-
+[a-z]+@[a-z]+\.com	a.b	-
+[a-z]+@[a-z]+\.com	axb	-
+[a-z]+@[a-z]+\.com	cab42	-
+[a-z]+@[a-z]+\.com	mail bob@site.com now	5-17
+[a-z]+@[a-z]+\.com		-
+[a-z]+@[a-z]+\.com	aaaaaaaaaaaaaaaaaaaaaaaa	-
+[a-z]+@[a-z]+\.com	ABC-123	-
+a*a*a*a*a*b	abc	0-2
+a*a*a*a*a*b	xxabcxx	2-4
+a*a*a*a*a*b	ac	-
+a*a*a*a*a*b	abbbbc	0-2
+a*a*a*a*a*b	a.b	2-3
+a*a*a*a*a*b	axb	2-3
+a*a*a*a*a*b	cab42	1-3
+a*a*a*a*a*b	mail bob@site.com now	5-6
+a*a*a*a*a*b		-
+a*a*a*a*a*b	aaaaaaaaaaaaaaaaaaaaaaaa	-
+a*a*a*a*a*b	ABC-123	-

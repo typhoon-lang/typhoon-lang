@@ -85,6 +85,13 @@ do { \
 #endif
 
 
+/* Windows has no SIGPIPE; macOS turns it off per socket: see ty_sock_prepare() in ty_net.c. */
+#ifdef __linux__
+# define TY_MSG_NOSIGNAL 0x4000 /* MSG_NOSIGNAL */
+#else
+# define TY_MSG_NOSIGNAL 0
+#endif
+
 /* ══════════════════════════════════════════════════════════════════════════
  * POSIX path
  * ══════════════════════════════════════════════════════════════════════════ */
@@ -95,13 +102,6 @@ do { \
 #include <sys/mman.h>
 #include <sys/time.h>
 #include <unistd.h>
-
-/* macOS turns SIGPIPE off per socket instead: see ty_sock_prepare() in ty_net.c. */
-#ifdef __linux__
-# define TY_MSG_NOSIGNAL 0x4000 /* MSG_NOSIGNAL */
-#else
-# define TY_MSG_NOSIGNAL 0
-#endif
 
 /* ── virtual memory ──────────────────────────────────────────────────────── */
 static inline void* ty_vm_alloc(size_t size) {

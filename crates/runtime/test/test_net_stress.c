@@ -1,7 +1,9 @@
 /*
  * test_net_stress.c — servers whose clients do not cooperate: they stay idle,
  * read slowly, keep the connection open after being answered, or disappear.
- * Each case used to hang, kill, or corrupt the server on some platform.
+ * Each case used to hang, kill, or corrupt the server on some platform. Two
+ * more stress into_chan(), whose reader task passes a socket's data on through
+ * a channel: many streams at once, and closing one while its channel is full.
  *
  * Clients are plain threads with blocking sockets, so they cannot be disturbed
  * by the scheduler under test. Nothing here depends on timing.
@@ -35,7 +37,10 @@ typedef int test_sock_t;
 #define BIG (16 * 1024 * 1024)
 #define MAX_IDLE 1200 /* more than the 1024 the macOS backend used to allow */
 
+#define MAX_STREAMS 200
+
 static int idle_n = MAX_IDLE;
+static int streams = MAX_STREAMS;
 static _Atomic(int) served;
 
 /* ── client side ─────────────────────────────────────────────────────────── */
@@ -99,6 +104,46 @@ static void answer_and_close(void* t, TySocket* s) {
     __ty_rt__ReadSocket__close(t, h.read);
     __ty_rt__WriteSocket__close(t, h.write);
 }
+/* 's', chunk size, capacity: echo until EOF, in a task that is given the channel. */
+static const int chunk_sizes[] = { 16, 100, 1000, 4096 };
+static const int capacities[] = { 0, 1, 3, 64 };
+typedef struct { TySocket* s; TySplitResult h; struct TyChan* ch; } Stream;
+static void copy_stream(SlabArena* arena, void* slot) { ty_copy_chan(arena, &((Stream*)slot)->ch); }
+static void echo_stream(void* t, void* arg) {
+    Stream* st = (Stream*)arg;
+    Buf* b;
+    while (ty_chan_recv(t, st->ch, &b) == 1) {
+        TyStr* p = ty_buf_into_str(t, b);
+        CHECK(p->len > 0 && write_all(t, st->s, p->ptr, p->len) == 0);
+        ty_str_free_heap(p);
+    }
+    __ty_rt__ReadSocket__close(t, st->h.read);
+    __ty_rt__WriteSocket__close(t, st->h.write);
+    atomic_fetch_add_explicit(&served, 1, memory_order_acq_rel);
+}
+static void start_stream(void* t, TySocket* s) {
+    char size, cap;
+    CHECK(read_some(t, s, &size, 1) == 1 && read_some(t, s, &cap, 1) == 1);
+    Stream st = { s };
+    __ty_rt__Socket__split(t, s, &st.h);
+    st.ch = __ty_rt__ReadSocket__into_chan(t, st.h.read, chunk_sizes[(int)size], capacities[(int)cap]);
+    ty_spawn_closure(t, echo_stream, &st, sizeof(st), copy_stream);
+}
+/* 'f': close while the reader waits for room in a full channel. */
+static void close_when_full(void* t, TySocket* s) {
+    TySplitResult h;
+    __ty_rt__Socket__split(t, s, &h);
+    struct TyChan* ch = __ty_rt__ReadSocket__into_chan(t, h.read, 16, 1);
+    int waiting = 0;
+    while (!waiting) {
+        ty_yield();
+        ty_mutex_lock(&ch->lock);
+        waiting = ch->send_q != NULL;
+        ty_mutex_unlock(&ch->lock);
+    }
+    __ty_rt__ReadSocket__close(t, h.read);
+    __ty_rt__WriteSocket__close(t, h.write);
+}
 /* 'b': one large write to a client that is not reading yet. */
 static void write_big(void* t, TySocket* s) {
     char* b = (char*)malloc(BIG);
@@ -129,6 +174,8 @@ static void serve(void* t, void* sock) {
     CHECK(read_some(t, s, &kind, 1) == 1);
     switch (kind) {
     case 'a': answer_and_close(t, s); break;
+    case 's': start_stream(t, s); return; /* its task counts it */
+    case 'f': close_when_full(t, s); break;
     case 'b': write_big(t, s); break;
     case 'e': echo(t, s); break;
     case 'g': write_to_nobody(t, s); break;
@@ -195,6 +242,44 @@ static void* clients(void* arg) {
     }
     printf("%d idle connections PASS\n", idle_n);
 
+    /* Byte k of stream i is (i * 31 + k * 7 + (k >> 8)): order and origin show. */
+    int sent = 0;
+    for (int i = 0; i < streams; i++) {
+        char hello[3] = { 's', (char)(i % 4), (char)(i / 4 % 4) };
+        c[i] = dial();
+        put(c[i], hello, 3);
+    }
+    for (int round = 0; round < 12; round++) {
+        int len = 1 + round * 397 % 1500;
+        for (int i = 0; i < streams; i++) {
+            for (int k = 0; k < len; k++) b[k] = (char)(i * 31 + (sent + k) * 7 + ((sent + k) >> 8));
+            put(c[i], b, len);
+        }
+        for (int i = streams - 1; i >= 0; i--) {
+            CHECK(get(c[i], b, len) == len);
+            for (int k = 0; k < len; k++) CHECK(b[k] == (char)(i * 31 + (sent + k) * 7 + ((sent + k) >> 8)));
+        }
+        sent += len;
+    }
+    for (int i = 0; i < streams; i++) shutdown(c[i], 1);
+    for (int i = 0; i < streams; i++) {
+        CHECK(get(c[i], b, 1) == 0);
+        hang_up(c[i]);
+    }
+    printf("%d streams through channels PASS\n", streams);
+
+    memset(b, 'x', 4000);
+    for (int i = 0; i < streams; i++) {
+        c[i] = dial();
+        put(c[i], "f", 1);
+        put(c[i], b, 4000);
+    }
+    for (int i = 0; i < streams; i++) {
+        while (recv(c[i], b, sizeof(b), 0) > 0) {} /* ends in EOF or a reset */
+        hang_up(c[i]);
+    }
+    puts("closed with a full channel PASS");
+
     for (int i = 0; i < GONE; i++) {
         test_sock_t g = dial();
         put(g, "g", 1);
@@ -209,7 +294,7 @@ static void server(void* t, void* thread) {
     __ty_rt__Network__listen(t, ty_net_global(), &addr, &l);
     CHECK(l.tag == 0);
     CHECK(ty_thread_create((TyThread*)thread, clients, NULL));
-    int total = ANSWERS + 2 + idle_n + GONE;
+    int total = ANSWERS + 2 + idle_n + 2 * streams + GONE;
     for (int i = 0; i < total; i++) {
         TyResult_Socket_i32 s;
         __ty_rt__Listener__accept(t, l.value, &s);
@@ -231,6 +316,7 @@ int main(void) {
         setrlimit(RLIMIT_NOFILE, &r);
         getrlimit(RLIMIT_NOFILE, &r);
         if (r.rlim_cur < want) idle_n = (int)(r.rlim_cur - 100) / 2;
+        if (streams > idle_n) streams = idle_n;
     }
 #endif
     TyThread client;
@@ -239,7 +325,7 @@ int main(void) {
     ty_spawn(NULL, server, &client);
     ty_sched_run(); /* returns only when no task is left waiting */
     ty_thread_join(client);
-    CHECK(atomic_load_explicit(&served, memory_order_acquire) == ANSWERS + 2 + idle_n + GONE);
+    CHECK(atomic_load_explicit(&served, memory_order_acquire) == ANSWERS + 2 + idle_n + 2 * streams + GONE);
     puts("vanished client PASS");
     ty_sched_shutdown();
     ty_net_shutdown();

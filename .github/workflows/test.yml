@@ -176,7 +176,7 @@ jobs:
         run: for i in 1 2 3 4 5; do ./stress/test_coro_stress ${{ github.run_number }}$i; done
 
       - name: Network stress
-        # A round leaves 1,200 local ports reserved for a while, and one of
+        # A round leaves 1,400 local ports reserved for a while, and one of
         # test_sched_races 2,000. macOS has 16,384.
         run: for i in 1 2 3; do ./stress/test_net_stress; done
 

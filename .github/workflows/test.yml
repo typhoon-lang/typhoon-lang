@@ -152,13 +152,16 @@ jobs:
 
   # The same C tests, built to stall at random inside race windows and checked
   # for memory errors or data races. The seed is new in every run and printed.
-  # Formal models, fuzzing, ergonomics, and a check that the benchmarks still work. See tests/README.md.
+  # Formal models, fuzzing, ergonomics, and benchmarks. See tests/README.md.
   language:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      CC: clang # as in the other jobs; GCC refuses the runtime
     steps:
       - uses: actions/checkout@v7
       - name: Build
+        id: build
         run: |
           cargo build -p typhoon-cli -p typhoon-fuzz
           cargo build -p typhoon-stdlib
@@ -169,19 +172,21 @@ jobs:
           echo "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
           TLA_JAR="$RUNNER_TEMP/tla2tools.jar" python3 tests/correctness/formal/check.py
       - name: Fuzz every combination of syntax
-        if: always()
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./target/debug/typhoon-fuzz combine | grep -v '^resolve_module'
         shell: bash
       - name: Fuzz with damaged programs
-        if: always()
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./target/debug/typhoon-fuzz mutate ${{ github.run_number }} | grep -v '^resolve_module'
         shell: bash
       - name: Ergonomics
-        if: always()
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 tests/ergonomics/run.py
-      - name: Benchmarks still work
-        if: always()
-        run: python3 tests/perf/run.py --quick
+      - name: Benchmarks
+        shell: bash
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          { echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) processors, Linux $(uname -r)"; echo; python3 tests/perf/run.py; } | tee -a "$GITHUB_STEP_SUMMARY"
 
   stress:
     name: Stress (${{ matrix.sanitizer }})

@@ -1,0 +1,51 @@
+# Tests
+
+| Kind | Question | Where | Run |
+|---|---|---|---|
+| Correctness | Does the runtime keep its promises in every order of events? Do programs give the right answer? | `correctness/` | below |
+| Fuzzing | Does every combination of syntax work? | `fuzz/` | `typhoon-fuzz combine`, `typhoon-fuzz mutate SEED` |
+| Performance | How fast is it next to Go and Rust? | `perf/` | `python3 tests/perf/run.py` |
+| Ergonomics | Is it good to its users? | `ergonomics/` | `python3 tests/ergonomics/run.py` |
+
+Build first: `cargo build && cargo build -p typhoon-stdlib && cargo build --release -p typhoon-cli`.
+`typhoon-fuzz` is then in `target/debug/`. Run everything from the root of the repository.
+
+## Correctness
+
+- `correctness/formal/`: TLA+ models of the parts of the runtime where the order of
+  events matters: a coroutine that parks while it is being woken (`Park`), workers that
+  go to sleep while work arrives (`Idle`), and when a channel is freed (`Channel`).
+  `TLA_JAR=tla2tools.jar python3 tests/correctness/formal/check.py` tries every order.
+  It needs Java 11 or later; without one, run it in a container of the `eclipse-temurin`
+  image that also has Python. Each model must also find a bug that is switched on in it.
+  A model describes the C code, it is not made from it: change both together.
+- `correctness/samples/`: whole programs with a known result.
+  `python3 script/run_ty_samples.py tests/correctness/samples/NAME/main.ty`
+- Unit and stress tests stay in the crates that build them:
+  `cargo test -p typhoon-compiler` and `cargo test -p typhoon-runtime -- --test-threads=1`
+  (sources in `crates/runtime/test/`).
+
+## Fuzzing
+
+`combine` writes each value form in each place a value can go, each form inside each
+other, each pattern in each kind of match, and each type inside each other. It works out
+the result itself, in `fuzz/src/grammar.rs`, and compares. To cover new syntax, add one
+line there. `mutate` damages real programs. The compiler may refuse them but not crash.
+
+## Performance
+
+`perf/RESULTS.md` has the last full run. The compiler does not optimise Typhoon code yet
+(clang gets no `-O`), and Rust uses threads, as its standard library has no tasks. CI
+only checks that the benchmarks work: its computers are too noisy to compare times.
+
+## Ergonomics
+
+Counts how many first tries of a newcomer work, how many mistakes get a helpful message,
+how many examples in `llm/spec.md` parse, and how long programs are next to Go and Rust.
+That guards what a program can measure. Whether people like the language needs people.
+
+## Known failures
+
+`fuzz/known.txt` and `ergonomics/known.txt` list what does not work yet. A new failure
+fails the run. So does a listed one that now works: delete its line. The lists are the
+to-do list for the language.

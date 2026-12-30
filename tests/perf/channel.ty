@@ -1,0 +1,27 @@
+namespace main
+
+use std::option::Some;
+
+fn produce(out: ref chan<Int32>) {
+  let mut i = 0
+  while i < 250000 {
+    out.send(1)
+    i += 1
+  }
+}
+
+// 4 tasks send 250,000 messages each to one receiver.
+fn main() -> Int32 {
+  let messages: ref chan<Int32> = chan<Int32>()
+  let mut p = 0
+  while p < 4 {
+    conc { produce(messages); }
+    p += 1
+  }
+  let mut total = 0
+  while total < 1000000 {
+    let Some(n) = messages.recv() else { return 1; };
+    total += n
+  }
+  return 0;
+}

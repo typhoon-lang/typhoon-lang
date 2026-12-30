@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 def sample_root() -> Path:
-    return (Path.cwd() / "sample").resolve()
+    return (Path.cwd() / "tests" / "correctness" / "samples").resolve()
 
 
 def discover_samples(root: Path) -> list[Path]:

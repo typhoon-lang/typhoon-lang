@@ -44,6 +44,9 @@ _Artifacts_: The compiler generates both a human-readable .ll (LLVM IR) file and
 tyc run path/to/program.ty
 ```
 
+### Tests
+Correctness, fuzzing, performance and ergonomics: see [tests/README.md](tests/README.md).
+
 ### Development
 To use the internal compiler functions in your own modules (e.g., for integration testing), ensure you reference them via the crate root:
 

@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Compare Typhoon with Go and Rust: python3 tests/perf/run.py [--quick]
+
+Every workload is the same program in each language, and each checks its own
+answer. Typhoon has no clock, so programs are timed from outside, and the time of
+an empty program is subtracted. Rounds alternate between languages, so that a busy
+moment on the computer does not hit only one of them. The table goes to stdout.
+
+--quick runs everything once, to check that it works. Its times mean nothing.
+"""
+
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+EXE = ".exe" if os.name == "nt" else ""
+# Workload: what one step is, and how many steps the program takes.
+WORK = {
+    "spawn": ("start a task and get its result", 50_000),
+    "pingpong": ("round trip between two tasks", 100_000),
+    "channel": ("message, 4 senders to 1 receiver", 1_000_000),
+    "calls": ("function call", 126_491_971),
+    "arrays": ("element of a 20,000,000 prime sieve", 20_000_000),
+}
+
+
+def tyc() -> str:
+    # The release build, because it also builds the runtime with optimisation.
+    return os.environ.get("TY_BIN", str(ROOT / "target" / "release" / f"tyc{EXE}"))
+
+
+LANGUAGES = {
+    "Typhoon": lambda src, out: [tyc(), "build", f"{src}.ty", out],
+    "Go": lambda src, out: ["go", "build", "-o", out, f"{src}.go"],
+    "Rust": lambda src, out: ["rustc", "-O", "-o", out, f"{src}.rs"],
+}
+
+
+def build(job: tuple[str, str], out: Path) -> None:
+    lang, name = job
+    # The Typhoon compiler looks for its standard library in the current directory.
+    cmd = LANGUAGES[lang](HERE / name, str(out / f"{name}-{lang}{EXE}"))
+    done = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, errors="replace")
+    if done.returncode:
+        sys.exit(f"cannot build {name} in {lang}:\n{done.stderr[-2000:]}")
+
+
+def run_once(exe: str) -> float:
+    start = time.perf_counter()
+    code = subprocess.run([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode
+    took = time.perf_counter() - start
+    if code:
+        sys.exit(f"{exe} gave a wrong answer (exit {code})")
+    return took
+
+
+def echo_once(server: str, load: str, connections: int, seconds: float) -> list[float]:
+    proc = subprocess.Popen([server], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        done = subprocess.run([load, str(connections), str(seconds)], capture_output=True, text=True, timeout=60)
+        if done.returncode or proc.poll() is not None:
+            sys.exit(f"{server} with {connections} connections: {done.stderr.strip() or 'the server stopped'}")
+        return [float(x) for x in done.stdout.split()]
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def human(ns: float) -> str:
+    return f"{ns / 1000:.2f} µs" if ns >= 1000 else f"{ns:.1f} ns"
+
+
+def main() -> None:
+    quick = "--quick" in sys.argv[1:]
+    rounds, echo_rounds, seconds = (1, 1, 0.2) if quick else (5, 3, 1.0)
+    langs = [lang for lang, tool in (("Typhoon", tyc()), ("Go", "go"), ("Rust", "rustc")) if shutil.which(tool)]
+    if "Typhoon" not in langs:
+        sys.exit("build the compiler first: cargo build --release -p typhoon-cli && cargo build -p typhoon-stdlib")
+    if len(langs) < 3:
+        print("not installed, left out:", *({"Go", "Rust"} - set(langs)), file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix="ty-perf-") as tmp:
+        out = Path(tmp)
+        jobs = [(lang, name) for name in ["startup", *WORK, "echo"] for lang in langs]
+        if "Go" in langs:
+            jobs.append(("Go", "load"))
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(lambda job: build(job, out), jobs))
+
+        exe = lambda name, lang: str(out / f"{name}-{lang}{EXE}")
+        times = {job: [] for job in jobs if job[1] not in ("echo", "load")}
+        for lang, name in times:
+            run_once(exe(name, lang))  # macOS checks a new program on its first run
+        for n in range(rounds):
+            print(f"round {n + 1} of {rounds}", file=sys.stderr)
+            for lang, name in times:
+                times[lang, name].append(run_once(exe(name, lang)))
+
+        print("| Per step | " + " | ".join(langs) + " |\n|---|" + "---|" * len(langs))
+        mid = {job: statistics.median(t) for job, t in times.items()}
+        print("| an empty program | " + " | ".join(f"{mid[lang, 'startup'] * 1000:.1f} ms" for lang in langs) + " |")
+        for name, (step, count) in WORK.items():
+            cells = []
+            for lang in langs:
+                per = [max(t - mid[lang, "startup"], 0) / count * 1e9 for t in times[lang, name]]
+                cells.append(f"{human(statistics.median(per))} ({human(min(per))} to {human(max(per))})")
+            print(f"| {step} | " + " | ".join(cells) + " |")
+
+        if "Go" not in langs:
+            return
+        print("\n| Echo server, 64 bytes | " + " | ".join(langs) + " |\n|---|" + "---|" * len(langs))
+        for connections in (1, 50):
+            runs = {lang: [] for lang in langs}
+            for _ in range(echo_rounds):
+                for lang in langs:
+                    runs[lang].append(echo_once(exe("echo", lang), exe("load", "Go"), connections, seconds))
+            for i, what in enumerate(("requests/s", "half are faster than", "99% are faster than")):
+                got = [statistics.median(r[i] for r in runs[lang]) for lang in langs]
+                cells = [f"{x:,.0f}" if i == 0 else f"{x:.0f} µs" for x in got]
+                print(f"| {connections} connection{'s' * (connections > 1)}: {what} | " + " | ".join(cells) + " |")
+
+
+if __name__ == "__main__":
+    main()

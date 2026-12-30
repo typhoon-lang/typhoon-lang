@@ -5,6 +5,7 @@ members = [
   "crates/runtime",
   "crates/cli",
   "crates/stdlib",
+  "tests/fuzz",
 ]
 
 [workspace.package]

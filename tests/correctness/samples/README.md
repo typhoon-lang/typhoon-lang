@@ -1,6 +1,6 @@
 # Samples
 
-Run the compute samples with `python3 script/run_ty_samples.py sample/<name>/main.ty`.
+Run the compute samples with `python3 script/run_ty_samples.py tests/correctness/samples/<name>/main.ty`.
 Each fails on a non-zero exit or when its output differs from `expected.txt`.
 
 ## Elapsed time

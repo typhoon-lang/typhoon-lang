@@ -46,6 +46,13 @@ name = "typhoon-compiler"
 version = "0.0.1"
 
 [[package]]
+name = "typhoon-fuzz"
+version = "0.0.1"
+dependencies = [
+ "typhoon-compiler",
+]
+
+[[package]]
 name = "typhoon-runtime"
 version = "0.0.1"
 dependencies = [

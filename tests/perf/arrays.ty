@@ -1,0 +1,28 @@
+namespace main
+
+use std::option::Some;
+
+// Counts the primes below 20,000,000 with a sieve built one element at a time.
+fn main() -> Int32 {
+  let mut composite: [Bool] = []
+  let mut i = 0
+  while i < 20000000 {
+    composite += false
+    i += 1
+  }
+  let mut primes = 0
+  let mut n = 2
+  while n < 20000000 {
+    let Some(skip) = composite[n] else { return 1; };
+    if !skip {
+      primes += 1
+      let mut m = n + n
+      while m < 20000000 {
+        composite[m] = true
+        m += n
+      }
+    }
+    n += 1
+  }
+  return primes - 1270607;
+}

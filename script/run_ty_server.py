@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 DEFAULT_SAMPLE = (
-    Path.cwd() / "sample" / "network_integration_test" / "main.ty"
+    Path.cwd() / "tests" / "correctness" / "samples" / "network_integration_test" / "main.ty"
 ).resolve()
 
 

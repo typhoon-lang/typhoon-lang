@@ -1,0 +1,24 @@
+namespace main
+
+use std::option::Some;
+
+// 100 rounds of starting 500 tasks and waiting for all of them.
+fn main() -> Int32 {
+  let done: ref chan<Int32> = chan<Int32>()
+  let mut total = 0
+  let mut round = 0
+  while round < 100 {
+    let mut i = 0
+    while i < 500 {
+      conc { done.send(1); }
+      i += 1
+    }
+    while i > 0 {
+      let Some(n) = done.recv() else { return 1; };
+      total += n
+      i -= 1
+    }
+    round += 1
+  }
+  return total - 50000;
+}

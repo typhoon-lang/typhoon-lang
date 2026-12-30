@@ -1,0 +1,9 @@
+namespace main
+
+fn fib(n: Int32) -> Int32 {
+  if n < 2 { return n; }
+  return fib(n - 1) + fib(n - 2);
+}
+
+// 126 million function calls.
+fn main() -> Int32 { return fib(38) - 39088169; }

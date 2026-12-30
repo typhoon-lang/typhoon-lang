@@ -11,7 +11,7 @@ import subprocess
 import zlib
 from pathlib import Path
 
-SAMPLES = Path(__file__).resolve().parent.parent / "sample"
+SAMPLES = Path(__file__).resolve().parent.parent / "tests" / "correctness" / "samples"
 
 
 def grep_text() -> str:

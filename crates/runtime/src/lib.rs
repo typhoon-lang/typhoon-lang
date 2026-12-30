@@ -150,6 +150,11 @@ mod c_tests {
     );
     #[cfg(target_os = "linux")]
     c_test!(
+        test_linux_killed_listener,
+        "C_TEST_PATH_TEST_LINUX_KILLED_LISTENER"
+    );
+    #[cfg(target_os = "linux")]
+    c_test!(
         test_linux_uring_failed_submit,
         "C_TEST_PATH_TEST_LINUX_URING_FAILED_SUBMIT"
     );

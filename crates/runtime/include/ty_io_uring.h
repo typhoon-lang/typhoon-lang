@@ -19,6 +19,7 @@ typedef struct TyUringBackend {
     TyIoBackend base;
     int ring_fd;
     int wake_fd;                  /* eventfd: ends a blocking poll() */
+    int accept_fd;                /* epoll set of the listeners waited on */
     /* ring mappings — filled by ty_uring_backend_new */
     void* sq_ring;
     void* cq_ring;
@@ -33,6 +34,7 @@ typedef struct TyUringBackend {
     TyMutex submit_lock;          /* NEW — serializes SQ ring access across workers */
     _Atomic(int) poll_lock_flag;  /* NEW — try-lock flag for the CQ drain path */
     _Atomic(int) in_flight;       /* submitted, completion not reaped yet */
+    _Atomic(int) accepting;       /* coroutines waiting in accept_fd */
 } TyUringBackend;
 
 /* Create an io_uring backend for the calling worker thread. */

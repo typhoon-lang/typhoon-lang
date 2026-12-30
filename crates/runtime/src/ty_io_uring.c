@@ -36,22 +36,11 @@
  * completion in the ring, including ones meant for coroutines that
  * migrated elsewhere, so nothing is lost by skipping.
  *
- * ACCEPT — direct IORING_OP_ACCEPT, not IORING_OP_POLL_ADD.
- * Earlier revisions used POLL_ADD with POLLIN, then called accept()
- * synchronously in the completion handler — a common pattern, but
- * the user-visible result was a 60s hang with `cq_head == cq_tail`
- * forever despite nonstop calls to uring_enter(..., GETEVENTS). Root
- * cause: POLL_ADD's registration semantics on a freshly-bindsocket'd
- * listener interact badly with the kernel's poll wait queue when
- * paired with our poll-on-cooperative-tick design — the wake we want
- * is for "fd became readable", but the kernel only registers the
- * waitqueue callback the first time conn-side ack's RTT allows, and
- * if GETEVENTS-driven peels happen microseconds-before the CQE is
- * posted (essentially always, in our test workloads), userspace never
- * sees the transition. Direct IORING_OP_ACCEPT avoids the entire
- * waitqueue dance: the kernel owns the wait, posts a CQE with the
- * accepted fd in res, and we wake the coroutine from `result = c`.
- * Cleaner side: no spurious-readiness EAGAIN re-submit loop.
+ * ACCEPT does not go through the ring but waits in an epoll set. A ring
+ * request keeps its socket open, and when a process is killed the kernel
+ * tears its ring down later, in the background: for some 10 ms the port of
+ * a dead server still took connections, and a new server could not have it.
+ * An epoll set does not keep its sockets open.
  */
 
 #ifdef __linux__
@@ -64,6 +53,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <poll.h>
 #include <linux/io_uring.h>
@@ -76,9 +66,6 @@
 #ifndef IORING_OP_READV
 #define IORING_OP_READV 1
 #define IORING_OP_WRITEV 2
-#endif
-#ifndef IORING_OP_ACCEPT
-#define IORING_OP_ACCEPT 13
 #endif
 #ifndef IORING_OP_SEND
 #define IORING_OP_SEND 26
@@ -126,9 +113,54 @@ static int uring_enter(int fd, uint32_t to_submit, uint32_t min_complete, uint32
  * exactly what IORING_SETUP_SQPOLL would remove, see this file's header
  * comment. ────────────────────────────────────────────────────────────── */
 
+/* Wait for a connection, on a duplicate of the listener: the set holds a
+ * descriptor once, but two coroutines may accept on one listener, and one that
+ * waits must still be woken when the listener is shut down and closed. */
+static int accept_submit(TyUringBackend* b, TyIoOp* op) {
+    int fd = fcntl((int)op->fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return -errno;
+    op->fd = fd;
+    struct epoll_event ev = { .events = EPOLLIN | EPOLLONESHOT, .data.ptr = op };
+    TY_TSAN_RELEASE(op);
+    atomic_fetch_add_explicit(&b->accepting, 1, memory_order_relaxed);
+    /* As with the ring: do not touch `op` once this has succeeded. */
+    if (epoll_ctl(b->accept_fd, EPOLL_CTL_ADD, fd, &ev) == 0) return 0;
+    int err = errno;
+    atomic_fetch_sub_explicit(&b->accepting, 1, memory_order_relaxed);
+    close(fd);
+    return -err;
+}
+
+/* Take the connections that have arrived. Call with poll_lock_flag held. */
+static int accept_poll(TyUringBackend* b, TySchedWakeFn wake) {
+    struct epoll_event ready[64];
+    int n = epoll_wait(b->accept_fd, ready, 64, 0), count = 0;
+    for (int i = 0; i < n; i++) {
+        TyIoOp* op = (TyIoOp*)ready[i].data.ptr;
+        TY_TSAN_ACQUIRE(op);
+        int fd = (int)op->fd;
+        int64_t result = accept(fd, NULL, NULL);
+        if (result < 0) result = -(int64_t)errno;
+        if (result == -EAGAIN || result == -EINTR) { /* somebody else took it */
+            struct epoll_event ev = { .events = EPOLLIN | EPOLLONESHOT, .data.ptr = op };
+            TY_TSAN_RELEASE(op);
+            if (epoll_ctl(b->accept_fd, EPOLL_CTL_MOD, fd, &ev) == 0) continue;
+            result = -(int64_t)errno;
+        }
+        /* close() alone does not: the listener itself is still open. */
+        epoll_ctl(b->accept_fd, EPOLL_CTL_DEL, fd, NULL);
+        close(fd);
+        atomic_fetch_sub_explicit(&b->accepting, 1, memory_order_relaxed);
+        wake(op->coro, result); /* do not touch op after this */
+        count++;
+    }
+    return count;
+}
+
 static int uring_submit_op(TyIoBackend* base, const TyIoOp* op) {
     TyUringBackend* b = (TyUringBackend*)base;
     if (!b || b->ring_fd < 0 || !op) return -1;
+    if (op->type == TY_IO_OP_ACCEPT) return accept_submit(b, (TyIoOp*)op);
 
     if (atomic_fetch_add_explicit(&b->in_flight, 1, memory_order_relaxed) >= (int)b->cq_entries) {
         atomic_fetch_sub_explicit(&b->in_flight, 1, memory_order_relaxed);
@@ -144,25 +176,7 @@ static int uring_submit_op(TyIoBackend* base, const TyIoOp* op) {
     struct io_uring_sqe* sqe = &((struct io_uring_sqe*)b->sqes)[idx];
     memset(sqe, 0, sizeof(*sqe));
 
-    if (op->type == TY_IO_OP_ACCEPT) {
-        /* Direct IORING_OP_ACCEPT — kernel owns the wait; we get a CQE
-         * with the accepted fd in `res`. Cleaner than POLL_ADD + manual
-         * accept() because there's no spurious-readiness race and no
-         * re-arm dance for one-shot accept completion.
-         *
-         * flags = 0 (no SOCK_NONBLOCK, no SOCK_CLOEXEC), so the
-         * accepted fd inherits listener flags. We need O_NONBLOCK for
-         * the async read/write paths downstream, so set it explicitly
-         * afterwards in ty_net.c's Listener__accept — same place
-         * kqueue/IOCP backends do their post-accept setup.
-         *
-         * addr/addrlen must be present (may pass NULL/0 to skip). */
-        sqe->opcode = IORING_OP_ACCEPT;
-        sqe->fd = (int)op->fd;
-        sqe->addr = 0;
-        sqe->len = 0;
-        TY_DEBUG("[uring] submit ACCEPT fd=%d\n", (int)op->fd);
-    } else if (op->type == TY_IO_OP_WRITE && op->is_socket) {
+    if (op->type == TY_IO_OP_WRITE && op->is_socket) {
         sqe->opcode = IORING_OP_SEND;
         sqe->fd = (int)op->fd;
         sqe->addr = (uint64_t)(uintptr_t)op->buf;
@@ -266,8 +280,8 @@ static int uring_poll_op(TyIoBackend* base, TySchedWakeFn wake, int block) {
     if (block) {
         /* The ring is readable while it holds completions. Not a blocking
          * io_uring_enter(): that would keep the other workers from reaping. */
-        struct pollfd p[2] = { { b->ring_fd, POLLIN, 0 }, { b->wake_fd, POLLIN, 0 } };
-        poll(p, 2, -1);
+        struct pollfd p[3] = { { b->ring_fd, POLLIN, 0 }, { b->wake_fd, POLLIN, 0 }, { b->accept_fd, POLLIN, 0 } };
+        poll(p, 3, -1);
         uint64_t n;
         if (p[1].revents) { ssize_t r = read(b->wake_fd, &n, sizeof(n)); (void)r; }
     }
@@ -334,27 +348,11 @@ static int uring_poll_op(TyIoBackend* base, TySchedWakeFn wake, int block) {
         TY_TSAN_ACQUIRE(op);
         TY_DEBUG("[uring] cqe res=%d user_data=%p op_type=%s coro=%p\n",
             res, (void*)(uintptr_t)ud,
-            op ? (op->type == TY_IO_OP_ACCEPT ? "ACCEPT" :
-                  op->type == TY_IO_OP_READ ? "READ" :
+            op ? (op->type == TY_IO_OP_READ ? "READ" :
                   op->type == TY_IO_OP_WRITE ? "WRITE" : "?") : "(null op)",
             op ? (void*)(uintptr_t)op->coro : NULL);
         if (op && op->coro) {
-            int64_t result;
-
-            if (op->type == TY_IO_OP_ACCEPT) {
-                /* Direct IORING_OP_ACCEPT completion: kernel has
-                 * performed accept() and `res` is the new fd (>=0)
-                 * or -errno (<0) on failure. Wake the parked
-                 * coroutine with that value, then let ty_net.c's
-                 * Listener__accept do the post-accept setup
-                 * (O_NONBLOCK, fdset tracking, TySocket allocation). */
-                result = (int64_t)res;
-            } else if (res < 0) {
-                /* io_uring negative results are -errno */
-                result = (int64_t)res;
-            } else {
-                result = (int64_t)res;
-            }
+            int64_t result = res; /* negative: -errno */
 
             if (wake)
                 wake(op->coro, result);
@@ -367,7 +365,10 @@ static int uring_poll_op(TyIoBackend* base, TySchedWakeFn wake, int block) {
     *cq_head_ptr = head;
     atomic_fetch_sub_explicit(&b->in_flight, count, memory_order_relaxed);
 
-    TY_DEBUG("[uring] poll: processed %d CQE(s), new head=%u\n", count, head);
+    if (atomic_load_explicit(&b->accepting, memory_order_relaxed) > 0)
+        count += accept_poll(b, wake ? wake : ty_io_wake_coro);
+
+    TY_DEBUG("[uring] poll: processed %d completion(s), new head=%u\n", count, head);
 
     atomic_store_explicit(&b->poll_lock_flag, 0, memory_order_release);
     return count;
@@ -405,6 +406,12 @@ static void ensure_create_lock_inited(void) {
     }
 }
 
+static void close_fds(TyUringBackend* b) {
+    close(b->ring_fd);
+    if (b->wake_fd >= 0) close(b->wake_fd);
+    if (b->accept_fd >= 0) close(b->accept_fd);
+}
+
 TyUringBackend* ty_uring_backend_new(void) {
     ensure_create_lock_inited();
     ty_mutex_lock(&g_create_lock);
@@ -437,13 +444,19 @@ TyUringBackend* ty_uring_backend_new(void) {
     }
     b->ring_fd = rfd;
     b->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (b->wake_fd < 0) { close(rfd); free(b); ty_mutex_unlock(&g_create_lock); return NULL; }
+    b->accept_fd = epoll_create1(EPOLL_CLOEXEC);
+    if (b->wake_fd < 0 || b->accept_fd < 0) {
+        close_fds(b);
+        free(b);
+        ty_mutex_unlock(&g_create_lock);
+        return NULL;
+    }
 
     /* mmap SQ ring */
     size_t sq_sz = params.sq_off.array + params.sq_entries * sizeof(uint32_t);
     void* sq = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_SQ_RING);
-    if (sq == MAP_FAILED) { close(rfd); close(b->wake_fd); free(b); ty_mutex_unlock(&g_create_lock); return NULL; }
+    if (sq == MAP_FAILED) { close_fds(b); free(b); ty_mutex_unlock(&g_create_lock); return NULL; }
     b->sq_ring = sq;
 
     /* mmap SQEs */
@@ -451,7 +464,7 @@ TyUringBackend* ty_uring_backend_new(void) {
     void* sqes = mmap(NULL, sqe_sz, PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_SQES);
     if (sqes == MAP_FAILED) {
-        munmap(sq, sq_sz); close(rfd); close(b->wake_fd); free(b);
+        munmap(sq, sq_sz); close_fds(b); free(b);
         ty_mutex_unlock(&g_create_lock);
         return NULL;
     }
@@ -463,7 +476,7 @@ TyUringBackend* ty_uring_backend_new(void) {
     void* cq = mmap(NULL, cq_sz, PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_CQ_RING);
     if (cq == MAP_FAILED) {
-        munmap(sqes, sqe_sz); munmap(sq, sq_sz); close(rfd); close(b->wake_fd); free(b);
+        munmap(sqes, sqe_sz); munmap(sq, sq_sz); close_fds(b); free(b);
         ty_mutex_unlock(&g_create_lock);
         return NULL;
     }
@@ -484,6 +497,7 @@ TyUringBackend* ty_uring_backend_new(void) {
     ty_mutex_init(&b->submit_lock);
     atomic_init(&b->poll_lock_flag, 0);
     atomic_init(&b->in_flight, 0);
+    atomic_init(&b->accepting, 0);
 
     b->base.impl = b;
     b->base.submit = uring_submit_op;
@@ -514,8 +528,7 @@ void ty_uring_backend_destroy(TyUringBackend* b) {
     }
 
     if (b->ring_fd >= 0) {
-        close(b->ring_fd);
-        close(b->wake_fd);
+        close_fds(b);
         b->ring_fd = -1;
     }
     if (b->sq_ring) munmap(b->sq_ring, 0); /* sizes not tracked — simplified, unchanged from before this rewrite */

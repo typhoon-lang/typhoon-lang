@@ -169,7 +169,7 @@ jobs:
       - name: Check the formal models
         run: |
           curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          echo "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
+          echo "649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
           TLA_JAR="$RUNNER_TEMP/tla2tools.jar" python3 tests/correctness/formal/check.py
       - name: Fuzz every combination of syntax
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

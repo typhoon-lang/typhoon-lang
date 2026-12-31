@@ -87,6 +87,7 @@ if(BUILD_TESTS)
     test/test_phase4_mock_io.c
     test/test_phase4_net_fdset.c
     test/test_sched_races.c
+    test/test_shared_waits.c
     test/test_stack_overflow.c
     test/test_task03_double_close.c
   )

@@ -57,7 +57,9 @@ static int kq_submit(TyIoBackend* base, const TyIoOp* op) {
     memset(&ev, 0, sizeof(ev));
     ev.ident = (uint64_t)op->fd;
     ev.filter = op->type == TY_IO_OP_WRITE ? EVFILT_WRITE : EVFILT_READ; /* ACCEPT: READ */
-    ev.flags = EV_ADD | EV_ENABLE | EV_ONESHOT;
+    /* One registration per waiting task, not per fd, or a second task that waits
+     * for the same fd would replace the first. VANISHED: closing the fd wakes them. */
+    ev.flags = EV_ADD | EV_ENABLE | EV_ONESHOT | EV_DISPATCH2 | EV_VANISHED;
     ev.udata = (uint64_t)(uintptr_t)op;
     TY_TSAN_RELEASE(op);
     /* kevent64() is safe for concurrent use on one kq. */
@@ -90,6 +92,10 @@ static int kq_poll(TyIoBackend* base, TySchedWakeFn wake, int block) {
         TY_TSAN_ACQUIRE(op);
         int64_t result;
         /* kqueue is readiness-based: perform the actual syscall now. */
+        if (events[i].flags & EV_VANISHED) {
+            wake(op->coro, -EBADF); /* the number may belong to a new fd by now */
+            continue;
+        }
         if (op->type == TY_IO_OP_WRITE)       result = write((int)op->fd, op->buf, op->len);
         else if (op->type == TY_IO_OP_ACCEPT) result = accept((int)op->fd, NULL, NULL);
         else                                  result = read((int)op->fd, op->buf, op->len);

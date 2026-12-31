@@ -14,10 +14,12 @@ Build first: `cargo build && cargo build -p typhoon-stdlib && cargo build --rele
 
 - `correctness/formal/`: TLA+ models of the parts of the runtime where the order of
   events matters: a coroutine that parks while it is being woken (`Park`), workers that
-  go to sleep while work arrives (`Idle`), and when a channel is freed (`Channel`).
+  go to sleep while work arrives (`Idle`), stealing work (`Deque`), sending, receiving
+  and closing (`Queue`), when a channel is freed (`Channel`), several tasks that accept
+  on one listener (`Accept`), and when a socket is closed (`Socket`).
   `TLA_JAR=tla2tools.jar python3 tests/correctness/formal/check.py` tries every order.
   It needs Java 11 or later; without one, run it in a container of the `eclipse-temurin`
-  image that also has Python. Each model must also find a bug that is switched on in it.
+  image that also has Python. Each model must also find the bugs that are switched on in it.
   A model describes the C code, it is not made from it: change both together.
 - `correctness/samples/`: whole programs with a known result.
   `python3 script/run_ty_samples.py tests/correctness/samples/NAME/main.ty`

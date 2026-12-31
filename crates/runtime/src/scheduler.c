@@ -1231,6 +1231,7 @@ static void run_sched_loop(uint32_t hi, uint32_t lo) {
         worker_resume_coro(w, co);
     }
 
+    idle_leave(w); /* we may be the searcher that new work relies on */
     ctx_switch(&w->sched_ctx, &worker_host_ctx[w->id], 1);
 }
 

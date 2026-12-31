@@ -85,6 +85,7 @@ mod c_tests {
     );
 
     c_test!(test_sched_races, "C_TEST_PATH_TEST_SCHED_RACES");
+    c_test!(test_shared_waits, "C_TEST_PATH_TEST_SHARED_WAITS");
 
     c_test!(test_coro_stress, "C_TEST_PATH_TEST_CORO_STRESS");
     c_test!(

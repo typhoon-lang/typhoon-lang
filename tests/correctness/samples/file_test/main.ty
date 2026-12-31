@@ -1,0 +1,22 @@
+namespace main
+
+use std::io::File;
+use std::io::open;
+use std::result::Ok;
+
+// Writes a file in two parts and asks for its size. Exits with the number of the first
+// failing check, 0 on success.
+
+fn main() -> Int32 {
+  let Ok(file) = open("typhoon-file-test.tmp", 4) else { return 1; };
+  let Ok(a) = file.write("hello") else { return 2; };
+  if a != 5 { return 3; }
+  let Ok(b) = file.write(", file") else { return 4; };
+  if b != 6 { return 5; }
+  let Ok(size) = file.seek(0, 2) else { return 6; };
+  if size != 11 { return 7; }
+  file.close()
+  let Ok(gone) = open("no/such/file", 0) else { return 0; };
+  gone.close()
+  return 8;
+}

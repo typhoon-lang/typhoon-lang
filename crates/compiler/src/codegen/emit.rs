@@ -241,6 +241,7 @@ impl<'a> IrBuilder<'a> {
                     cond, body_lbl, end
                 ));
                 self.emit(format!("{}:", body_lbl));
+                self.emit("  call void @ty_safepoint()".to_string());
                 if !self.emit_block_stmts(body, ret_ty) {
                     self.emit(format!("  br label %{}", start));
                 }
@@ -285,6 +286,7 @@ impl<'a> IrBuilder<'a> {
                 ));
 
                 self.emit(format!("{}:", body_lbl));
+                self.emit("  call void @ty_safepoint()".to_string());
                 if let PatternKind::Identifier(id) = &pattern.node {
                     let elem_ptr_i8 = self.tmp();
                     self.emit(format!(

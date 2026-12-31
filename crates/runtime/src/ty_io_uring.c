@@ -199,6 +199,7 @@ static int uring_submit_op(TyIoBackend* base, const TyIoOp* op) {
         ((TyIoOp*)op)->iov.iov_len  = op->len;
         sqe->addr = (uint64_t)(uintptr_t)&((TyIoOp*)op)->iov;
         sqe->len = 1; /* single iovec */
+        sqe->off = (uint64_t)-1; /* where the file is now; 0 would be its start */
     }
 
     /* NOTE, unchanged from before this rewrite and still worth flagging:

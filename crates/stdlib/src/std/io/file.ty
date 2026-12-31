@@ -44,8 +44,8 @@ fn open(path: Str, mode: Int32) -> Result<File, Int32> {
 }
 
 impl File {
-  fn write(self: File, buf: Str, len: Int32) -> Result<Int64, Int32> {
-    return __ty_rt__File__write(self, buf, len);
+  fn write(self: File, buf: Str) -> Result<Int32, Int32> {
+    return __ty_rt__File__write(self, buf);
   }
 
   /*
@@ -82,7 +82,7 @@ impl File {
 
 extern "C" {
   fn __ty_rt__fs__open(path: Str, mode: Int32) -> Result<File, Int32>
-  fn __ty_rt__File__write(self: File, buf: Str, len: Int32) -> Result<Int64, Int32>
+  fn __ty_rt__File__write(self: File, buf: Str) -> Result<Int32, Int32>
   fn __ty_rt__File__seek(self: File, offset: Int64, whence: Int32) -> Result<Int64, Int32>
   fn __ty_rt__File__close(self: File)
   // __ty_rt__File__read intentionally not declared here - see the note

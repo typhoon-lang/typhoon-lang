@@ -30,3 +30,4 @@ build
 
 # Python
 __pycache__/
+typhoon-file-test.tmp

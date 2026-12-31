@@ -69,7 +69,7 @@
 #define DEQUE_INITIAL_CAP 256 /* must be power of 2                  */
 #define MAX_WORKERS       64
 #define SIGPROF_HZ        100 /* preemption ticks per second         */
-#define PREEMPT_BUDGET    64  /* safepoint ticks before forced yield  */
+#define PREEMPT_BUDGET    2   /* safepoint ticks before forced yield  */
 #define STEAL_RETRIES     4 /* steal attempts before sleeping       */
 #define EBR_RECLAIM_THRESHOLD 64
 #define EBR_EXTERNAL_SLOT MAX_WORKERS
@@ -1013,15 +1013,12 @@ void ty_safepoint(void) {
     /* Consume any new ticks that arrived since we last checked. */
     uint32_t global = atomic_load_explicit(&preempt_global_tick, memory_order_relaxed);
 
-    /* Poll IO on a regular cadence to bound IO latency in CPU-bound workloads.
-     * Poll every 64 global ticks (configurable via design decision). */
-    if ((global & (64u - 1u)) == 0u) {
-        (void)ty_io_poll();
-    }
-
     uint32_t delta  = global - worker_preempt_tick_seen[wid];
-    if (delta == 0) return;
+    if (delta == 0) return; /* every loop iteration comes here: keep it cheap */
     worker_preempt_tick_seen[wid] = global;
+
+    /* Bounds IO latency while every worker is busy. */
+    (void)ty_io_poll();
 
     /* Each tick costs one budget unit.  When the budget is exhausted the
      * coroutine is marked preemption-eligible and yields cooperatively. */

@@ -63,6 +63,10 @@ impl LiveSet {
         }
     }
 
+    fn knows(&self, name: &str) -> bool {
+        self.bindings.contains_key(name) || self.mutables.contains(name) || self.shared.contains(name)
+    }
+
     fn consume(&mut self, name: &str, context: &str) -> Result<(), String> {
         if self.mutables.contains(name) || self.shared.contains(name) {
             return Ok(());
@@ -209,6 +213,18 @@ impl LiveAnalyzer {
         ))
     }
 
+    fn check_not_moved(&self, name: &Identifier) -> Result<(), String> {
+        let set = self.stack.iter().rev().find(|set| set.knows(&name.name));
+        match set.and_then(|set| set.bindings.get(&name.name)) {
+            Some(binding) if binding.consumed => Err(format!(
+                "Binding '{}' is used after it was moved [span {}]",
+                name.name,
+                format_span(name.span)
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn analyze_block(&mut self, block: &Block) -> Result<(), String> {
         self.push();
         let result = (|| {
@@ -318,6 +334,7 @@ impl LiveAnalyzer {
             StatementKind::Conc { body } => {
                 // Phase 1: find which outer bindings the conc body captures and consume them.
                 let captures = self.collect_free_identifiers(body);
+                let mut capture_set = LiveSet::new();
                 for name in &captures {
                     // Isolation Guard (spec §11): `mut` bindings cannot cross the conc boundary.
                     // The programmer must freeze a mut into an immutable let before moving it in.
@@ -330,24 +347,23 @@ impl LiveAnalyzer {
                         ));
                     }
 
-                    for set in self.stack.iter_mut().rev() {
-                        if set.bindings.contains_key(name)
-                            || set.mutables.contains(name)
-                            || set.shared.contains(name)
-                        {
-                            let _ = set.consume(name, "conc capture");
-                            break;
+                    let set = self.stack.iter_mut().rev().find(|set| set.knows(name));
+                    if let Some(set) = set {
+                        set.consume(name, "conc capture")?;
+                        match set.bindings.get(name) {
+                            // The task owns it now, under the same rules.
+                            Some(b) => {
+                                let owned = LiveBinding { consumed: false, ..b.clone() };
+                                capture_set.bindings.insert(name.clone(), owned);
+                            }
+                            None => {
+                                capture_set.shared.insert(name.clone());
+                            }
                         }
                     }
                 }
 
                 // Phase 2: check the body in isolation with only the captured bindings in scope.
-                let mut capture_set = LiveSet::new();
-                for name in &captures {
-                    // Re-insert captured bindings as shared — inside the conc body they are
-                    // already "owned" by the closure; ref/non-ref distinction is resolved above.
-                    capture_set.shared.insert(name.clone());
-                }
                 let isolated_stack = vec![capture_set];
                 let mut body_analyzer = LiveAnalyzer {
                     stack: isolated_stack,
@@ -558,7 +574,7 @@ impl LiveAnalyzer {
                 // sub-expressions that need consuming (e.g. a call result).
                 // A bare identifier as receiver must NOT be consumed.
                 match &base.node {
-                    ExpressionKind::Identifier(_) => Ok(()),
+                    ExpressionKind::Identifier(id) => self.check_not_moved(id),
                     _ => self.analyze_expression(base),
                 }
             }
@@ -693,7 +709,7 @@ impl LiveAnalyzer {
                 // sub-expressions that need consuming (e.g. a call result).
                 // A bare identifier as receiver must NOT be consumed.
                 match &base.node {
-                    ExpressionKind::Identifier(_) => Ok(()),
+                    ExpressionKind::Identifier(id) => self.check_not_moved(id),
                     _ => self.consume_identifiers_in_expression(base),
                 }
             }
@@ -1102,6 +1118,36 @@ mod tests {
             assert!(errors(body).iter().any(|e| e.contains("Cannot capture `mut`")), "{body}");
         }
         assert!(errors("let n = 2; g(n);").is_empty(), "its own n");
+    }
+
+    #[test]
+    fn a_value_cannot_be_used_after_it_moved_into_a_task() {
+        let errors = |body: &str| {
+            let src = format!("namespace main\nfn f(l: Listener, c: ref chan<Int32>, n: Int32) -> Int32 {{ {body} return 0; }}");
+            let module = Parser::new(Lexer::new(src).tokenize()).parse_module().unwrap();
+            LiveAnalyzer::new().analyze_module(&module).err().unwrap_or_default()
+        };
+        for body in [
+            "conc { take(l); } conc { take(l); }",
+            "conc { take(l); } l.close();",
+            "conc { take(l); } let port = l.port;",
+            "conc { take(l); } take(l);",
+            "take(l); l.close();",
+            "conc { conc { take(l); } l.close(); }",
+            "conc { take(l); take(l); }",
+            "while n < 3 { conc { take(l); } }",
+        ] {
+            assert!(!errors(body).is_empty(), "{body}");
+        }
+        for body in [
+            "conc { l.accept(); l.close(); }",
+            "l.accept(); conc { take(l); }",
+            "conc { c.send(n); } conc { c.send(n); } c.close();",
+            "while n < 3 { conc { c.send(n); } }",
+            "conc { conc { c.send(n); } c.send(n); }",
+        ] {
+            assert_eq!(errors(body), Vec::<String>::new(), "{body}");
+        }
     }
 
     fn mk_ident(name: &str) -> Identifier {

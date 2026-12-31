@@ -236,10 +236,17 @@ fn merge_ir_text(ir_file: &str, stdlib_ll: &PathBuf, merged_path: &str) -> std::
         i += 1;
     }
     let stdlib_out = stdlib_out_lines.join("\n");
-    std::fs::write(
-        merged_path,
-        format!("{}\n{}\n", user_ir_filtered, stdlib_out),
-    )
+    // Private to the program: otherwise a Typhoon function named `open` would
+    // replace the C library's for the runtime too.
+    let merged: String = user_ir_filtered
+        .lines()
+        .chain(stdlib_out.lines())
+        .map(|line| match line.strip_prefix("define ") {
+            Some(rest) if !rest.contains("@main(") => format!("define internal {rest}\n"),
+            _ => format!("{line}\n"),
+        })
+        .collect();
+    std::fs::write(merged_path, merged)
 }
 
 pub fn link_ir(ir_file: &str, output: &str) {

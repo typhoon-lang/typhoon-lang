@@ -48,7 +48,9 @@ def run_sample(ty_bin: str, root: Path, sample: Path) -> int:
         return proc.returncode
     expected = sample.with_name("expected.txt")
     if not expected.exists():
-        return subprocess.run([str(out)]).returncode
+        # Again with one worker: there, a task that never gives way blocks the rest.
+        one = {**os.environ, "TY_WORKERS": "1"}
+        return subprocess.run([str(out)]).returncode or subprocess.run([str(out)], env=one).returncode
 
     # stderr carries the runtime's debug log; show it only when something is wrong.
     proc = subprocess.run([str(out)], capture_output=True, text=True, timeout=60)

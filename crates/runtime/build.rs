@@ -5,8 +5,11 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
+    // Logging every event makes tasks and channels several times slower.
+    let log = if env::var("PROFILE").unwrap() == "release" { "OFF" } else { "ON" };
     let dst = Config::new(".")
         .define("BUILD_TESTS", "ON") // Enable the test option we added
+        .define("TY_DEBUG_LOG", log)
         .build();
 
     // 1. Define the "pretty" path: target/<profile>/lib, where tyc looks for it.

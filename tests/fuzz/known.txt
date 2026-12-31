@@ -21,7 +21,6 @@ feature: nested merge => rejected: Binding 'q' is used after it was moved
 feature: newtype => rejected: UnknownIdentifier { name: "main__Id", span: Some(Span { start: 760, end: 762, line: 21, col: 12 }) }
 feature: select => 21: Expected expression, got Select
 feature: shadowing by merge => rejected: Duplicate declaration of 'p'
-feature: try_recv => the program stopped: did not finish
 feature: tuple => 21: Expected ')': Expected RParen, got Comma
 if let | pattern (_, _) => 21: Expected ')': Expected RParen, got Comma
 if let | pattern (name, _) => 21: Expected ')': Expected RParen, got Comma

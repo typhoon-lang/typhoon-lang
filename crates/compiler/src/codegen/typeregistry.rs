@@ -239,7 +239,7 @@ impl TypeRegistry {
         let mut payload_fields: Vec<String> = Vec::new();
 
         for (tag_value, v) in def.variants.iter().enumerate() {
-            let payload_ty = v.payload.as_ref().and_then(|p| lower_payload(p, &subst));
+            let payload_ty = v.payload.as_ref().and_then(|p| lower_payload(p, &subst)).filter(|ty| ty != "void");
             let payload_index = payload_ty.as_ref().map(|ty| {
                 payload_fields.push(ty.clone());
                 payload_fields.len()

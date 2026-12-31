@@ -953,9 +953,9 @@ ch.send(value)
 // Receive — blocks until a value is available
 let value = ch.recv()
 
-// Non-blocking variants return Option
-let maybe = ch.try_send(value)  // Option<()>
-let maybe = ch.try_recv()       // Option<T>
+// Non-blocking variants never wait and return Option
+let maybe = ch.try_send(value)  // Option<()>: None if the channel is full
+let maybe = ch.try_recv()       // Option<T>: None if the channel is empty
 ```
 
 `chan<T>` is itself a linear resource — it is consumed when moved into a `conc` block. The type system prevents a closed channel from being used.

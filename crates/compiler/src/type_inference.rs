@@ -1887,6 +1887,7 @@ impl TypeChecker {
             InferType::App(ty, _) if ty == "Array" && name == "len" => Some((vec![], con("Int32"))),
             InferType::App(ty, elem) if ty == "Chan" => match name {
                 "send" => Some((elem.clone(), con("Unit"))),
+                "try_send" => Some((elem.clone(), self.make_enum_ty("Some", con("Unit")))),
                 "recv" | "try_recv" => Some((vec![], self.make_enum_ty("Some", elem[0].clone()))),
                 _ => None,
             },

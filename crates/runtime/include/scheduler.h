@@ -252,6 +252,10 @@ void ty_chan_send(SlabArena* arena, struct TyChan* chan, void* elem);
  * element was taken, 0 if the channel was closed, -1 if it closed while waiting. */
 int ty_chan_send_open(SlabArena* arena, struct TyChan* chan, void* elem);
 
+/* The same without waiting: returns 1 if the element was taken, 0 if the channel
+ * is full, -1 if it is closed. */
+int ty_chan_try_send(SlabArena* arena, struct TyChan* chan, void* elem);
+
 /* Receive into `out` (pointer to elem_size bytes) from chan.
  * Returns 1 if received, 0 if currently empty, -1 if closed and drained.
  * Blocks (cooperative) if the channel is empty. */
@@ -259,12 +263,13 @@ int ty_chan_recv(SlabArena* arena, struct TyChan* chan, void* out);
 
 /* Try receive into `out`.
  * Returns 1 if received, 0 if currently empty, -1 if closed and drained.
- * The compiler may choose to poll/yield on 0 when lowering Option<T>. */
+ * Never waits. */
 int ty_chan_try_recv(SlabArena* arena, struct TyChan* chan, void* out);
 
 /* The same, for elements that point into task memory. The channel must have
  * room for a SlabArena* after each element, except when copy is ty_copy_buf. */
 void ty_chan_send_copy(SlabArena* arena, struct TyChan* chan, void* elem, TyCopyFn copy);
+int  ty_chan_try_send_copy(SlabArena* arena, struct TyChan* chan, void* elem, TyCopyFn copy);
 int  ty_chan_recv_copy(SlabArena* arena, struct TyChan* chan, void* out, TyCopyFn copy);
 int  ty_chan_try_recv_copy(SlabArena* arena, struct TyChan* chan, void* out, TyCopyFn copy);
 

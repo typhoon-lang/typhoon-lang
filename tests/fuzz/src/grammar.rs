@@ -421,6 +421,7 @@ pub const FEATURES: &[(&str, &str, &str)] = &[
     ("array spread", "", "let a = [1, 2]; let b = [...a, 3]; let Some(n) = b[2] else { return 1; }; return n - 3;"),
     ("select", "", "let a = chan<Int32>(); a.send(0); select { v = a.recv() => { return 0; } } return 1;"),
     ("chan with capacity", "", "let a = chan<Int32>(4); a.send(0); let Some(n) = a.recv() else { return 1; }; return n;"),
+    ("try_send", "", "let a = chan<Int32>(); let Some(_) = a.try_send(3) else { return 1; }; let Some(n) = a.recv() else { return 2; }; return n - 3;"),
     ("try_recv", "", "let a = chan<Int32>(); if let Some(n) = a.try_recv() { return 1; } a.send(3); let Some(n) = a.try_recv() else { return 1; }; return n - 3;"),
     ("block comment", "", "/* one /* two */ return 0;"),
     ("doc comment", "/// Explains.\nfn documented() -> Int32 { return 0; }", "return documented();"),

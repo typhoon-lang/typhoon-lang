@@ -145,7 +145,7 @@ impl FreeNames {
             ExpressionKind::Call { func, args } => {
                 let chan_use = matches!(&func.node, ExpressionKind::FieldAccess { base, field }
                     if matches!(base.node, ExpressionKind::Identifier(_))
-                        && matches!(field.name.as_str(), "send" | "recv" | "try_recv"));
+                        && matches!(field.name.as_str(), "send" | "recv" | "try_send" | "try_recv"));
                 if !(chan_use && self.only_escapes) {
                     self.expr(func);
                 }

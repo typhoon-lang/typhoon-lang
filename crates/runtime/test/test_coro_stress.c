@@ -89,7 +89,8 @@ static void send_all(void* t, void* arg) {
         TyStr text = { b, (int32_t)(rnd(&s) % sizeof(b)) };
         memset(b, 'a' + i % 26, sizeof(b));
         Msg m = { &text, p->id, i, NULL };
-        ty_chan_send_copy(t, g->ch, &m, copy_msg);
+        if (rnd(&s) % 4 != 0) ty_chan_send_copy(t, g->ch, &m, copy_msg);
+        else while (ty_chan_try_send_copy(t, g->ch, &m, copy_msg) != 1) ty_yield();
         memset(b, '#', sizeof(b)); /* the receiver has its own copy */
         if (rnd(&s) % 8 == 0) ty_yield();
     }

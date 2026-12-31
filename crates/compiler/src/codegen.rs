@@ -484,11 +484,10 @@ mod tests {
     }
 
     #[test]
-    fn try_recv_yields_until_value_or_close() {
+    fn try_recv_does_not_wait() {
         let text = compile("enum Option<T> { Some(T) None } fn main() -> Int32 { let ch: ref chan<Int32> = chan<Int32>(); match ch.try_recv() { Some(v) => { return v; } None => { return 0; } } }");
-        assert!(text.contains("try_recv_poll"));
-        assert!(text.contains("call void @ty_yield()"));
-        assert!(text.contains("icmp slt i32"));
+        assert!(text.contains("= call i32 @ty_chan_try_recv("));
+        assert!(!text.contains("call void @ty_yield()"));
     }
 
     #[test]

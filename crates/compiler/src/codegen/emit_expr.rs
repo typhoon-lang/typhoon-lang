@@ -762,9 +762,13 @@ impl<'a> IrBuilder<'a> {
 
         if base_ty == CHAN_TY {
             match field.name.as_str() {
-                "send" => return self.emit_chan_send(base, &base_val, args),
-                "recv" => return self.emit_chan_recv(base, &base_val),
-                "try_recv" => return self.emit_chan_try_recv(base, &base_val),
+                "send" => {
+                    self.emit_chan_call("void", "ty_chan_send", base, &base_val, args);
+                    return "0".to_string();
+                }
+                "try_send" => return self.emit_chan_try_send(base, &base_val, args),
+                "recv" => return self.emit_chan_recv("ty_chan_recv", base, &base_val),
+                "try_recv" => return self.emit_chan_recv("ty_chan_try_recv", base, &base_val),
                 _ => {}
             }
         }
@@ -849,28 +853,56 @@ impl<'a> IrBuilder<'a> {
         elem.map_or("i32".to_string(), |elem| self.reg.lower_infer_type(&elem))
     }
 
-    fn emit_chan_send(&mut self, chan: &Expression, chan_val: &str, args: &[Expression]) -> String {
-        if let Some(arg0) = args.first() {
-            let val_ty = self.chan_elem_llvm_type(chan);
-            let val = self.emit_as(arg0, &val_ty);
-            let slot = self.tmp();
-            self.emit_alloca(&slot, &val_ty);
-            self.emit(format!("  store {} {}, {}* {}", val_ty, val, val_ty, slot));
-            let raw = self.tmp();
-            self.emit(format!("  {} = bitcast {}* {} to i8*", raw, val_ty, slot));
-            let tv = self.emit_task_load();
-            let args = format!("i8* {}, {} {}, i8* {}", tv, CHAN_TY, chan_val, raw);
-            let call = match self.copy_fn(&val_ty) {
-                Some(copy) => format!(
-                    "  call void @ty_chan_send_copy({}, {})",
-                    args,
-                    copy_arg(Some(&copy))
-                ),
-                None => format!("  call void @ty_chan_send({})", args),
-            };
-            self.emit(call);
+    /// Calls `send` or `try_send`, or its `_copy` form when the element points
+    /// into task memory. Returns the status, if there is one.
+    fn emit_chan_call(
+        &mut self,
+        ret: &str,
+        send: &str,
+        chan: &Expression,
+        chan_val: &str,
+        args: &[Expression],
+    ) -> String {
+        let val_ty = self.chan_elem_llvm_type(chan);
+        let val = self.emit_as(&args[0], &val_ty);
+        let slot = self.tmp();
+        self.emit_alloca(&slot, &val_ty);
+        self.emit(format!("  store {} {}, {}* {}", val_ty, val, val_ty, slot));
+        let raw = self.tmp();
+        self.emit(format!("  {} = bitcast {}* {} to i8*", raw, val_ty, slot));
+        let task = self.emit_task_load();
+        let args = format!("i8* {}, {} {}, i8* {}", task, CHAN_TY, chan_val, raw);
+        let call = match self.copy_fn(&val_ty) {
+            Some(copy) => format!("call {} @{}_copy({}, {})", ret, send, args, copy_arg(Some(&copy))),
+            None => format!("call {} @{}({})", ret, send, args),
+        };
+        if ret == "void" {
+            self.emit(format!("  {}", call));
+            return String::new();
         }
-        "0".to_string()
+        let status = self.tmp();
+        self.emit(format!("  {} = {}", status, call));
+        status
+    }
+
+    /// `Some` if the channel took the value, `None` if it is full or closed.
+    fn emit_chan_try_send(&mut self, chan: &Expression, chan_val: &str, args: &[Expression]) -> String {
+        let status = self.emit_chan_call("i32", "ty_chan_try_send", chan, chan_val, args);
+        let option = InferType::App(
+            self.enum_name_for_variant("Some"),
+            vec![InferType::Con("Unit".to_string())],
+        );
+        let opt_ty = self.reg.lower_infer_type(&option);
+        let some_val = self.emit_enum_value(&opt_ty, "Some", None);
+        let none_val = self.emit_enum_value(&opt_ty, "None", None);
+        let sent = self.tmp();
+        self.emit(format!("  {} = icmp eq i32 {}, 1", sent, status));
+        let answer = self.tmp();
+        self.emit(format!(
+            "  {} = select i1 {}, {} {}, {} {}",
+            answer, sent, opt_ty, some_val, opt_ty, none_val
+        ));
+        answer
     }
 
     fn emit_chan_new(&mut self, elem_ty: &str) -> String {
@@ -920,10 +952,11 @@ impl<'a> IrBuilder<'a> {
         (self.reg.lower_infer_type(&option), elem_ty)
     }
 
-    fn emit_chan_recv(&mut self, chan: &Expression, chan_val: &str) -> String {
+    /// `recv` waits for a value, `try_recv` does not. Both give `None` once the
+    /// channel is closed and drained.
+    fn emit_chan_recv(&mut self, recv: &str, chan: &Expression, chan_val: &str) -> String {
         let (opt_ty, elem_ty) = self.chan_option_type(chan);
-        // The runtime writes a bare element and returns 1, or -1 once the
-        // channel is closed and drained.
+        // The runtime writes a bare element and returns 1 if it got one.
         let out_slot = self.tmp();
         self.emit_alloca(&out_slot, &elem_ty);
         let out_raw = self.tmp();
@@ -933,7 +966,7 @@ impl<'a> IrBuilder<'a> {
         ));
         let tv = self.emit_task_load();
         let status = self.tmp();
-        self.emit_chan_recv_call("ty_chan_recv", &elem_ty, &status, &tv, chan_val, &out_raw);
+        self.emit_chan_recv_call(recv, &elem_ty, &status, &tv, chan_val, &out_raw);
         let some_lbl = self.label("recv_some");
         let none_lbl = self.label("recv_none");
         let merge_lbl = self.label("recv_merge");
@@ -952,70 +985,6 @@ impl<'a> IrBuilder<'a> {
         ));
         let some_val = self.emit_enum_value(&opt_ty, "Some", Some((&elem_ty, &loaded)));
         self.emit(format!("  br label %{}", merge_lbl));
-
-        self.emit(format!("{}:", none_lbl));
-        let none_val = self.emit_enum_value(&opt_ty, "None", None);
-        self.emit(format!("  br label %{}", merge_lbl));
-
-        self.emit(format!("{}:", merge_lbl));
-        let phi = self.tmp();
-        self.emit(format!(
-            "  {} = phi {} [ {}, %{} ], [ {}, %{} ]",
-            phi, opt_ty, some_val, some_lbl, none_val, none_lbl
-        ));
-        phi
-    }
-
-    fn emit_chan_try_recv(&mut self, chan: &Expression, chan_val: &str) -> String {
-        let (opt_ty, elem_ty) = self.chan_option_type(chan);
-
-        let out_slot = self.tmp();
-        self.emit_alloca(&out_slot, &elem_ty);
-        let out_raw = self.tmp();
-        self.emit(format!(
-            "  {} = bitcast {}* {} to i8*",
-            out_raw, elem_ty, out_slot
-        ));
-
-        let poll_lbl = self.label("try_recv_poll");
-        let some_lbl = self.label("try_recv_some");
-        let none_lbl = self.label("try_recv_none");
-        let empty_lbl = self.label("try_recv_empty");
-        let wait_lbl = self.label("try_recv_wait");
-        let merge_lbl = self.label("try_recv_merge");
-
-        self.emit(format!("  br label %{}", poll_lbl));
-        self.emit(format!("{}:", poll_lbl));
-        let success = self.tmp();
-        let tv = self.emit_task_load();
-        self.emit_chan_recv_call("ty_chan_try_recv", &elem_ty, &success, &tv, chan_val, &out_raw);
-        let got_value = self.tmp();
-        self.emit(format!("  {} = icmp eq i32 {}, 1", got_value, success));
-        self.emit(format!(
-            "  br i1 {}, label %{}, label %{}",
-            got_value, some_lbl, empty_lbl
-        ));
-
-        self.emit(format!("{}:", some_lbl));
-        let loaded = self.tmp();
-        self.emit(format!(
-            "  {} = load {}, {}* {}",
-            loaded, elem_ty, elem_ty, out_slot
-        ));
-        let some_val = self.emit_enum_value(&opt_ty, "Some", Some((&elem_ty, &loaded)));
-        self.emit(format!("  br label %{}", merge_lbl));
-
-        self.emit(format!("{}:", empty_lbl));
-        let is_closed = self.tmp();
-        self.emit(format!("  {} = icmp slt i32 {}, 0", is_closed, success));
-        self.emit(format!(
-            "  br i1 {}, label %{}, label %{}",
-            is_closed, none_lbl, wait_lbl
-        ));
-
-        self.emit(format!("{}:", wait_lbl));
-        self.emit("  call void @ty_yield()".to_string());
-        self.emit(format!("  br label %{}", poll_lbl));
 
         self.emit(format!("{}:", none_lbl));
         let none_val = self.emit_enum_value(&opt_ty, "None", None);

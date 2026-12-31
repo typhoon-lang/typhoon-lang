@@ -25,11 +25,13 @@ pub struct Desugar {
 }
 
 impl Desugar {
-    pub fn new() -> Self {
+    /// `next_id` must be above every id the parser gave out: the types of all
+    /// expressions are kept in one table.
+    pub fn new(next_id: u32) -> Self {
         Self {
             next_tmp: 0,
             next_buf: 0,
-            next_id: 1,
+            next_id,
         }
     }
 
@@ -43,7 +45,6 @@ impl Desugar {
     }
 
     pub fn desugar_declaration(&mut self, decl: &mut Declaration) -> Result<(), SimpleError> {
-        self.seed_next_id_from_decl(decl);
         match &mut decl.node {
             DeclarationKind::Function {
                 body,
@@ -121,209 +122,6 @@ impl Desugar {
         Ok(())
     }
 
-    fn seed_next_id_from_decl(&mut self, decl: &Declaration) {
-        fn max_id_expr(expr: &Expression) -> u32 {
-            let mut max_id = expr.id.0;
-            match &expr.node {
-                ExpressionKind::BinaryOp { left, right, .. } => {
-                    max_id = max_id.max(max_id_expr(left));
-                    max_id = max_id.max(max_id_expr(right));
-                }
-                ExpressionKind::UnaryOp { expr, .. } => max_id = max_id.max(max_id_expr(expr)),
-                ExpressionKind::Call { func, args } => {
-                    max_id = max_id.max(max_id_expr(func));
-                    for a in args {
-                        max_id = max_id.max(max_id_expr(a));
-                    }
-                }
-                ExpressionKind::FieldAccess { base, .. } => max_id = max_id.max(max_id_expr(base)),
-                ExpressionKind::IndexAccess { base, index } => {
-                    max_id = max_id.max(max_id_expr(base));
-                    max_id = max_id.max(max_id_expr(index));
-                }
-                ExpressionKind::StructInit { fields, .. } => {
-                    for (_id, e) in fields {
-                        max_id = max_id.max(max_id_expr(e));
-                    }
-                }
-                ExpressionKind::MergeExpression { base, fields } => {
-                    if let Some(b) = base {
-                        max_id = max_id.max(max_id_expr(b));
-                    }
-                    for (_id, e) in fields {
-                        max_id = max_id.max(max_id_expr(e));
-                    }
-                }
-                ExpressionKind::Block(b) => {
-                    for s in &b.statements {
-                        max_id = max_id.max(max_id_stmt(s));
-                    }
-                    if let Some(t) = &b.trailing_expression {
-                        max_id = max_id.max(max_id_expr(t));
-                    }
-                }
-                ExpressionKind::Match { expr, arms } => {
-                    max_id = max_id.max(max_id_expr(expr));
-                    for a in arms {
-                        max_id = max_id.max(a.id.0);
-                        max_id = max_id.max(max_id_expr(&a.node.body));
-                        if let Some(g) = &a.node.guard {
-                            max_id = max_id.max(max_id_expr(g));
-                        }
-                    }
-                }
-                ExpressionKind::TryOperator { expr } => max_id = max_id.max(max_id_expr(expr)),
-                ExpressionKind::IfLet {
-                    expr,
-                    then,
-                    else_branch,
-                    ..
-                } => {
-                    max_id = max_id.max(max_id_expr(expr));
-                    for s in &then.statements {
-                        max_id = max_id.max(max_id_stmt(s));
-                    }
-                    if let Some(t) = &then.trailing_expression {
-                        max_id = max_id.max(max_id_expr(t));
-                    }
-                    if let Some(e) = else_branch {
-                        max_id = max_id.max(max_id_expr(e));
-                    }
-                }
-                ExpressionKind::Literal(Literal {
-                    kind: LiteralKind::Array(items),
-                    ..
-                }) => {
-                    for e in items {
-                        max_id = max_id.max(max_id_expr(e));
-                    }
-                }
-                _ => {}
-            }
-            max_id
-        }
-
-        fn max_id_stmt(stmt: &Statement) -> u32 {
-            let mut max_id = stmt.id.0;
-            match &stmt.node {
-                StatementKind::LetBinding {
-                    initializer,
-                    else_block,
-                    ..
-                } => {
-                    max_id = max_id.max(max_id_expr(initializer));
-                    if let Some(b) = else_block {
-                        for s in &b.statements {
-                            max_id = max_id.max(max_id_stmt(s));
-                        }
-                        if let Some(t) = &b.trailing_expression {
-                            max_id = max_id.max(max_id_expr(t));
-                        }
-                    }
-                }
-                StatementKind::Expression(e) => max_id = max_id.max(max_id_expr(e)),
-                StatementKind::Return(Some(e)) => max_id = max_id.max(max_id_expr(e)),
-                StatementKind::Conc { body } => {
-                    for s in &body.statements {
-                        max_id = max_id.max(max_id_stmt(s));
-                    }
-                    if let Some(t) = &body.trailing_expression {
-                        max_id = max_id.max(max_id_expr(t));
-                    }
-                }
-                StatementKind::If {
-                    condition,
-                    then_branch,
-                    else_branch,
-                } => {
-                    max_id = max_id.max(max_id_expr(condition));
-                    for s in &then_branch.statements {
-                        max_id = max_id.max(max_id_stmt(s));
-                    }
-                    if let Some(eb) = else_branch {
-                        match &eb.node {
-                            ElseBranchKind::Block(b) => {
-                                for s in &b.statements {
-                                    max_id = max_id.max(max_id_stmt(s));
-                                }
-                                if let Some(t) = &b.trailing_expression {
-                                    max_id = max_id.max(max_id_expr(t));
-                                }
-                            }
-                            ElseBranchKind::If(s) => max_id = max_id.max(max_id_stmt(s)),
-                        }
-                    }
-                }
-                StatementKind::Loop { kind, body } => {
-                    match &kind.node {
-                        LoopKindKind::For {
-                            iterator,
-                            body: inner,
-                            ..
-                        } => {
-                            max_id = max_id.max(max_id_expr(iterator));
-                            for s in &inner.statements {
-                                max_id = max_id.max(max_id_stmt(s));
-                            }
-                            if let Some(t) = &inner.trailing_expression {
-                                max_id = max_id.max(max_id_expr(t));
-                            }
-                        }
-                        LoopKindKind::While {
-                            condition,
-                            body: inner,
-                        } => {
-                            max_id = max_id.max(max_id_expr(condition));
-                            for s in &inner.statements {
-                                max_id = max_id.max(max_id_stmt(s));
-                            }
-                            if let Some(t) = &inner.trailing_expression {
-                                max_id = max_id.max(max_id_expr(t));
-                            }
-                        }
-                        LoopKindKind::Block(b) => {
-                            for s in &b.statements {
-                                max_id = max_id.max(max_id_stmt(s));
-                            }
-                            if let Some(t) = &b.trailing_expression {
-                                max_id = max_id.max(max_id_expr(t));
-                            }
-                        }
-                    }
-                    for s in &body.statements {
-                        max_id = max_id.max(max_id_stmt(s));
-                    }
-                    if let Some(t) = &body.trailing_expression {
-                        max_id = max_id.max(max_id_expr(t));
-                    }
-                }
-                StatementKind::Match { expr, arms } => {
-                    max_id = max_id.max(max_id_expr(expr));
-                    for a in arms {
-                        max_id = max_id.max(a.id.0);
-                        max_id = max_id.max(max_id_expr(&a.node.body));
-                        if let Some(g) = &a.node.guard {
-                            max_id = max_id.max(max_id_expr(g));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            max_id
-        }
-
-        let mut max_id = decl.id.0;
-        if let DeclarationKind::Function { body, .. } = &decl.node {
-            for s in &body.statements {
-                max_id = max_id.max(max_id_stmt(s));
-            }
-            if let Some(t) = &body.trailing_expression {
-                max_id = max_id.max(max_id_expr(t));
-            }
-        }
-        self.next_id = max_id.saturating_add(1).max(self.next_id);
-    }
-
     fn alloc_id(&mut self) -> NodeId {
         let id = NodeId(self.next_id);
         self.next_id += 1;
@@ -355,7 +153,10 @@ impl Desugar {
         match &mut decl.node {
             DeclarationKind::Function { name, .. } => rename(name),
             DeclarationKind::Struct { name, .. } => rename(name),
-            DeclarationKind::Enum { name, .. } => rename(name),
+            DeclarationKind::Enum { name, variants, .. } => {
+                rename(name);
+                variants.iter_mut().for_each(|v| rename(&mut v.node.name));
+            }
             DeclarationKind::Newtype { name, .. } => rename(name),
             DeclarationKind::Interface { name, .. } => rename(name),
             _ => {}
@@ -918,7 +719,7 @@ impl Desugar {
                 span,
             }) => {
                 let segs = split_interpolated(s);
-                if segs.len() <= 1 {
+                if !segs.iter().any(|seg| matches!(seg, InterpSeg::Expr(_))) {
                     return Ok(());
                 }
 
@@ -992,7 +793,7 @@ impl Desugar {
                             statements.push(self.mk_stmt(StatementKind::Expression(call), *span));
                         }
                         InterpSeg::Expr(hole) => {
-                            let hole_expr = parse_expr_from_str(&hole, *span)?;
+                            let hole_expr = self.parse_hole(&hole, *span)?;
                             let push_fn = self.mk_expr(
                                 ExpressionKind::Identifier(Identifier {
                                     name: "__ty_buf_push_str".to_string(),
@@ -1116,6 +917,19 @@ impl Desugar {
         }
     }
 
+    fn parse_hole(&mut self, src: &str, span: Span) -> Result<Expression, SimpleError> {
+        let tokens = Lexer::new(src.to_string()).tokenize();
+        let mut parser = Parser::new_with_start_id(tokens, self.next_id);
+        let mut expr = parser.parse_expression_only().map_err(|e| SimpleError {
+            code: e.code,
+            message: format!("interpolation expr parse error: {}", e.message),
+            span,
+        })?;
+        self.next_id = parser.next_id_watermark();
+        expr.span = span;
+        Ok(expr)
+    }
+
     fn next_tmp_name(&mut self, prefix: &str) -> String {
         let name = format!("{}{}", prefix, self.next_tmp);
         self.next_tmp += 1;
@@ -1139,13 +953,20 @@ fn split_interpolated(s: &str) -> Vec<InterpSeg> {
                 out.push(InterpSeg::Lit(std::mem::take(&mut cur)));
             }
             let mut hole = String::new();
+            let mut closed = false;
             while let Some(n) = chars.next() {
                 if n == '}' {
+                    closed = true;
                     break;
                 }
                 hole.push(n);
             }
-            out.push(InterpSeg::Expr(hole.trim().to_string()));
+            if hole.trim().is_empty() || !closed {
+                // `{}` and a lone `{` are only text.
+                cur = format!("{{{hole}{}", if closed { "}" } else { "" });
+            } else {
+                out.push(InterpSeg::Expr(hole.trim().to_string()));
+            }
         } else {
             cur.push(c);
         }
@@ -1154,22 +975,6 @@ fn split_interpolated(s: &str) -> Vec<InterpSeg> {
         out.push(InterpSeg::Lit(cur));
     }
     out
-}
-
-fn parse_expr_from_str(src: &str, span: Span) -> Result<Expression, SimpleError> {
-    let tokens = Lexer::new(src.to_string()).tokenize();
-    let mut parser = Parser::new(tokens);
-    parser
-        .parse_expression_only()
-        .map_err(|e| SimpleError {
-            code: e.code,
-            message: format!("interpolation expr parse error: {}", e.message),
-            span: e.span,
-        })
-        .map(|mut e| {
-            e.span = span;
-            e
-        })
 }
 
 #[cfg(test)]
@@ -1190,7 +995,7 @@ mod tests {
         );
         let mut decl = module.declarations.remove(0);
 
-        let mut d = Desugar::new();
+        let mut d = Desugar::new(1000);
         d.desugar_declaration(&mut decl).unwrap();
 
         let DeclarationKind::Function { body, .. } = &decl.node else {
@@ -1217,7 +1022,7 @@ mod tests {
         );
         let mut decl = module.declarations.remove(1);
 
-        let mut d = Desugar::new();
+        let mut d = Desugar::new(1000);
         d.desugar_declaration(&mut decl).unwrap();
 
         let DeclarationKind::Function { body, .. } = &decl.node else {
@@ -1254,7 +1059,7 @@ mod tests {
         );
         let mut decl = module.declarations.remove(0);
 
-        let mut d = Desugar::new();
+        let mut d = Desugar::new(1000);
         d.desugar_declaration(&mut decl).unwrap();
 
         let DeclarationKind::Function { body, .. } = &decl.node else {

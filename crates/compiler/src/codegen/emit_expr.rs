@@ -11,6 +11,7 @@ use crate::codegen::{
     array_elem_type_from_str, is_no_task_intrinsic, link_symbol_name, parse_enum_from_mangled,
     runtime_intrinsic_name,
 };
+use crate::flow::arms_diverge;
 use crate::free_names::free_names_in;
 use crate::type_inference::InferType;
 
@@ -69,6 +70,13 @@ impl<'a> IrBuilder<'a> {
                 ..
             }) => if *v { "1" } else { "0" }.to_string(),
             ExpressionKind::Literal(Literal {
+                kind: LiteralKind::Float(v, _),
+                ..
+            }) => {
+                let ty = self.expr_llvm_type(expr);
+                self.emit_float(*v, &ty)
+            }
+            ExpressionKind::Literal(Literal {
                 kind: LiteralKind::Str(v),
                 ..
             }) => self.emit_string(v),
@@ -76,7 +84,7 @@ impl<'a> IrBuilder<'a> {
                 kind: LiteralKind::Array(elems),
                 ..
             }) => {
-                let elem_ty = self.array_literal_elem_ty(expr, elems);
+                let elem_ty = self.array_literal_elem_ty(expr);
                 let out = self.tmp();
                 let elem_size = self.reg.llvm_const_sizeof(&elem_ty);
                 let align = self.reg.llvm_const_alignof(&elem_ty);
@@ -108,12 +116,17 @@ impl<'a> IrBuilder<'a> {
                     self.emit(format!("  {} = load {}, {}* {}", tmp, ty, ty, slot));
                     return self.share_if_array(tmp, &ty);
                 }
+                if self.enum_variants.contains_key(&id.name) {
+                    return self.emit_adt_constructor(&id.name, expr, &[]);
+                }
                 "0".to_string()
             }
             ExpressionKind::Block(block) => {
                 let ret_ty = self.current_fn_ret_ty.clone();
                 self.in_scope(|s| {
-                    s.emit_block_stmts(block, &ret_ty);
+                    if s.emit_block_stmts(block, &ret_ty) {
+                        return "0".to_string();
+                    }
                     block
                         .trailing_expression
                         .as_ref()
@@ -143,8 +156,8 @@ impl<'a> IrBuilder<'a> {
                 let struct_ty = format!("%struct.{}", name.name);
                 let mut cur = "undef".to_string();
                 for (field_name, field_expr) in fields {
-                    let val = self.emit_expr(field_expr);
                     let (idx, fty) = self.reg.struct_field_info(&name.name, &field_name.name);
+                    let val = self.emit_as(field_expr, &fty);
                     let next = self.tmp();
                     self.emit(format!(
                         "  {} = insertvalue {} {}, {} {}, {}",
@@ -161,8 +174,8 @@ impl<'a> IrBuilder<'a> {
                 };
                 let struct_name = base_ty.trim_start_matches("%struct.").to_string();
                 for (field_name, field_expr) in fields {
-                    let val = self.emit_expr(field_expr);
                     let (idx, fty) = self.reg.struct_field_info(&struct_name, &field_name.name);
+                    let val = self.emit_as(field_expr, &fty);
                     let next = self.tmp();
                     self.emit(format!(
                         "  {} = insertvalue {} {}, {} {}, {}",
@@ -187,7 +200,10 @@ impl<'a> IrBuilder<'a> {
             ExpressionKind::IndexAccess { base, index } => self.emit_index(expr, base, index),
             ExpressionKind::Call { func, args } => self.emit_call(expr, func, args),
             ExpressionKind::TryOperator { expr } => self.emit_expr(expr),
-            ExpressionKind::Match { expr, arms } => self.emit_match_expression(expr, arms),
+            ExpressionKind::Match { expr: matched, arms } => {
+                let ty = Some(self.expr_llvm_type(expr)).filter(|_| !arms_diverge(arms));
+                self.emit_match(matched, arms, ty)
+            }
             ExpressionKind::BinaryOp { op, left, right } => self.emit_binop(op, left, right),
             ExpressionKind::UnaryOp { op, expr: inner } => {
                 let v = self.emit_expr(inner);
@@ -204,7 +220,7 @@ impl<'a> IrBuilder<'a> {
                     }
                     Operator::Sub => {
                         if matches!(ty.as_str(), "half" | "float" | "double") {
-                            self.emit(format!("  {} = fsub {} 0.0, {}", tmp, ty, v));
+                            self.emit(format!("  {} = fneg {} {}", tmp, ty, v));
                         } else {
                             self.emit(format!("  {} = sub {} 0, {}", tmp, ty, v));
                         }
@@ -218,7 +234,10 @@ impl<'a> IrBuilder<'a> {
                 expr: matched,
                 then,
                 else_branch,
-            } => self.emit_if_let(expr, pattern, matched, then, else_branch.as_deref()),
+            } => {
+                self.emit_if_let(pattern, matched, then, else_branch.as_deref());
+                "0".to_string()
+            }
             ExpressionKind::Cast {
                 expr: inner,
                 target_type,
@@ -386,17 +405,72 @@ impl<'a> IrBuilder<'a> {
             return self.emit_pipe(left, right);
         }
 
-        let ty = self.expr_llvm_type(left);
-        let lhs_raw = self.emit_expr(left);
-        let lhs_ty = self.expr_llvm_type(left);
-        let lhs = self.emit_widen(&lhs_raw, &lhs_ty, &ty);
-        let rhs_raw = self.emit_expr(right);
-        let rhs_ty = self.expr_llvm_type(right);
-        let rhs = self.emit_widen(&rhs_raw, &rhs_ty, &ty);
+        if matches!(op, Operator::And | Operator::Or) {
+            return self.emit_logical(*op == Operator::And, left, right);
+        }
+
+        let (left_ty, right_ty) = (self.expr_llvm_type(left), self.expr_llvm_type(right));
+        let ty = Self::wider_llvm_type(left_ty, right_ty);
+        let lhs = self.emit_as(left, &ty);
+        let rhs = self.emit_as(right, &ty);
+        if *op == Operator::Eq {
+            return self.emit_equal(&ty, &lhs, &rhs);
+        }
         let dst = self.tmp();
+        if *op == Operator::Ne && ty == "%struct.Str*" {
+            let equal = self.emit_equal(&ty, &lhs, &rhs);
+            self.emit(format!("  {} = xor i1 {}, 1", dst, equal));
+            return dst;
+        }
         let instr = self.arith_instr(op, &ty, &lhs, &rhs, &dst);
         self.emit(instr);
         dst
+    }
+
+    /// `&&` and `||` look at the right side only if the left does not decide.
+    fn emit_logical(&mut self, and: bool, left: &Expression, right: &Expression) -> String {
+        let slot = self.tmp();
+        self.emit_alloca(&slot, "i1");
+        let lhs = self.emit_expr(left);
+        self.emit(format!("  store i1 {}, i1* {}", lhs, slot));
+        let (rhs_lbl, end_lbl) = (self.label("logic_rhs"), self.label("logic_end"));
+        let (on_true, on_false) = if and { (&rhs_lbl, &end_lbl) } else { (&end_lbl, &rhs_lbl) };
+        self.emit(format!("  br i1 {}, label %{}, label %{}", lhs, on_true, on_false));
+        self.emit(format!("{}:", rhs_lbl));
+        let rhs = self.emit_expr(right);
+        self.emit(format!("  store i1 {}, i1* {}", rhs, slot));
+        self.emit(format!("  br label %{}", end_lbl));
+        self.emit(format!("{}:", end_lbl));
+        let result = self.tmp();
+        self.emit(format!("  {} = load i1, i1* {}", result, slot));
+        result
+    }
+
+    pub fn emit_equal(&mut self, ty: &str, a: &str, b: &str) -> String {
+        let result = self.tmp();
+        if ty == "%struct.Str*" {
+            let same = self.tmp();
+            self.emit(format!("  {} = call i32 @ty_str_eq({} {}, {} {})", same, ty, a, ty, b));
+            self.emit(format!("  {} = icmp ne i32 {}, 0", result, same));
+        } else {
+            let instr = self.arith_instr(&Operator::Eq, ty, a, b, &result);
+            self.emit(instr);
+        }
+        result
+    }
+
+    /// LLVM reads a decimal constant only if it is exact, so write its bits.
+    pub fn emit_float(&mut self, v: f64, ty: &str) -> String {
+        let bits = |v: f64| format!("0x{:016X}", v.to_bits());
+        match ty {
+            "float" => bits(v as f32 as f64),
+            "half" => {
+                let tmp = self.tmp();
+                self.emit(format!("  {} = fptrunc double {} to half", tmp, bits(v)));
+                tmp
+            }
+            _ => bits(v),
+        }
     }
 
     fn arith_instr(&self, op: &Operator, ty: &str, lhs: &str, rhs: &str, dst: &str) -> String {
@@ -418,7 +492,7 @@ impl<'a> IrBuilder<'a> {
                 }
                 Operator::Mod => format!("  {} = frem {} {}, {}", dst, ty, lhs, rhs),
                 Operator::Eq => format!("  {} = fcmp oeq {} {}, {}", dst, ty, lhs, rhs),
-                Operator::Ne => format!("  {} = fcmp one {} {}, {}", dst, ty, lhs, rhs),
+                Operator::Ne => format!("  {} = fcmp une {} {}, {}", dst, ty, lhs, rhs),
                 Operator::Lt => format!("  {} = fcmp olt {} {}, {}", dst, ty, lhs, rhs),
                 Operator::Gt => format!("  {} = fcmp ogt {} {}, {}", dst, ty, lhs, rhs),
                 Operator::Le => format!("  {} = fcmp ole {} {}, {}", dst, ty, lhs, rhs),
@@ -460,7 +534,7 @@ impl<'a> IrBuilder<'a> {
                 Operator::BitOr => format!("  {} = or {} {}, {}", dst, ty, lhs, rhs),
                 Operator::BitXor => format!("  {} = xor {} {}, {}", dst, ty, lhs, rhs),
                 Operator::Shl => format!("  {} = shl {} {}, {}", dst, ty, lhs, rhs),
-                Operator::Shr => format!("  {} = lshr {} {}, {}", dst, ty, lhs, rhs),
+                Operator::Shr => format!("  {} = ashr {} {}, {}", dst, ty, lhs, rhs),
                 _ => format!("  {} = add {} {}, {}", dst, ty, lhs, rhs),
             }
         }
@@ -505,19 +579,7 @@ impl<'a> IrBuilder<'a> {
                 (gep, elem_ty)
             }
             ExpressionKind::FieldAccess { base, field } => {
-                let (base_ptr, base_ty) = match &base.node {
-                    ExpressionKind::Identifier(id) => (
-                        self.locals
-                            .get(&id.name)
-                            .cloned()
-                            .unwrap_or(id.name.clone()),
-                        self.locals_type
-                            .get(&id.name)
-                            .cloned()
-                            .unwrap_or_else(|| "%struct.?".to_string()),
-                    ),
-                    _ => (self.emit_expr(base), "%struct.?".to_string()),
-                };
+                let (base_ptr, base_ty) = self.resolve_lvalue(base);
                 let struct_name = base_ty.trim_start_matches("%struct.").to_string();
                 let (idx, fty) = self.reg.struct_field_info(&struct_name, &field.name);
                 let gep = self.tmp();
@@ -700,9 +762,9 @@ impl<'a> IrBuilder<'a> {
 
         if base_ty == CHAN_TY {
             match field.name.as_str() {
-                "send" => return self.emit_chan_send(&base_val, args),
-                "recv" => return self.emit_chan_recv(call_expr, &base_val),
-                "try_recv" => return self.emit_chan_try_recv(call_expr, &base_val),
+                "send" => return self.emit_chan_send(base, &base_val, args),
+                "recv" => return self.emit_chan_recv(base, &base_val),
+                "try_recv" => return self.emit_chan_try_recv(base, &base_val),
                 _ => {}
             }
         }
@@ -743,7 +805,7 @@ impl<'a> IrBuilder<'a> {
     fn emit_str_at(&mut self, str_val: &str, args: &[Expression]) -> String {
         let idx_val = args
             .first()
-            .map(|a| self.emit_expr(a))
+            .map(|a| self.emit_as(a, "i64"))
             .unwrap_or_else(|| "0".to_string());
 
         // Out of range reads 0, like Buf.at. Unsigned, so negatives fail too.
@@ -780,38 +842,17 @@ impl<'a> IrBuilder<'a> {
         result
     }
 
-    fn emit_chan_send(&mut self, chan_val: &str, args: &[Expression]) -> String {
+    fn chan_elem_llvm_type(&mut self, chan: &Expression) -> String {
+        let elem = self
+            .actual_inferred_type(chan)
+            .and_then(|ty| Self::chan_elem_infer_type(&ty).cloned());
+        elem.map_or("i32".to_string(), |elem| self.reg.lower_infer_type(&elem))
+    }
+
+    fn emit_chan_send(&mut self, chan: &Expression, chan_val: &str, args: &[Expression]) -> String {
         if let Some(arg0) = args.first() {
-            let val = self.emit_expr(arg0);
-            let val_ty = self
-                .actual_inferred_type(arg0)
-                .map(|t| self.reg.lower_infer_type(&t))
-                .filter(|t| t != "void")
-                .or_else(|| {
-                    let t = self.expr_llvm_type(arg0);
-                    if t != "void" {
-                        Some(t)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    self.lines
-                        .iter()
-                        .rev()
-                        .find(|l| {
-                            l.trim_start().starts_with(&format!("{} =", val))
-                                || (l.contains("= load ") && l.contains(&val))
-                        })
-                        .and_then(|l| {
-                            l.trim_start()
-                                .strip_prefix(&format!("{} = load ", val))
-                                .and_then(|rest| rest.split(',').next())
-                                .map(|t| t.trim().to_string())
-                        })
-                        .filter(|t| t != "void")
-                })
-                .unwrap_or_else(|| "i32".to_string());
+            let val_ty = self.chan_elem_llvm_type(chan);
+            let val = self.emit_as(arg0, &val_ty);
             let slot = self.tmp();
             self.emit_alloca(&slot, &val_ty);
             self.emit(format!("  store {} {}, {}* {}", val_ty, val, val_ty, slot));
@@ -868,37 +909,19 @@ impl<'a> IrBuilder<'a> {
         self.emit(call);
     }
 
-    fn emit_chan_recv(&mut self, call_expr: &Expression, chan_val: &str) -> String {
-        let mut elem_from_chan_tys: Option<InferType> = None;
-        if let ExpressionKind::Call { func, .. } = &call_expr.node {
-            if let ExpressionKind::FieldAccess { base, .. } = &func.node {
-                if let ExpressionKind::Identifier(id) = &base.node {
-                    if let Some(elem_ty) = self.chan_elem_tys.get(&id.name) {
-                        elem_from_chan_tys = Some(InferType::Con(elem_ty.clone()));
-                    }
-                }
-            }
-        }
+    /// The types of what `recv` returns: Option<T>, and T itself.
+    fn chan_option_type(&mut self, chan: &Expression) -> (String, String) {
+        let elem = self
+            .actual_inferred_type(chan)
+            .and_then(|ty| Self::chan_elem_infer_type(&ty).cloned())
+            .unwrap_or_else(|| InferType::Con("Int32".to_string()));
+        let elem_ty = self.reg.lower_infer_type(&elem);
+        let option = InferType::App(self.enum_name_for_variant("Some"), vec![elem]);
+        (self.reg.lower_infer_type(&option), elem_ty)
+    }
 
-        let elem_infer = if let Some(elem) = elem_from_chan_tys {
-            elem
-        } else if let Some(inferred) = self.inferred_expr_type(call_expr).cloned() {
-            let opt_name = self.enum_name_for_variant("Some");
-            match inferred {
-                InferType::App(ref name, ref args) if name == &opt_name && args.len() == 1 => {
-                    args[0].clone()
-                }
-                other => other,
-            }
-        } else {
-            return "0".to_string();
-        };
-
-        let elem_ty = self.reg.lower_infer_type(&elem_infer);
-        let opt_name = self.enum_name_for_variant("Some");
-        let opt_infer = InferType::App(opt_name.clone(), vec![elem_infer]);
-        self.reg.ensure_enum_layout_for_infer(&opt_infer);
-        let opt_ty = TypeRegistry::mangle_app_struct_name(&opt_name, &[elem_ty.clone()]);
+    fn emit_chan_recv(&mut self, chan: &Expression, chan_val: &str) -> String {
+        let (opt_ty, elem_ty) = self.chan_option_type(chan);
         // The runtime writes a bare element and returns 1, or -1 once the
         // channel is closed and drained.
         let out_slot = self.tmp();
@@ -943,28 +966,8 @@ impl<'a> IrBuilder<'a> {
         phi
     }
 
-    fn emit_chan_try_recv(&mut self, call_expr: &Expression, chan_val: &str) -> String {
-        let elem_src = if let ExpressionKind::Call { func, .. } = &call_expr.node {
-            if let ExpressionKind::FieldAccess { base, .. } = &func.node {
-                if let ExpressionKind::Identifier(id) = &base.node {
-                    self.chan_elem_tys.get(&id.name).cloned()
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-        .unwrap_or_else(|| "Int32".to_string());
-
-        let opt_name = self.enum_name_for_variant("Some");
-        let inner_infer = InferType::Con(elem_src);
-        let ty = InferType::App(opt_name.clone(), vec![inner_infer.clone()]);
-        let elem_ty = self.reg.lower_infer_type(&inner_infer);
-        let opt_ty = TypeRegistry::mangle_app_struct_name(&opt_name, &[elem_ty.clone()]);
-        self.reg.ensure_enum_layout_for_infer(&ty);
+    fn emit_chan_try_recv(&mut self, chan: &Expression, chan_val: &str) -> String {
+        let (opt_ty, elem_ty) = self.chan_option_type(chan);
 
         let out_slot = self.tmp();
         self.emit_alloca(&out_slot, &elem_ty);
@@ -1030,7 +1033,7 @@ impl<'a> IrBuilder<'a> {
     /// Stores the elements of an array literal at `data`.
     fn emit_literal_elems(&mut self, elems: &[Expression], elem_ty: &str, data: &str) {
         for (i, elem) in elems.iter().enumerate() {
-            let val = self.emit_expr(elem);
+            let val = self.emit_as(elem, elem_ty);
             let gep = self.tmp();
             self.emit(format!(
                 "  {} = getelementptr inbounds {}, {}* {}, i64 {}",
@@ -1045,7 +1048,6 @@ impl<'a> IrBuilder<'a> {
     fn emit_literal_chunks(&mut self, elems: &[Expression], elem_ty: &str, data: &str) {
         let used: Vec<(String, String, String)> = free_names_in(elems)
             .into_iter()
-            .filter(|name| name != "task")
             .filter_map(|name| {
                 let slot = self.locals.get(&name)?.clone();
                 let ty = self.locals_type.get(&name).cloned().unwrap_or("i32".into());
@@ -1084,9 +1086,8 @@ impl<'a> IrBuilder<'a> {
             self.current_fn_ret_ty = "void".to_string();
             self.current_fn_name = Some(name.clone());
             self.mutable_vars = ctx.mutable_vars.clone();
-            self.chan_elem_tys = ctx.chan_elem_tys.clone();
             self.emit("entry:".to_string());
-            self.emit_function_param("task".to_string(), "i8*".to_string());
+            self.emit_hidden_param("task");
             for (i, (local, _, ty)) in used.iter().enumerate() {
                 self.locals.insert(local.clone(), format!("%v{}", i));
                 self.locals_type.insert(local.clone(), ty.clone());
@@ -1383,11 +1384,9 @@ impl<'a> IrBuilder<'a> {
         let runtime_name =
             runtime_intrinsic_name(&id.name).unwrap_or_else(|| link_symbol_name(&id.name));
         let out_result = self.reg.out_result_funcs.contains(&id.name);
-        let (ret_ty, param_types) = self
-            .reg
-            .func_sigs
-            .get(&id.name)
-            .cloned()
+        let (ret_ty, param_types) = [&id.name, &runtime_name]
+            .iter()
+            .find_map(|name| self.reg.func_sigs.get(*name).cloned())
             .unwrap_or_else(|| ("i32".to_string(), vec![]));
 
         let tail = if self.current_fn_name.as_deref() == Some(id.name.as_str()) {
@@ -1395,7 +1394,9 @@ impl<'a> IrBuilder<'a> {
         } else {
             ""
         };
-        let no_task = is_no_task_intrinsic(&runtime_name) || self.reg.extern_fns.contains(&id.name);
+        let no_task = is_no_task_intrinsic(&runtime_name)
+            || self.reg.extern_fns.contains(&id.name)
+            || self.reg.extern_fns.contains(&runtime_name);
         let mut arg_pairs = Vec::new();
         if !no_task {
             let tv = self.emit_task_load();
@@ -1556,27 +1557,6 @@ impl<'a> IrBuilder<'a> {
             return "0".to_string();
         };
 
-        let opt_name = self.enum_name_for_variant("Some");
-        let res_name = self.enum_name_for_variant("Ok");
-        let infer = match (&infer, ctor) {
-            (_, "Some" | "None") if !matches!(&infer, InferType::App(n, _) if n == &opt_name) => {
-                InferType::App(opt_name.clone(), vec![infer])
-            }
-            (_, "Ok") if !matches!(&infer, InferType::App(n, _) if n == &res_name) => {
-                InferType::App(
-                    res_name.clone(),
-                    vec![infer, InferType::Con("Int32".to_string())],
-                )
-            }
-            (_, "Err") if !matches!(&infer, InferType::App(n, _) if n == &res_name) => {
-                InferType::App(
-                    res_name.clone(),
-                    vec![InferType::Con("Int32".to_string()), infer],
-                )
-            }
-            _ => infer,
-        };
-
         self.reg.ensure_enum_layout_for_infer(&infer);
         let ty = self.reg.lower_infer_type(&infer);
 
@@ -1601,7 +1581,7 @@ impl<'a> IrBuilder<'a> {
         if let (Some(idx), Some(payload_ty)) = (v.payload_index, v.payload_ty) {
             let payload = args
                 .first()
-                .map(|e| self.emit_expr(e))
+                .map(|e| self.emit_as(e, &payload_ty))
                 .unwrap_or_else(|| "0".to_string());
             let t1 = self.tmp();
             self.emit(format!(

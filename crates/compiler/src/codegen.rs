@@ -340,7 +340,7 @@ mod tests {
     #[test]
     fn lowers_function_declarations() {
         assert!(compile("fn id(a: Int32) -> Int32 { return a; }")
-            .contains("define i32 @id(i8* %task, i32 %a)"));
+            .contains("define i32 @id(i8* %task, i32 %p.a)"));
     }
 
     #[test]
@@ -592,7 +592,7 @@ mod tests {
             "struct Handle {} fn identity(value: Handle) -> Handle { return value; } fn main() -> Int32 { return 0; }",
         );
         assert!(
-            text.contains("define %struct.Handle* @identity(i8* %task, %struct.Handle* %value)"),
+            text.contains("define %struct.Handle* @identity(i8* %task, %struct.Handle* %p.value)"),
             "expected empty struct to lower as opaque handle pointer, got:\n{}",
             text
         );
@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn lowers_match_block_to_control_flow() {
         let text = compile("namespace main\nfn main(x: Int32) -> Int32 { match x { 0 => { return 1; }, _ => { return 2; } } }");
-        assert!(text.contains("br label %match_check"));
+        assert!(text.contains("label %match_next"));
         assert!(text.contains("icmp eq i32"));
         assert!(text.contains("match_merge"));
     }
@@ -711,7 +711,7 @@ mod tests {
         let text = compile(
             "namespace main\nfn main(x: Int32) -> Int32 { return match x { 0 => 1, _ => 2, } }",
         );
-        assert!(text.contains("br label %match_check"));
+        assert!(text.contains("label %match_next"));
         assert!(text.contains("icmp eq i32"));
         assert!(text.contains("match_merge"));
     }
@@ -719,7 +719,7 @@ mod tests {
     #[test]
     fn lowers_if_let_to_control_flow() {
         let text = compile("enum Result<T, E> { Ok(T) Err(E) } fn main(x: Result<Int32, Str>) -> Int32 { if let Ok(v) = x { return v; } else { return 0; } }");
-        assert!(text.contains("iflet_then"));
+        assert!(text.contains("label %iflet_else"));
         assert!(text.contains("extractvalue"));
         assert!(text.contains("iflet_merge"));
     }

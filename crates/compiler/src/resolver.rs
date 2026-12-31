@@ -365,6 +365,14 @@ impl Resolver {
                 self.declare_pattern(scope, pattern)?;
                 Ok(())
             }
+            StatementKind::Const { name, type_annotation, initializer } => {
+                if let Some(ty) = type_annotation {
+                    self.resolve_type(scope, ty, &HashSet::new())?;
+                }
+                self.resolve_expression(scope, initializer)?;
+                self.declare(scope, name.clone())?;
+                Ok(())
+            }
             StatementKind::Expression(expr) => self.resolve_expression(scope, expr),
             StatementKind::Return(Some(expr)) => self.resolve_expression(scope, expr),
             StatementKind::Return(None) => Ok(()),

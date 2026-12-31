@@ -19,7 +19,7 @@ impl<'a> IrBuilder<'a> {
         self.reset_for_function(&name.name, ret_ty);
         self.emit("entry:".to_string());
         self.emit("  call void @ty_safepoint()".to_string());
-        self.emit_function_param("task".to_string(), "i8*".to_string());
+        self.emit_hidden_param("task");
         for p in params {
             let ty = self
                 .reg
@@ -27,66 +27,42 @@ impl<'a> IrBuilder<'a> {
             self.emit_function_param(p.name.name.clone(), ty);
         }
 
-        let terminated = self.emit_block_stmts(body, ret_ty);
-
-        if !terminated {
-            if let Some(expr) = &body.trailing_expression {
-                let val = self.emit_expr(expr);
-                let ty = self.expr_llvm_type(expr);
-                self.emit(format!("  ret {} {}", ty, val));
-            } else if self
-                .lines
-                .iter()
-                .filter(|l| !l.trim_start().is_empty() && !l.trim_start().starts_with(';'))
-                .last()
-                .map_or(false, |l| {
-                    !l.trim_end().ends_with(':')
-                        && !l.starts_with("ret ")
-                        && !l.starts_with("unreachable")
-                })
-            {
-                if ret_ty == "void" {
-                    self.emit("  ret void".to_string());
-                } else {
-                    let z = self.reg.zero_value(ret_ty);
-                    self.emit(format!("  ret {} {}", ret_ty, z));
-                }
-            }
-        }
-
-        // Guard against a dangling empty label
-        if self
-            .lines
-            .last()
-            .map_or(false, |l| l.trim_end().ends_with(':'))
-        {
-            if ret_ty == "void" {
-                self.emit("  ret void".to_string());
-            } else {
-                let z = self.reg.zero_value(ret_ty);
-                self.emit(format!("  ret {} {}", ret_ty, z));
-            }
-        }
-
+        self.emit_body(body, ret_ty);
         self.finish_function_ir()
+    }
+
+    pub fn emit_body(&mut self, body: &Block, ret_ty: &str) {
+        if self.emit_block_stmts(body, ret_ty) || self.terminated() {
+            return;
+        }
+        if ret_ty == "void" {
+            self.emit("  ret void".to_string());
+        } else {
+            // Not reached: the type checker rejects a body that forgets to return.
+            let zero = self.zero_value(ret_ty);
+            self.emit(format!("  ret {} {}", ret_ty, zero));
+        }
+    }
+
+    /// `%task` or `%arg`, under a name that no variable can have.
+    pub fn emit_hidden_param(&mut self, name: &str) {
+        let slot = self.tmp();
+        self.emit_alloca(&slot, "i8*");
+        self.emit(format!("  store i8* %{}, i8** {}", name, slot));
+        self.locals.insert(format!("%{}", name), slot);
     }
 
     pub fn emit_function_param(&mut self, name: String, ty: String) {
         let slot = self.tmp();
         self.emit_alloca(&slot, &ty);
-        self.emit(format!("  store {} %{}, {}* {}", ty, name, ty, slot));
+        self.emit(format!("  store {} %p.{}, {}* {}", ty, name, ty, slot));
         self.locals.insert(name.clone(), slot);
         self.locals_type.insert(name, ty);
     }
 
     // ── Conc emission is handled by the pattern module
 
-    /// LLVM type of an array literal's elements, from its first element. An
-    /// empty literal takes it from the inferred type.
-    pub fn array_literal_elem_ty(&mut self, literal: &Expression, elems: &[Expression]) -> String {
-        if let Some(first) = elems.first() {
-            return self.expr_llvm_type(first);
-        }
+    pub fn array_literal_elem_ty(&mut self, literal: &Expression) -> String {
         self.array_elem_llvm_type(literal)
             .unwrap_or_else(|| "i32".to_string())
     }
@@ -131,50 +107,14 @@ impl<'a> IrBuilder<'a> {
         }
 
         // General case
-        // General case
-        let value = self.emit_expr(initializer);
-        let init_ty = {
-            let t = self.expr_llvm_type(initializer);
-            if t == "void" {
-                // expr_llvm_type returns "void" for match/block expressions whose
-                // type checker entry is Unit due to NodeId collision or statement-
-                // level match. Recover the real type from the last emitted load
-                // (emit_match_expression always ends with `%tN = load <ty>, <ty>* <slot>`).
-                self.lines
-                    .iter()
-                    .rev()
-                    .find_map(|l| {
-                        let t = l.trim_start();
-                        if t.starts_with(&format!("{} = load ", value)) {
-                            t.strip_prefix(&format!("{} = load ", value))
-                                .and_then(|rest| rest.split(',').next())
-                                .map(|ty| ty.trim().to_string())
-                                .filter(|ty| ty != "void")
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| "i32".to_string())
-            } else {
-                t
-            }
+        let init_ty = match self.expr_llvm_type(initializer) {
+            ty if ty == "void" => "i32".to_string(),
+            ty => ty,
         };
         let ty = type_annotation
             .map(|t| self.lower_type(t))
-            .unwrap_or_else(|| init_ty.clone());
-        let value = self.emit_widen(&value, &init_ty, &ty);
-        let chan_elem_src = type_annotation
-            .and_then(Self::chan_elem_type_from_annotation)
-            .map(|t| self.chan_elem_name(t))
-            .or_else(|| {
-                self.actual_inferred_type(initializer).and_then(|t| {
-                    let elem = Self::chan_elem_infer_type(&t)?;
-                    Some(match elem {
-                        InferType::Con(name) => name.clone(),
-                        _ => self.lower_infer_type(elem),
-                    })
-                })
-            });
+            .unwrap_or(init_ty);
+        let value = self.emit_as(initializer, &ty);
 
         if !ty.ends_with('*')
             && ty != "void"
@@ -208,18 +148,6 @@ impl<'a> IrBuilder<'a> {
             self.locals.insert(name.name.clone(), slot);
             self.locals_type.insert(name.name.clone(), ty.clone());
         }
-        if let Some(elem_src) = chan_elem_src {
-            self.chan_elem_tys.insert(name.name.clone(), elem_src);
-        }
-    }
-
-    /// Name that lowers back to the element type; generic types need their arguments.
-    fn chan_elem_name(&self, ty: &Type) -> String {
-        if ty.node.generic_args.is_empty() {
-            ty.node.name.clone()
-        } else {
-            self.lower_type(ty)
-        }
     }
 
     pub fn chan_elem_type_from_annotation(ty: &Type) -> Option<&Type> {
@@ -232,7 +160,7 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
-    fn chan_elem_infer_type(ty: &InferType) -> Option<&InferType> {
+    pub fn chan_elem_infer_type(ty: &InferType) -> Option<&InferType> {
         match ty {
             InferType::App(name, args) if name == "Ref" && args.len() == 1 => {
                 Self::chan_elem_infer_type(&args[0])

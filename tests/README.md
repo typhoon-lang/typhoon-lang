@@ -23,6 +23,9 @@ Build first: `cargo build && cargo build -p typhoon-stdlib && cargo build --rele
   A model describes the C code, it is not made from it: change both together.
 - `correctness/samples/`: whole programs with a known result.
   `python3 script/run_ty_samples.py tests/correctness/samples/NAME/main.ty`
+- `correctness/language/`: small programs, one per rule of the language, with the exit code
+  each must give, or that the compiler must reject it.
+  `python3 tests/correctness/language/run.py [NAME ...]`. A bug gets its case here first.
 - Unit and stress tests stay in the crates that build them:
   `cargo test -p typhoon-compiler` and `cargo test -p typhoon-runtime -- --test-threads=1`
   (sources in `crates/runtime/test/`).

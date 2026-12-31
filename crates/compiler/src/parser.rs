@@ -1,5 +1,6 @@
 // src/parser.rs
 
+use crate::flow::arms_diverge;
 use crate::ast::*;
 use crate::error::SimpleError;
 use crate::lexer::{Token, TokenType};
@@ -12,6 +13,38 @@ pub struct Parser {
     pos: usize,
     next_id: Cell<u32>,
     self_type_stack: Vec<Type>,
+}
+
+/// Loosest first. As in Rust and Go, `a & 1 == 0` compares the result of `&`.
+const BINARY_OPERATORS: &[&[(TokenType, Operator)]] = &[
+    &[(TokenType::Pipe, Operator::Pipe)],
+    &[(TokenType::LogicalOr, Operator::Or)],
+    &[(TokenType::LogicalAnd, Operator::And)],
+    &[(TokenType::Equal, Operator::Eq), (TokenType::NotEqual, Operator::Ne)],
+    &[
+        (TokenType::LessThan, Operator::Lt),
+        (TokenType::LessThanOrEqual, Operator::Le),
+        (TokenType::GreaterThan, Operator::Gt),
+        (TokenType::GreaterThanOrEqual, Operator::Ge),
+    ],
+    &[(TokenType::BitwiseOr, Operator::BitOr)],
+    &[(TokenType::BitwiseXor, Operator::BitXor)],
+    &[(TokenType::BitwiseAnd, Operator::BitAnd)],
+    &[(TokenType::ShiftLeft, Operator::Shl), (TokenType::ShiftRight, Operator::Shr)],
+    &[(TokenType::Plus, Operator::Add), (TokenType::Minus, Operator::Sub)],
+    &[
+        (TokenType::Star, Operator::Mul),
+        (TokenType::Slash, Operator::Div),
+        (TokenType::Modulo, Operator::Mod),
+    ],
+];
+
+/// Whether a block that ends in this expression has it as its value.
+fn is_value(expr: &Expression) -> bool {
+    !matches!(
+        expr.node,
+        ExpressionKind::IfLet { .. } | ExpressionKind::BinaryOp { op: Operator::Assign, .. }
+    )
 }
 
 impl Parser {
@@ -47,9 +80,9 @@ impl Parser {
         Spanned::new(node, span, self.alloc_id())
     }
 
-    fn make_expr(&self, kind: ExpressionKind) -> Expression {
-        let span = self.peek_token().span;
-        Spanned::new(kind, span, self.alloc_id())
+    /// An expression from `start` up to the last token read.
+    fn make_expr(&self, start: Span, kind: ExpressionKind) -> Expression {
+        Spanned::new(kind, start.join(self.last_token_span()), self.alloc_id())
     }
 
     fn make_stmt(&self, kind: StatementKind) -> Statement {
@@ -302,7 +335,14 @@ impl Parser {
             return_type = Some(self.parse_type()?);
         }
 
-        let body = self.block()?;
+        let mut body = self.block()?;
+        if return_type.as_ref().map_or(true, |ty| ty.node.name == "Unit") {
+            body = self.discard_value(body);
+        } else if let Some(value) = body.trailing_expression.take() {
+            let span = value.span;
+            let stmt = self.make_spanned_with_span(StatementKind::Return(Some(*value)), span);
+            body.statements.push(stmt);
+        }
         Ok(self.make_decl(DeclarationKind::Function {
             name,
             generics,
@@ -437,17 +477,28 @@ impl Parser {
         Ok(segments.join("::"))
     }
 
+    /// A block whose last expression, if no `;` follows it, is its value.
     fn block(&mut self) -> Result<Block, SimpleError> {
         let start_span = self.peek_token().span;
         self.consume(TokenType::LBrace, "Expected '{'")?;
         let mut statements = Vec::new();
         let mut trailing_expression = None;
         while self.peek_token().token_type != TokenType::RBrace {
-            if let Some(stmt) = self.statement()? {
-                statements.push(stmt);
-            } else {
-                trailing_expression = Some(Box::new(self.expression()?));
-                break;
+            let stmt = self.statement()?;
+            let is_last = self.peek_token().token_type == TokenType::RBrace
+                && self.tokens[self.pos - 1].token_type != TokenType::Semicolon;
+            match stmt.node {
+                StatementKind::Expression(expr) if is_last && is_value(&expr) => {
+                    trailing_expression = Some(Box::new(expr));
+                }
+                StatementKind::Match { expr, arms } if is_last && !arms_diverge(&arms) => {
+                    trailing_expression = Some(Box::new(Spanned::new(
+                        ExpressionKind::Match { expr: Box::new(expr), arms },
+                        stmt.span,
+                        stmt.id,
+                    )));
+                }
+                _ => statements.push(self.without_value(stmt)),
             }
         }
         let end_span = self.consume(TokenType::RBrace, "Expected '}'")?.span;
@@ -459,6 +510,51 @@ impl Parser {
         })
     }
 
+    /// A block in a place that has no use for a value, such as a loop body.
+    fn unit_block(&mut self) -> Result<Block, SimpleError> {
+        let block = self.block()?;
+        Ok(self.discard_value(block))
+    }
+
+    fn discard_value(&self, mut block: Block) -> Block {
+        if let Some(value) = block.trailing_expression.take() {
+            let (span, id) = (value.span, self.alloc_id());
+            let kind = match value.node {
+                ExpressionKind::Match { expr, arms } => StatementKind::Match { expr: *expr, arms },
+                _ => StatementKind::Expression(*value),
+            };
+            block.statements.push(self.without_value(Spanned::new(kind, span, id)));
+        }
+        block
+    }
+
+    /// The arms of a match that is a statement have no value either.
+    fn without_value(&self, mut stmt: Statement) -> Statement {
+        if let StatementKind::Match { arms, .. } = &mut stmt.node {
+            for arm in arms {
+                let body = &mut arm.node.body;
+                let (span, id) = (body.span, body.id);
+                let kind = std::mem::replace(&mut body.node, ExpressionKind::Placeholder(String::new()));
+                let block = match kind {
+                    ExpressionKind::Block(block) => block,
+                    node @ ExpressionKind::Match { .. } => Block {
+                        statements: Vec::new(),
+                        trailing_expression: Some(Box::new(Spanned::new(node, span, id))),
+                        span,
+                        block_id: self.alloc_id(),
+                    },
+                    other => {
+                        body.node = other;
+                        continue;
+                    }
+                };
+                body.id = self.alloc_id();
+                body.node = ExpressionKind::Block(self.discard_value(block));
+            }
+        }
+        stmt
+    }
+
     fn expression(&mut self) -> Result<Expression, SimpleError> {
         self.assignment()
     }
@@ -467,7 +563,7 @@ impl Parser {
         let expr = self.pipe()?;
         if self.match_token(TokenType::Assign) {
             let value = self.assignment()?;
-            return Ok(self.make_expr(ExpressionKind::BinaryOp {
+            return Ok(self.make_expr(expr.span, ExpressionKind::BinaryOp {
                 op: Operator::Assign,
                 left: Box::new(expr),
                 right: Box::new(value),
@@ -482,12 +578,12 @@ impl Parser {
         ] {
             if self.match_token(token) {
                 let value = self.assignment()?;
-                let result = self.make_expr(ExpressionKind::BinaryOp {
+                let result = self.make_expr(expr.span, ExpressionKind::BinaryOp {
                     op,
                     left: Box::new(expr.clone()),
                     right: Box::new(value),
                 });
-                return Ok(self.make_expr(ExpressionKind::BinaryOp {
+                return Ok(self.make_expr(expr.span, ExpressionKind::BinaryOp {
                     op: Operator::Assign,
                     left: Box::new(expr),
                     right: Box::new(result),
@@ -498,158 +594,53 @@ impl Parser {
     }
 
     fn pipe(&mut self) -> Result<Expression, SimpleError> {
-        let mut expr = self.equality()?;
-        while self.match_token(TokenType::Pipe) {
-            let right = self.equality()?;
-            expr = self.make_expr(ExpressionKind::BinaryOp {
-                op: Operator::Pipe,
-                left: Box::new(expr),
-                right: Box::new(right),
-            });
-        }
-        Ok(expr)
+        self.binary(BINARY_OPERATORS)
     }
 
-    fn equality(&mut self) -> Result<Expression, SimpleError> {
-        let mut expr = self.bitwise()?;
-        while let Some(op) = if self.match_token(TokenType::Equal) {
-            Some(Operator::Eq)
-        } else if self.match_token(TokenType::NotEqual) {
-            Some(Operator::Ne)
-        } else {
-            None
-        } {
-            let right = self.comparison()?;
-            expr = self.make_expr(ExpressionKind::BinaryOp {
-                op,
+    fn binary(&mut self, levels: &[&[(TokenType, Operator)]]) -> Result<Expression, SimpleError> {
+        let Some((level, tighter)) = levels.split_first() else {
+            return self.unary();
+        };
+        let mut expr = self.binary(tighter)?;
+        loop {
+            let next = self.peek_token().token_type;
+            let Some((_, op)) = level.iter().find(|(token, _)| *token == next) else {
+                return Ok(expr);
+            };
+            self.advance_token();
+            let right = self.binary(tighter)?;
+            expr = self.make_expr(expr.span, ExpressionKind::BinaryOp {
+                op: op.clone(),
                 left: Box::new(expr),
                 right: Box::new(right),
             });
         }
-        Ok(expr)
-    }
-
-    fn bitwise(&mut self) -> Result<Expression, SimpleError> {
-        let mut expr = self.comparison()?;
-        while let Some(op) = if self.match_token(TokenType::BitwiseAnd) {
-            Some(Operator::BitAnd)
-        } else if self.match_token(TokenType::BitwiseOr) {
-            Some(Operator::BitOr)
-        } else if self.match_token(TokenType::BitwiseXor) {
-            Some(Operator::BitXor)
-        } else {
-            None
-        } {
-            let right = self.comparison()?;
-            expr = self.make_expr(ExpressionKind::BinaryOp {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
-            });
-        }
-        Ok(expr)
-    }
-
-    fn comparison(&mut self) -> Result<Expression, SimpleError> {
-        let mut expr = self.shift()?;
-        while let Some(op) = if self.match_token(TokenType::LessThan) {
-            Some(Operator::Lt)
-        } else if self.match_token(TokenType::LessThanOrEqual) {
-            Some(Operator::Le)
-        } else if self.match_token(TokenType::GreaterThan) {
-            Some(Operator::Gt)
-        } else if self.match_token(TokenType::GreaterThanOrEqual) {
-            Some(Operator::Ge)
-        } else {
-            None
-        } {
-            let right = self.shift()?;
-            expr = self.make_expr(ExpressionKind::BinaryOp {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
-            });
-        }
-        Ok(expr)
-    }
-
-    fn shift(&mut self) -> Result<Expression, SimpleError> {
-        let mut expr = self.term()?;
-        while let Some(op) = if self.match_token(TokenType::ShiftLeft) {
-            Some(Operator::Shl)
-        } else if self.match_token(TokenType::ShiftRight) {
-            Some(Operator::Shr)
-        } else {
-            None
-        } {
-            let right = self.term()?;
-            expr = self.make_expr(ExpressionKind::BinaryOp {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
-            });
-        }
-        Ok(expr)
-    }
-
-    fn term(&mut self) -> Result<Expression, SimpleError> {
-        let mut expr = self.factor()?;
-        while let Some(op) = if self.match_token(TokenType::Plus) {
-            Some(Operator::Add)
-        } else if self.match_token(TokenType::Minus) {
-            Some(Operator::Sub)
-        } else {
-            None
-        } {
-            let right = self.factor()?;
-            expr = self.make_expr(ExpressionKind::BinaryOp {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
-            });
-        }
-        Ok(expr)
-    }
-
-    fn factor(&mut self) -> Result<Expression, SimpleError> {
-        let mut expr = self.unary()?;
-        while let Some(op) = if self.match_token(TokenType::Star) {
-            Some(Operator::Mul)
-        } else if self.match_token(TokenType::Slash) {
-            Some(Operator::Div)
-        } else if self.match_token(TokenType::Modulo) {
-            Some(Operator::Mod)
-        } else {
-            None
-        } {
-            let right = self.unary()?;
-            expr = self.make_expr(ExpressionKind::BinaryOp {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
-            });
-        }
-        Ok(expr)
     }
 
     fn unary(&mut self) -> Result<Expression, SimpleError> {
+        let start = self.peek_token().span;
         if self.match_token(TokenType::Minus) {
+            // One literal, because -128 fits in an Int8 but 128 does not.
+            if self.at_number() {
+                let expr = self.number(true)?;
+                return self.primary_postfix(expr);
+            }
             let expr = self.unary()?;
-            return Ok(self.make_expr(ExpressionKind::UnaryOp {
+            return Ok(self.make_expr(start, ExpressionKind::UnaryOp {
                 op: Operator::Sub,
                 expr: Box::new(expr),
             }));
         }
         if self.match_token(TokenType::LogicalNot) {
             let expr = self.unary()?;
-            return Ok(self.make_expr(ExpressionKind::UnaryOp {
+            return Ok(self.make_expr(start, ExpressionKind::UnaryOp {
                 op: Operator::Not,
                 expr: Box::new(expr),
             }));
         }
         let mut expr = self.primary()?;
         while self.match_token(TokenType::Try) {
-            expr = self.make_expr(ExpressionKind::TryOperator {
+            expr = self.make_expr(start, ExpressionKind::TryOperator {
                 expr: Box::new(expr),
             });
         }
@@ -658,56 +649,8 @@ impl Parser {
 
     fn primary(&mut self) -> Result<Expression, SimpleError> {
         match self.peek_token().token_type {
-            TokenType::IntLit => {
-                let token = self.advance_token();
-                let lex = token.lexeme.clone();
-                let mut digits = String::new();
-                let mut suffix: Option<String> = None;
-                for ch in lex.chars() {
-                    if ch.is_ascii_digit() || ch == '_' {
-                        digits.push(ch);
-                    } else {
-                        suffix = Some(lex[digits.len()..].to_string());
-                        break;
-                    }
-                }
-                let digits_clean: String = digits.chars().filter(|c| *c != '_').collect();
-                let val: i64 = digits_clean.parse().unwrap();
-                let expr = Spanned::new(
-                    ExpressionKind::Literal(Literal {
-                        kind: LiteralKind::Int(val, suffix),
-                        span: token.span,
-                    }),
-                    token.span,
-                    self.alloc_id(),
-                );
-                self.primary_postfix(expr)
-            }
-            TokenType::FloatLit => {
-                let token = self.advance_token();
-                let lex = token.lexeme.clone();
-                let mut idx = None;
-                for (i, ch) in lex.chars().enumerate() {
-                    if ch.is_ascii_alphabetic() {
-                        idx = Some(i);
-                        break;
-                    }
-                }
-                let (num_part, suffix) = if let Some(i) = idx {
-                    (lex[..i].to_string(), Some(lex[i..].to_string()))
-                } else {
-                    (lex.clone(), None)
-                };
-                let num_clean: String = num_part.chars().filter(|c| *c != '_').collect();
-                let val: f64 = num_clean.parse().unwrap();
-                let expr = Spanned::new(
-                    ExpressionKind::Literal(Literal {
-                        kind: LiteralKind::Float(val, suffix),
-                        span: token.span,
-                    }),
-                    token.span,
-                    self.alloc_id(),
-                );
+            TokenType::IntLit | TokenType::FloatLit => {
+                let expr = self.number(false)?;
                 self.primary_postfix(expr)
             }
             TokenType::StrLit => {
@@ -754,12 +697,10 @@ impl Parser {
                     self.alloc_id(),
                 );
                 if self.peek_token().token_type == TokenType::LBrace
-                    && identifier
-                        .name
-                        .chars()
-                        .next()
-                        .map(|c| c.is_ascii_uppercase())
-                        .unwrap_or(false)
+                    && identifier.name.starts_with(|c: char| c.is_ascii_uppercase())
+                    // In `match None { None => ..` the brace opens the arms.
+                    && (self.peek_ahead(1).token_type == TokenType::RBrace
+                        || self.peek_ahead(2).token_type == TokenType::Colon)
                 {
                     return self.struct_init(identifier);
                 }
@@ -768,7 +709,7 @@ impl Parser {
                 {
                     self.advance_token(); // consume <
                     let elem_type = self.parse_type()?;
-                    self.consume(TokenType::GreaterThan, "Expected '>' after channel type")?;
+                    self.close_angle("Expected '>' after channel type")?;
                     if self.match_token(TokenType::LParen) {
                         self.consume(TokenType::RParen, "Expected ')' after chan<T>")?;
                         let span = identifier.span.join(self.last_token_span());
@@ -872,6 +813,41 @@ impl Parser {
                 code: "E1000".to_string(),
                 message: format!("Expected expression, got {:?}", token),
                 span: self.peek_token().span,
+            }),
+        }
+    }
+
+    fn at_number(&self) -> bool {
+        matches!(self.peek_token().token_type, TokenType::IntLit | TokenType::FloatLit)
+    }
+
+    fn number(&mut self, negative: bool) -> Result<Expression, SimpleError> {
+        let literal = self.number_literal(negative)?;
+        let span = literal.span;
+        Ok(self.make_spanned_with_span(ExpressionKind::Literal(literal), span))
+    }
+
+    /// The number at the current token, such as `1_000`, `5i64` or `0.5f64`.
+    fn number_literal(&mut self, negative: bool) -> Result<Literal, SimpleError> {
+        let token = self.advance_token();
+        let split = token
+            .lexeme
+            .find(|c: char| c.is_ascii_alphabetic())
+            .unwrap_or(token.lexeme.len());
+        let (digits, suffix) = token.lexeme.split_at(split);
+        let suffix = Some(suffix.to_string()).filter(|s| !s.is_empty());
+        let digits = format!("{}{}", if negative { "-" } else { "" }, digits.replace('_', ""));
+        let kind = if token.token_type == TokenType::IntLit {
+            digits.parse().ok().map(|v| LiteralKind::Int(v, suffix))
+        } else {
+            digits.parse().ok().map(|v| LiteralKind::Float(v, suffix))
+        };
+        match kind {
+            Some(kind) => Ok(Literal { kind, span: token.span }),
+            None => Err(SimpleError {
+                code: "E1000".to_string(),
+                message: format!("`{digits}` is too large: the largest number type is Int64"),
+                span: token.span,
             }),
         }
     }
@@ -1069,7 +1045,7 @@ impl Parser {
                         })
                     }
                 };
-                expr = self.make_expr(ExpressionKind::FieldAccess {
+                expr = self.make_expr(expr.span, ExpressionKind::FieldAccess {
                     base: Box::new(expr),
                     field,
                 });
@@ -1078,7 +1054,7 @@ impl Parser {
             if self.match_token(TokenType::LBracket) {
                 let index = self.expression()?;
                 self.consume(TokenType::RBracket, "Expected ']' after index access")?;
-                expr = self.make_expr(ExpressionKind::IndexAccess {
+                expr = self.make_expr(expr.span, ExpressionKind::IndexAccess {
                     base: Box::new(expr),
                     index: Box::new(index),
                 });
@@ -1155,7 +1131,7 @@ impl Parser {
             self.advance_token();
             if self.match_token(TokenType::LessThan) {
                 let inner = self.parse_type()?;
-                self.consume(TokenType::GreaterThan, "Expected '>' after channel type")?;
+                self.close_angle("Expected '>' after channel type")?;
                 return Ok(self.make_type(TypeKind {
                     name: "Chan".to_string(),
                     generic_args: vec![inner],
@@ -1188,7 +1164,7 @@ impl Parser {
                     break;
                 }
             }
-            self.consume(TokenType::GreaterThan, "Expected '>' after type arguments")?;
+            self.close_angle("Expected '>' after type arguments")?;
         }
 
         // Handle function type `T -> U`
@@ -1234,7 +1210,14 @@ impl Parser {
         ))
     }
 
-    fn statement(&mut self) -> Result<Option<Statement>, SimpleError> {
+    fn statement(&mut self) -> Result<Statement, SimpleError> {
+        let start = self.peek_token().span;
+        let mut stmt = self.statement_kind()?;
+        stmt.span = start.join(self.last_token_span());
+        Ok(stmt)
+    }
+
+    fn statement_kind(&mut self) -> Result<Statement, SimpleError> {
         let token = self.peek_token();
         match token.token_type {
             TokenType::Let => {
@@ -1258,16 +1241,16 @@ impl Parser {
                 }
                 let mut else_block = None;
                 if self.match_token(TokenType::Else) {
-                    else_block = Some(self.block()?);
+                    else_block = Some(self.unit_block()?);
                 }
                 self.match_token(TokenType::Semicolon);
-                Ok(Some(self.make_stmt(StatementKind::LetBinding {
+                Ok(self.make_stmt(StatementKind::LetBinding {
                     mutable,
                     pattern,
                     type_annotation,
                     initializer,
                     else_block,
-                })))
+                }))
             }
             TokenType::Const => {
                 self.advance_token();
@@ -1279,11 +1262,11 @@ impl Parser {
                 self.consume(TokenType::Assign, "Expected '='")?;
                 let initializer = self.expression()?;
                 self.match_token(TokenType::Semicolon);
-                Ok(Some(self.make_stmt(StatementKind::Const {
+                Ok(self.make_stmt(StatementKind::Const {
                     name,
                     type_annotation,
                     initializer,
-                })))
+                }))
             }
             TokenType::Return => {
                 self.advance_token();
@@ -1294,22 +1277,22 @@ impl Parser {
                     expr = Some(self.expression()?);
                 }
                 self.match_token(TokenType::Semicolon);
-                Ok(Some(self.make_stmt(StatementKind::Return(expr))))
+                Ok(self.make_stmt(StatementKind::Return(expr)))
             }
             TokenType::Break => {
                 self.advance_token();
                 self.match_token(TokenType::Semicolon);
-                Ok(Some(self.make_stmt(StatementKind::Break)))
+                Ok(self.make_stmt(StatementKind::Break))
             }
             TokenType::Continue => {
                 self.advance_token();
                 self.match_token(TokenType::Semicolon);
-                Ok(Some(self.make_stmt(StatementKind::Continue)))
+                Ok(self.make_stmt(StatementKind::Continue))
             }
             TokenType::Conc => {
                 self.advance_token();
-                let body = self.block()?;
-                Ok(Some(self.make_stmt(StatementKind::Conc { body })))
+                let body = self.unit_block()?;
+                Ok(self.make_stmt(StatementKind::Conc { body }))
             }
             TokenType::If => {
                 self.advance_token();
@@ -1317,15 +1300,11 @@ impl Parser {
                     let pattern = self.parse_pattern()?;
                     self.consume(TokenType::Assign, "Expected '=' after if let pattern")?;
                     let matched = self.expression()?;
-                    let then_branch = self.block()?;
+                    let then_branch = self.unit_block()?;
                     let mut else_branch = None;
                     if self.match_token(TokenType::Else) {
                         if self.peek_token().token_type == TokenType::If {
-                            let else_if_stmt = self.statement()?.ok_or_else(|| SimpleError {
-                                code: "E1000".to_string(),
-                                message: "Expected else-if statement".to_string(),
-                                span: self.peek_token().span,
-                            })?;
+                            let else_if_stmt = self.statement()?;
                             // The `if-let` is currently parsed as an expression inside an `Expression` statement.
                             // To support `else if`, we need a more flexible `ElseBranchKind` that works for both `if` and `if-let`.
                             else_branch = Some(Box::new(self.make_spanned_with_span(
@@ -1338,7 +1317,7 @@ impl Parser {
                                 else_if_stmt.span,
                             )));
                         } else {
-                            let block = self.block()?;
+                            let block = self.unit_block()?;
                             let span = block.span;
                             else_branch = Some(Box::new(
                                 self.make_spanned_with_span(ExpressionKind::Block(block), span),
@@ -1355,34 +1334,30 @@ impl Parser {
                         },
                         span,
                     );
-                    return Ok(Some(self.make_stmt(StatementKind::Expression(expr))));
+                    return Ok(self.make_stmt(StatementKind::Expression(expr)));
                 }
                 let condition = self.expression()?;
-                let then_branch = self.block()?;
+                let then_branch = self.unit_block()?;
                 let mut else_branch = None;
                 if self.match_token(TokenType::Else) {
                     if self.peek_token().token_type == TokenType::If {
-                        let else_if_stmt = self.statement()?.ok_or_else(|| SimpleError {
-                            code: "E1000".to_string(),
-                            message: "Expected else if statement".to_string(),
-                            span: self.peek_token().span,
-                        })?;
+                        let else_if_stmt = self.statement()?;
                         else_branch = Some(self.make_spanned_with_span(
                             ElseBranchKind::If(Box::new(else_if_stmt.clone())),
                             else_if_stmt.span,
                         ));
                     } else {
-                        let block = self.block()?;
+                        let block = self.unit_block()?;
                         let span = block.span;
                         else_branch =
                             Some(self.make_spanned_with_span(ElseBranchKind::Block(block), span));
                     }
                 }
-                Ok(Some(self.make_stmt(StatementKind::If {
+                Ok(self.make_stmt(StatementKind::If {
                     condition,
                     then_branch,
                     else_branch,
-                })))
+                }))
             }
             TokenType::For => {
                 let start_span = self.peek_token().span;
@@ -1390,8 +1365,8 @@ impl Parser {
                 let pattern = self.parse_pattern()?;
                 self.consume(TokenType::In, "Expected 'in' after for pattern")?;
                 let iterator = self.expression()?;
-                let body = self.block()?;
-                Ok(Some(self.make_stmt(StatementKind::Loop {
+                let body = self.unit_block()?;
+                Ok(self.make_stmt(StatementKind::Loop {
                     kind: self.make_spanned_with_span(
                         LoopKindKind::For {
                             pattern,
@@ -1401,14 +1376,14 @@ impl Parser {
                         start_span.join(self.last_token_span()),
                     ),
                     body,
-                })))
+                }))
             }
             TokenType::While => {
                 let start_span = self.peek_token().span;
                 self.advance_token();
                 let condition = self.expression()?;
-                let body = self.block()?;
-                Ok(Some(self.make_stmt(StatementKind::Loop {
+                let body = self.unit_block()?;
+                Ok(self.make_stmt(StatementKind::Loop {
                     kind: self.make_spanned_with_span(
                         LoopKindKind::While {
                             condition,
@@ -1417,43 +1392,24 @@ impl Parser {
                         start_span.join(self.last_token_span()),
                     ),
                     body,
-                })))
+                }))
             }
             TokenType::Match => {
                 let expr = self.match_expression()?;
-                if self.match_token(TokenType::Semicolon) {
-                    // Match followed by semicolon becomes an expression statement
-                    Ok(Some(self.make_stmt(StatementKind::Expression(expr))))
-                } else {
-                    // Match without semicolon can only be a trailing expression
-                    // So return None to signal to block() to use it as trailing expr
-                    // BUT first, we need to "undo" the consume of tokens...
-                    // Actually, this doesn't work because we already consumed the tokens.
-                    // Instead, convert to StatementKind::Match for backward compat
-                    let ExpressionKind::Match {
-                        expr: scrutinee,
-                        arms,
-                    } = expr.node
-                    else {
-                        return Err(SimpleError {
-                            code: "E1000".to_string(),
-                            message: "internal: match_expression did not return Match".to_string(),
-                            span: expr.span,
-                        });
-                    };
-                    Ok(Some(self.make_spanned_with_span(
-                        StatementKind::Match {
-                            expr: *scrutinee,
-                            arms,
-                        },
-                        expr.span,
-                    )))
-                }
+                self.match_token(TokenType::Semicolon);
+                let (span, id) = (expr.span, expr.id);
+                let kind = match expr.node {
+                    ExpressionKind::Match { expr, arms } => {
+                        StatementKind::Match { expr: *expr, arms }
+                    }
+                    _ => StatementKind::Expression(expr),
+                };
+                Ok(Spanned::new(kind, span, id))
             }
             _ => {
                 let expr = self.expression()?;
                 self.match_token(TokenType::Semicolon);
-                Ok(Some(self.make_stmt(StatementKind::Expression(expr))))
+                Ok(self.make_stmt(StatementKind::Expression(expr)))
             }
         }
     }
@@ -1575,55 +1531,18 @@ impl Parser {
                     .span;
                 Ok(self.make_spanned_with_span(PatternKind::Array(parts), start.join(end)))
             }
-            TokenType::IntLit => {
-                let token = self.advance_token();
-                let lex = token.lexeme.clone();
-                let mut digits = String::new();
-                let mut suffix: Option<String> = None;
-                for ch in lex.chars() {
-                    if ch.is_ascii_digit() || ch == '_' {
-                        digits.push(ch);
-                    } else {
-                        suffix = Some(lex[digits.len()..].to_string());
-                        break;
-                    }
+            TokenType::IntLit | TokenType::FloatLit | TokenType::Minus => {
+                let negative = self.match_token(TokenType::Minus);
+                if !self.at_number() {
+                    return Err(SimpleError {
+                        code: "E1000".to_string(),
+                        message: "Expected a number after `-` in a pattern".to_string(),
+                        span: self.peek_token().span,
+                    });
                 }
-                let digits_clean: String = digits.chars().filter(|c| *c != '_').collect();
-                let val: i64 = digits_clean.parse().map_err(|e| SimpleError {
-                    code: "E1000".to_string(),
-                    message: format!("Invalid int literal: {}", e),
-                    span: token.span,
-                })?;
-                Ok(self.make_pattern(PatternKind::Literal(Literal {
-                    kind: LiteralKind::Int(val, suffix),
-                    span: token.span,
-                })))
-            }
-            TokenType::FloatLit => {
-                let token = self.advance_token();
-                let lex = token.lexeme.clone();
-                let mut idx = None;
-                for (i, ch) in lex.chars().enumerate() {
-                    if ch.is_ascii_alphabetic() {
-                        idx = Some(i);
-                        break;
-                    }
-                }
-                let (num_part, suffix) = if let Some(i) = idx {
-                    (lex[..i].to_string(), Some(lex[i..].to_string()))
-                } else {
-                    (lex.clone(), None)
-                };
-                let num_clean: String = num_part.chars().filter(|c| *c != '_').collect();
-                let val: f64 = num_clean.parse().map_err(|e| SimpleError {
-                    code: "E1000".to_string(),
-                    message: format!("Invalid float literal: {}", e),
-                    span: token.span,
-                })?;
-                Ok(self.make_pattern(PatternKind::Literal(Literal {
-                    kind: LiteralKind::Float(val, suffix),
-                    span: token.span,
-                })))
+                let literal = self.number_literal(negative)?;
+                let span = literal.span;
+                Ok(self.make_spanned_with_span(PatternKind::Literal(literal), span))
             }
             TokenType::StrLit => {
                 let token = self.advance_token();
@@ -1700,6 +1619,18 @@ impl Parser {
         } else {
             false
         }
+    }
+
+    /// Reads one `>`, also the first half of the `>>` in `Option<Option<Int32>>`.
+    fn close_angle(&mut self, msg: &str) -> Result<(), SimpleError> {
+        if self.peek_token().token_type == TokenType::ShiftRight {
+            let token = &mut self.tokens[self.pos];
+            token.token_type = TokenType::GreaterThan;
+            token.span.start += 1;
+            token.span.col += 1;
+            return Ok(());
+        }
+        self.consume(TokenType::GreaterThan, msg).map(|_| ())
     }
 
     fn consume(&mut self, ty: TokenType, msg: &str) -> Result<Token, SimpleError> {

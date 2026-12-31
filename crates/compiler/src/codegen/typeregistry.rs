@@ -5,7 +5,7 @@
 
 use crate::ast::*;
 use crate::type_inference::InferType;
-use crate::codegen::{mangle_llvm_type_name, int_suffix_to_llvm};
+use crate::codegen::mangle_llvm_type_name;
 use std::collections::{HashMap, HashSet};
 
 // ── Private types ─────────────────────────────────────────────────────────────
@@ -364,10 +364,13 @@ impl TypeRegistry {
         match ty {
             InferType::Con(name) => match name.as_str() {
                 "Unit" => "void".to_string(),
-                "Int8" => "i8".to_string(),
+                "Int8" | "Char" | "Byte" => "i8".to_string(),
                 "Int16" => "i16".to_string(),
                 "Int32" => "i32".to_string(),
                 "Int64" => "i64".to_string(),
+                "Float16" => "half".to_string(),
+                "Float32" => "float".to_string(),
+                "Float64" => "double".to_string(),
                 "Bool" => "i1".to_string(),
                 "Str" => "%struct.Str*".to_string(),
                 "Chan" | "chan" => CHAN_TY.to_string(),
@@ -394,8 +397,10 @@ impl TypeRegistry {
     }
 
     pub fn ensure_enum_layout_for_infer(&mut self, ty: &InferType) {
-        let InferType::App(name, args) = ty else {
-            return;
+        let (name, args) = match ty {
+            InferType::App(name, args) => (name, args.as_slice()),
+            InferType::Con(name) => (name, [].as_slice()),
+            _ => return,
         };
         let Some(def) = self.enum_defs.get(name).cloned() else {
             return;
@@ -485,6 +490,17 @@ impl TypeRegistry {
                 }
             }
             DeclarationKind::Newtype { type_alias, .. } => self.ensure_adt_for_type(type_alias),
+            DeclarationKind::Enum { generics, variants, .. } if generics.is_empty() => {
+                for variant in variants {
+                    match variant.node.payload.as_ref().map(|p| &p.node) {
+                        Some(EnumVariantPayloadKind::Unit(ty)) => self.ensure_adt_for_type(ty),
+                        Some(EnumVariantPayloadKind::Tuple(types)) => {
+                            types.iter().for_each(|ty| self.ensure_adt_for_type(ty))
+                        }
+                        _ => {}
+                    }
+                }
+            }
             DeclarationKind::UnsafeOrExtern(uoe) => {
                 if let UnsafeOrExternKind::Extern { declarations, .. } = &uoe.node {
                     for sig in declarations {
@@ -524,6 +540,7 @@ impl TypeRegistry {
                 }
                 self.ensure_adt_for_infertype(ret);
             }
+            InferType::Con(_) => self.ensure_enum_layout_for_infer(ty),
             _ => {}
         }
     }
@@ -535,7 +552,7 @@ impl TypeRegistry {
     fn size_align(&self, ty: &str) -> (i64, i64) {
         match ty {
             "i1" | "i8" => return (1, 1),
-            "i16" => return (2, 2),
+            "i16" | "half" => return (2, 2),
             "i32" | "float" => return (4, 4),
             "%struct.Str" => return self.fields_size_align(["i8*", "i32"]),
             _ => {}

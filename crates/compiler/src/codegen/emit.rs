@@ -6,6 +6,7 @@
 use crate::ast::*;
 use crate::codegen::ir_builder::{IrBuilder};
 use crate::codegen::typeregistry::CHAN_TY;
+use crate::flow::{arms_diverge, expr_diverges};
 use crate::free_names::chan_escapes;
 
 // ── Statement emission ────────────────────────────────────────────────────────
@@ -17,12 +18,10 @@ impl<'a> IrBuilder<'a> {
         let locals = self.locals.clone();
         let locals_type = self.locals_type.clone();
         let mutable_vars = self.mutable_vars.clone();
-        let chan_elem_tys = self.chan_elem_tys.clone();
         let result = f(self);
         self.locals = locals;
         self.locals_type = locals_type;
         self.mutable_vars = mutable_vars;
-        self.chan_elem_tys = chan_elem_tys;
         result
     }
 
@@ -70,17 +69,33 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
+    /// Whether the last instruction already left the current basic block.
+    pub fn terminated(&self) -> bool {
+        self.lines
+            .iter()
+            .rev()
+            .map(|line| line.trim_start())
+            .find(|line| !line.is_empty() && !line.starts_with(';'))
+            .is_some_and(|line| ["ret ", "br ", "unreachable"].iter().any(|op| line.starts_with(op)))
+    }
+
+    fn end_if_diverged(&mut self, diverged: bool) -> bool {
+        if diverged && !self.terminated() {
+            self.emit("  unreachable".to_string());
+        }
+        diverged
+    }
+
     /// Emit one statement. Returns true if it is a terminator.
     pub fn emit_stmt(&mut self, stmt: &Statement, ret_ty: &str) -> bool {
         match &stmt.node {
             StatementKind::Return(Some(expr)) => {
-                let val = self.emit_expr(expr);
+                let val = self.emit_as(expr, ret_ty);
                 self.emit_chan_drops(0);
                 if ret_ty == "void" {
                     self.emit("  ret void".to_string());
                 } else {
-                    let ty = self.expr_llvm_type(expr);
-                    self.emit(format!("  ret {} {}", ty, val));
+                    self.emit(format!("  ret {} {}", ret_ty, val));
                 }
                 true
             }
@@ -113,43 +128,31 @@ impl<'a> IrBuilder<'a> {
                     return false;
                 }
                 // Destructuring let with optional else block
-                let match_val = self.emit_expr(initializer);
-                let match_ty = self
-                    .actual_inferred_type(initializer)
-                    .map(|t| self.reg.lower_infer_type(&t))
-                    .or_else(|| self.value_llvm_type(&match_val))
-                    .unwrap_or_else(|| self.expr_llvm_type(initializer));
-                let then_lbl = self.label("letelse_ok");
+                let init_ty = self.expr_llvm_type(initializer);
+                let ty = type_annotation.as_ref().map_or(init_ty, |t| self.lower_type(t));
+                let val = self.emit_as(initializer, &ty);
                 let else_lbl = self.label("letelse_fail");
-                let merge_lbl = self.label("letelse_merge");
-                let ok = self.emit_pattern_test_typed(pattern, &match_ty, &match_val, initializer);
-                self.emit(format!(
-                    "  br i1 {}, label %{}, label %{}",
-                    ok, then_lbl, else_lbl
-                ));
-                // Emit else arm first to determine if it terminates.
-                self.emit(format!("{}:", else_lbl));
-                let else_term = else_block
-                    .as_ref()
-                    .map(|b| self.in_scope(|s| s.emit_block_stmts(b, ret_ty)))
-                    .unwrap_or(false);
-                if !else_term {
-                    if let Some((loop_start, ..)) = self.loop_labels.last().cloned() {
-                        self.emit(format!("  br label %{}", loop_start));
-                    } else {
-                        self.emit(format!("  br label %{}", merge_lbl));
-                    }
-                }
-                // Emit ok arm. Always br to merge.
-                self.emit(format!("{}:", then_lbl));
-                self.bind_pattern_typed(pattern, &match_val, &match_ty, Some(initializer));
+                let merge_lbl = self.label("letelse_ok");
+                self.emit_pattern(pattern, &val, &ty, &else_lbl);
                 self.emit(format!("  br label %{}", merge_lbl));
+                self.emit(format!("{}:", else_lbl));
+                if let Some(block) = else_block {
+                    self.in_scope(|s| s.emit_block_stmts(block, ret_ty));
+                }
+                // The type checker made sure that this place is never reached.
+                if !self.terminated() {
+                    self.emit("  unreachable".to_string());
+                }
                 self.emit(format!("{}:", merge_lbl));
+                false
+            }
+            StatementKind::Const { name, type_annotation, initializer } => {
+                self.emit_let(name, initializer, type_annotation.as_ref(), false);
                 false
             }
             StatementKind::Expression(expr) => {
                 self.emit_expr(expr);
-                false
+                self.end_if_diverged(expr_diverges(expr))
             }
             StatementKind::If {
                 condition,
@@ -157,8 +160,8 @@ impl<'a> IrBuilder<'a> {
                 else_branch,
             } => self.emit_if(condition, then_branch, else_branch.as_ref(), ret_ty),
             StatementKind::Match { expr, arms } => {
-                self.emit_match_expression(expr, arms);
-                false
+                self.emit_match(expr, arms, None);
+                self.end_if_diverged(arms_diverge(arms))
             }
             StatementKind::Loop { kind, body } => {
                 self.in_scope(|s| s.emit_loop(kind, body, ret_ty));
@@ -211,7 +214,13 @@ impl<'a> IrBuilder<'a> {
                     }
                     t
                 }
-                ElseBranchKind::If(stmt) => self.emit_stmt(stmt, ret_ty),
+                ElseBranchKind::If(stmt) => {
+                    let t = self.emit_stmt(stmt, ret_ty);
+                    if !t {
+                        self.emit(format!("  br label %{}", merge_lbl));
+                    }
+                    t
+                }
             },
         };
 

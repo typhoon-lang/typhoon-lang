@@ -171,6 +171,9 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
           echo "649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
           TLA_JAR="$RUNNER_TEMP/tla2tools.jar" python3 tests/correctness/formal/check.py
+      - name: Rules of the language
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/correctness/language/run.py
       - name: Fuzz every combination of syntax
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./target/debug/typhoon-fuzz combine | grep -v '^resolve_module'

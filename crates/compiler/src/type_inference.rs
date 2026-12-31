@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::flow::{block_diverges, expr_diverges};
 use crate::span::Span;
 use std::collections::{HashMap, HashSet};
 
@@ -19,6 +20,24 @@ pub enum TypeError {
         ty: InferType,
         span: Option<Span>,
     },
+    /// Any other broken rule, in words for the person who wrote the program.
+    Rule {
+        title: &'static str,
+        message: String,
+        span: Span,
+    },
+}
+
+fn rule<T>(title: &'static str, span: Span, message: String) -> Result<T, TypeError> {
+    Err(TypeError::Rule { title, message, span })
+}
+
+/// The name as written in the source: `P` for `main__P`.
+fn plain_name(name: &str) -> &str {
+    match name.rsplit_once("__") {
+        Some((namespace, plain)) if !namespace.is_empty() && !plain.is_empty() => plain,
+        _ => name,
+    }
 }
 
 impl TypeError {
@@ -27,6 +46,7 @@ impl TypeError {
             TypeError::UnknownIdentifier { span, .. } => *span,
             TypeError::TypeMismatch { span, .. } => *span,
             TypeError::OccursCheck { span, .. } => *span,
+            TypeError::Rule { span, .. } => Some(*span),
         }
     }
 }
@@ -97,6 +117,52 @@ fn numeric_rank(name: &str) -> Option<u8> {
     }
 }
 
+/// The smallest and largest value of an integer type.
+fn int_range(ty: &InferType) -> Option<(i64, i64)> {
+    let InferType::Con(name) = ty else { return None };
+    match name.as_str() {
+        "Int8" => Some((i8::MIN.into(), i8::MAX.into())),
+        "Int16" => Some((i16::MIN.into(), i16::MAX.into())),
+        "Int32" => Some((i32::MIN.into(), i32::MAX.into())),
+        "Int64" => Some((i64::MIN, i64::MAX)),
+        "Byte" => Some((0, 255)),
+        _ => None,
+    }
+}
+
+fn is_float(ty: &InferType) -> bool {
+    matches!(ty, InferType::Con(name) if numeric_rank(name).is_some_and(|rank| rank >= 10))
+}
+
+/// The wider of two number types. None if they are not both integers or both
+/// floats.
+fn wider(a: &InferType, b: &InferType) -> Option<InferType> {
+    let (InferType::Con(x), InferType::Con(y)) = (a, b) else { return None };
+    let (x, y) = (numeric_rank(x)?, numeric_rank(y)?);
+    ((x < 10) == (y < 10)).then(|| if x >= y { a.clone() } else { b.clone() })
+}
+
+/// The value of a number literal that takes its type from where it stands.
+fn plain_number(expr: &Expression) -> Option<&LiteralKind> {
+    match &expr.node {
+        ExpressionKind::Literal(Literal {
+            kind: kind @ (LiteralKind::Int(_, None) | LiteralKind::Float(_, None)),
+            ..
+        }) => Some(kind),
+        _ => None,
+    }
+}
+
+/// How many arrays are nested in an array literal.
+fn literal_depth(expr: &Expression) -> usize {
+    match &expr.node {
+        ExpressionKind::Literal(Literal { kind: LiteralKind::Array(items), .. }) => {
+            1 + items.first().map_or(0, literal_depth)
+        }
+        _ => 0,
+    }
+}
+
 impl Solver {
     pub fn new() -> Self {
         Self {
@@ -155,39 +221,11 @@ impl Solver {
             (InferType::Var(a), ty) | (ty, InferType::Var(a)) => self.bind_var(a, ty, span),
             (InferType::Con(a), InferType::Con(b)) if a == b => Ok(()),
             (InferType::Con(a), InferType::Con(b)) => {
-                // Implicit widening per spec: Int8 -> Int16 -> Int32 -> Int64,
-                // Float16 -> Float32 -> Float64. Wider wins, narrower stays at
-                // compile time but codegen inserts a sext/zext/fpext at the
-                // call site so the ABI matches. Cross-family (Int vs Float)
-                // and narrowing still require an explicit `as` and error here.
-                if let (Some(ar), Some(br)) = (numeric_rank(&a), numeric_rank(&b)) {
-                    let a_int = ar < 10;
-                    let b_int = br < 10;
-                    if a_int != b_int {
-                        // Different families: int <-> float always needs `as`.
-                        return Err(TypeError::TypeMismatch {
-                            expected: InferType::Con(a.clone()),
-                            actual: InferType::Con(b.clone()),
-                            context: "unification (cross-family needs `as` cast)".into(),
-                            span,
-                        });
-                    }
-                    if ar == br {
-                        // Same rank, different names: not in our hierarchy.
-                        return Err(TypeError::TypeMismatch {
-                            expected: InferType::Con(a.clone()),
-                            actual: InferType::Con(b.clone()),
-                            context: "unification".into(),
-                            span,
-                        });
-                    }
-                    // a_int == b_int && ar != br: implicit widening, accept.
-                    return Ok(());
-                }
-                // Not in any rank; treat as mismatch.
+                // Widening is allowed only for a value on its way to a place of a
+                // wider type, see TypeChecker::fits.
                 Err(TypeError::TypeMismatch {
-                    expected: InferType::Con(a.clone()),
-                    actual: InferType::Con(b.clone()),
+                    expected: InferType::Con(a),
+                    actual: InferType::Con(b),
                     context: "unification".into(),
                     span,
                 })
@@ -268,13 +306,13 @@ impl InferType {
         let ty = solver.apply(self);
         match &ty {
             InferType::Var(_) => "<unknown>".to_string(),
-            InferType::Con(name) => name.clone(),
+            InferType::Con(name) => plain_name(name).to_string(),
             InferType::App(name, args) => {
                 let names: Vec<String> = args.iter().map(|a| a.display(solver)).collect();
                 if name == "Array" {
                     return format!("[{}]", names.join(", "));
                 }
-                format!("{}<{}>", name, names.join(", "))
+                format!("{}<{}>", plain_name(name), names.join(", "))
             }
             InferType::Fn(params, ret) => {
                 let p: Vec<String> = params.iter().map(|p| p.display(solver)).collect();
@@ -292,6 +330,7 @@ pub struct TypeChecker {
     pub types: HashMap<NodeId, InferType>,
     pub specializations: HashMap<(String, Vec<InferType>), String>,
     pub current_return: Option<InferType>,
+    in_loop: bool,
 }
 
 impl TypeChecker {
@@ -303,6 +342,7 @@ impl TypeChecker {
             types: HashMap::new(),
             specializations: HashMap::new(),
             current_return: None,
+            in_loop: false,
         }
     }
 
@@ -318,22 +358,225 @@ impl TypeChecker {
         self.scopes.pop();
     }
 
+    /// The type of the block's value, which stands where `expected` is wanted.
     pub fn check_block(
         &mut self,
         block: &Block,
-        expected_return: Option<&InferType>,
+        expected: Option<&InferType>,
     ) -> Result<InferType, TypeError> {
         self.push_scope();
         for stmt in &block.statements {
-            self.check_statement(stmt, expected_return)?;
+            self.check_statement(stmt)?;
         }
-        let result = if let Some(expr) = &block.trailing_expression {
-            self.infer_expression(expr)?
-        } else {
-            InferType::Con("Unit".into())
+        let result = match &block.trailing_expression {
+            Some(expr) => self.infer(expr, expected)?,
+            // It never gets to have a value, so it fits everywhere.
+            None if block_diverges(block) => self.solver.fresh_var(),
+            None => InferType::Con("Unit".into()),
         };
         self.pop_scope();
         Ok(self.solver.apply(&result))
+    }
+
+    fn check_loop_body(&mut self, body: &Block) -> Result<(), TypeError> {
+        let outer = std::mem::replace(&mut self.in_loop, true);
+        self.check_block(body, None)?;
+        self.in_loop = outer;
+        Ok(())
+    }
+
+    // ── Values and the places they go to ──────────────────────────────────────
+
+    /// Checks that `expr` can be used where a value of type `expected` belongs.
+    fn check(&mut self, expr: &Expression, expected: &InferType) -> Result<(), TypeError> {
+        let actual = self.infer(expr, Some(expected))?;
+        self.fits(&actual, expected, expr.span)
+    }
+
+    /// Like unify, but a number may also go to a wider type of its family.
+    fn fits(&mut self, actual: &InferType, expected: &InferType, span: Span) -> Result<(), TypeError> {
+        let actual = self.solver.apply(actual);
+        let expected = self.solver.apply(expected);
+        match wider(&actual, &expected) {
+            Some(wide) if wide == expected => Ok(()),
+            Some(_) => {
+                let (from, to) = (actual.display(&self.solver), expected.display(&self.solver));
+                rule(
+                    "mismatched types",
+                    span,
+                    format!("expected `{to}`, found `{from}`, which may not fit: write `as {to}` to cut it"),
+                )
+            }
+            None => self.solver.unify(&expected, &actual, Some(span)),
+        }
+    }
+
+    /// The one type that values of type `a` and `b` can both have.
+    fn join(&mut self, a: &InferType, b: &InferType, span: Span) -> Result<InferType, TypeError> {
+        let (a, b) = (self.solver.apply(a), self.solver.apply(b));
+        if let Some(wide) = wider(&a, &b) {
+            return Ok(wide);
+        }
+        self.solver.unify(&a, &b, Some(span))?;
+        Ok(self.solver.apply(&a))
+    }
+
+    /// The type of all `arms`, whose values go where `expected` is wanted.
+    fn check_arms(
+        &mut self,
+        scrutinee: &InferType,
+        arms: &[MatchArm],
+        span: Span,
+        expected: Option<&InferType>,
+    ) -> Result<InferType, TypeError> {
+        let mut result: Option<InferType> = None;
+        for arm in arms {
+            self.push_scope();
+            self.bind_pattern(&arm.node.pattern, scrutinee)?;
+            if let Some(guard) = &arm.node.guard {
+                self.check(guard, &InferType::Con("Bool".into()))?;
+            }
+            let ty = self.infer(&arm.node.body, expected)?;
+            self.pop_scope();
+            if expr_diverges(&arm.node.body) {
+                continue;
+            }
+            result = Some(match (result, expected.map(|t| self.solver.apply(t))) {
+                (_, Some(place)) if !matches!(place, InferType::Var(_)) => {
+                    self.fits(&ty, &place, arm.node.body.span)?;
+                    place
+                }
+                (Some(so_far), _) => self.join(&so_far, &ty, arm.node.body.span)?,
+                (None, _) => ty,
+            });
+        }
+        self.check_all_covered(scrutinee, arms, span)?;
+        Ok(result.unwrap_or_else(|| self.solver.fresh_var()))
+    }
+
+    fn check_all_covered(
+        &mut self,
+        scrutinee: &InferType,
+        arms: &[MatchArm],
+        span: Span,
+    ) -> Result<(), TypeError> {
+        // A guard can be false, so its arm does not cover anything for sure.
+        let patterns: Vec<&Pattern> = arms
+            .iter()
+            .filter(|arm| arm.node.guard.is_none())
+            .map(|arm| &arm.node.pattern)
+            .collect();
+        match self.not_covered(&patterns, scrutinee) {
+            Some(missing) => rule(
+                "match leaves out a case",
+                span,
+                format!("`{missing}` is not handled: add an arm for it, or `_ =>` for all the rest"),
+            ),
+            None => Ok(()),
+        }
+    }
+
+    /// A value of type `ty` that no pattern matches, written as a pattern. A
+    /// variant holds at most one value, so looking at one level at a time is exact.
+    fn not_covered(&self, patterns: &[&Pattern], ty: &InferType) -> Option<String> {
+        let mut flat = Vec::new();
+        let mut rest = patterns.to_vec();
+        while let Some(pattern) = rest.pop() {
+            match &pattern.node {
+                PatternKind::Wildcard | PatternKind::Identifier(_) => return None,
+                PatternKind::Or(a, b) => rest.extend([&**a, &**b]),
+                other => flat.push(other),
+            }
+        }
+        let ty = self.solver.apply(ty);
+        if ty == InferType::Con("Bool".into()) {
+            return [true, false]
+                .into_iter()
+                .find(|value| {
+                    !flat.iter().any(|p| {
+                        matches!(p, PatternKind::Literal(Literal { kind: LiteralKind::Bool(b), .. }) if b == value)
+                    })
+                })
+                .map(|value| value.to_string());
+        }
+        let (InferType::Con(enum_name) | InferType::App(enum_name, _)) = &ty else {
+            return Some("_".into());
+        };
+        let mut variants: Vec<_> = self
+            .registry
+            .enum_variants
+            .iter()
+            .filter(|(_, (name, _, _))| name == enum_name)
+            .collect();
+        if variants.is_empty() {
+            return Some("_".into());
+        }
+        variants.sort_by_key(|(name, _)| name.as_str());
+        variants.into_iter().find_map(|(name, (_, _, payload))| {
+            let mut seen = false;
+            let mut inner = Vec::new();
+            for pattern in &flat {
+                if let PatternKind::EnumVariant { variant_name, payload, .. } = pattern {
+                    if variant_name.name == *name {
+                        seen = true;
+                        inner.extend(payload.as_deref());
+                    }
+                }
+            }
+            let name = plain_name(name);
+            match payload {
+                None if seen => None,
+                None => Some(name.to_string()),
+                Some(_) if !seen => Some(format!("{name}(_)")),
+                Some(payload) => {
+                    let payload = self.enum_payload(&ty, payload);
+                    self.not_covered(&inner, &payload).map(|missing| format!("{name}({missing})"))
+                }
+            }
+        })
+    }
+
+    /// The type a variant holds, for this use of a generic enum.
+    fn enum_payload(&self, enum_ty: &InferType, payload: &InferType) -> InferType {
+        match enum_ty {
+            InferType::App(name, args) => {
+                Self::substitute_ty(payload, &self.build_enum_var_mapping(name, args))
+            }
+            _ => payload.clone(),
+        }
+    }
+
+    fn check_fields(
+        &mut self,
+        struct_name: &str,
+        given: &[(Identifier, Expression)],
+    ) -> Result<(), TypeError> {
+        for (i, (field, value)) in given.iter().enumerate() {
+            if given[..i].iter().any(|(other, _)| other.name == field.name) {
+                return rule("field given twice", field.span, format!("`{}` already has a value", field.name));
+            }
+            let ty = self.field_type(struct_name, field)?;
+            self.check(value, &ty)?;
+        }
+        Ok(())
+    }
+
+    fn field_type(&self, struct_name: &str, field: &Identifier) -> Result<InferType, TypeError> {
+        let fields = self.registry.struct_fields.get(struct_name);
+        if let Some(ty) = fields.and_then(|fields| fields.get(&field.name)) {
+            return Ok(ty.clone());
+        }
+        let mut names: Vec<&str> = fields.iter().flat_map(|f| f.keys()).map(String::as_str).collect();
+        names.sort_unstable();
+        let has = match names.as_slice() {
+            [] => "it has no fields".to_string(),
+            _ => format!("it has `{}`", names.join("`, `")),
+        };
+        rule(
+            "no such field",
+            field.span,
+            format!("`{}` has no field `{}`: {has}", plain_name(struct_name), field.name),
+        )
     }
 
     pub fn reset(&mut self) {
@@ -458,17 +701,35 @@ impl TypeChecker {
         self.set_global(name.name.clone(), scheme);
 
         match &decl.node {
-            DeclarationKind::Function { params, body, .. } => {
+            DeclarationKind::Function { generics, params, body, .. } => {
+                if let Some(generic) = generics.first() {
+                    return rule(
+                        "generic function",
+                        generic.span,
+                        format!(
+                            "generic functions do not work yet: write `{}` for one type",
+                            plain_name(&name.name)
+                        ),
+                    );
+                }
                 self.current_return = Some(ret_ty.clone());
                 self.push_scope();
                 for (param, ty) in params.iter().zip(param_tys.iter()) {
                     self.insert_local(param.name.name.clone(), Scheme::mono(ty.clone()));
                 }
-                let body_ty = self.check_block(body, Some(&ret_ty))?;
+                self.check_block(body, None)?;
                 self.pop_scope();
                 self.current_return = None;
-                if body.trailing_expression.is_some() {
-                    self.solver.unify(&body_ty, &ret_ty, Some(body.span))?;
+                if ret_ty != InferType::Con("Unit".into()) && !block_diverges(body) {
+                    return rule(
+                        "missing return",
+                        name.span,
+                        format!(
+                            "`{}` must return a value of type `{}`, but can reach its end without one",
+                            plain_name(&name.name),
+                            ret_ty.display(&self.solver)
+                        ),
+                    );
                 }
             }
             _ => unreachable!(),
@@ -646,7 +907,10 @@ impl TypeChecker {
                                 },
                             );
                         } else {
-                            self.set_global(variant_name.clone(), Scheme::mono(enum_ty.clone()));
+                            self.set_global(
+                                variant_name.clone(),
+                                Scheme { vars: ordered_vars.clone(), ty: enum_ty.clone() },
+                            );
                         }
                     }
                 }
@@ -747,10 +1011,6 @@ impl TypeChecker {
         None
     }
 
-    fn try_inner_func(&self, ty: String) -> bool {
-        ["break", "continue"].contains(&ty.as_str())
-    }
-
     fn try_inner_type(&self, ty: &InferType) -> Option<InferType> {
         match self.solver.apply(ty) {
             InferType::App(ref name, _) => self
@@ -800,74 +1060,202 @@ impl TypeChecker {
                 Ok(())
             }
             PatternKind::Literal(lit) => {
-                let ty = self.literal_type(lit, pattern.span)?;
-                self.solver.unify(&ty, expected, Some(pattern.span))
-            }
-            PatternKind::Tuple(parts) | PatternKind::Array(parts) => {
-                let elem = self
-                    .array_elem_type(expected)
-                    .unwrap_or_else(|| self.solver.fresh_var());
-                for part in parts {
-                    self.bind_pattern(part, &elem)?;
-                }
-                Ok(())
-            }
-            PatternKind::Struct { fields, .. } => {
-                for (_, pat) in fields {
-                    self.bind_pattern(pat, expected)?;
-                }
-                Ok(())
+                let ty = self.literal_type(lit, Some(expected))?;
+                self.solver.unify(expected, &ty, Some(pattern.span))
             }
             PatternKind::Or(left, right) => {
+                let names = |pattern: &Pattern| {
+                    let mut binders = HashMap::new();
+                    pattern.collect_binders(&mut binders);
+                    binders.into_keys().collect::<HashSet<_>>()
+                };
+                let (on_left, on_right) = (names(left), names(right));
+                if let Some(name) = on_left.symmetric_difference(&on_right).next() {
+                    return rule(
+                        "name bound on one side only",
+                        pattern.span,
+                        format!("`{name}` must be in both patterns of `|`, or it has no value"),
+                    );
+                }
                 self.bind_pattern(left, expected)?;
-                self.bind_pattern(right, expected)
+                let left_types: Vec<_> = on_left.iter().filter_map(|n| self.lookup(n).cloned()).collect();
+                self.bind_pattern(right, expected)?;
+                for (name, left_ty) in on_left.iter().zip(left_types) {
+                    if let Some(right_ty) = self.lookup(name).cloned() {
+                        self.solver.unify(&left_ty.ty, &right_ty.ty, Some(pattern.span))?;
+                    }
+                }
+                Ok(())
             }
             PatternKind::Guard { pattern, guard } => {
                 self.bind_pattern(pattern, expected)?;
-                let guard_ty = self.infer_expression(guard)?;
-                self.solver
-                    .unify(&guard_ty, &InferType::Con("Bool".into()), Some(guard.span))
+                self.check(guard, &InferType::Con("Bool".into()))
             }
-            PatternKind::EnumVariant {
-                variant_name,
-                payload: Some(payload),
-                ..
-            } => {
-                if let Some(inner) = self.enum_variant_payload(expected, &variant_name.name) {
-                    self.bind_pattern(payload, &inner)
+            PatternKind::EnumVariant { variant_name, payload, .. } => {
+                let name = &variant_name.name;
+                let Some((enum_name, vars, holds)) = self.registry.enum_variants.get(name).cloned() else {
+                    return rule(
+                        "unknown variant",
+                        variant_name.span,
+                        format!(
+                            "no enum here has a variant `{0}`; to use one from elsewhere, import it: `use path::{0};`",
+                            plain_name(name)
+                        ),
+                    );
+                };
+                let args: Vec<_> = vars.iter().map(|_| self.solver.fresh_var()).collect();
+                let enum_ty = if args.is_empty() {
+                    InferType::Con(enum_name)
                 } else {
-                    self.bind_pattern(payload, expected)
+                    InferType::App(enum_name, args)
+                };
+                let shown = plain_name(name);
+                if self.solver.unify(expected, &enum_ty, Some(pattern.span)).is_err() {
+                    let (InferType::Con(owner) | InferType::App(owner, _)) = &enum_ty else { unreachable!() };
+                    return rule(
+                        "variant of another type",
+                        pattern.span,
+                        format!(
+                            "`{shown}` belongs to `{}`, but this value is `{}`",
+                            plain_name(owner),
+                            self.solver.apply(expected).display(&self.solver)
+                        ),
+                    );
+                }
+                match (payload, holds) {
+                    (Some(inner), Some(holds)) => {
+                        let holds = self.enum_payload(&enum_ty, &holds);
+                        self.bind_pattern(inner, &holds)
+                    }
+                    (None, None) => Ok(()),
+                    (Some(inner), None) => rule(
+                        "variant without a value",
+                        inner.span,
+                        format!("`{shown}` holds no value: write only `{shown}`"),
+                    ),
+                    (None, Some(_)) => rule(
+                        "variant with a value",
+                        pattern.span,
+                        format!("`{shown}` holds a value: write `{shown}(_)` to ignore it"),
+                    ),
                 }
             }
-            PatternKind::EnumVariant { payload: None, .. } => Ok(()),
+            PatternKind::Tuple(_) | PatternKind::Array(_) | PatternKind::Struct { .. } => rule(
+                "unsupported pattern",
+                pattern.span,
+                "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`".into(),
+            ),
         }
     }
 
-    fn literal_type(&mut self, lit: &Literal, _span: Span) -> Result<InferType, TypeError> {
-        match &lit.kind {
-            LiteralKind::Int(_, suffix) => Ok(match suffix.as_deref() {
-                Some("i8") => InferType::Con("Int8".into()),
-                Some("i16") => InferType::Con("Int16".into()),
-                Some("i32") => InferType::Con("Int32".into()),
-                Some("i64") => InferType::Con("Int64".into()),
-                Some("u8") => InferType::Con("Byte".into()),
-                _ => InferType::Con("Int32".into()),
-            }),
-            LiteralKind::Float(_, suffix) => Ok(match suffix.as_deref() {
+    /// The type of a literal. A number without a suffix takes the type of the
+    /// place it stands in, if that is a number type of the same family.
+    fn literal_type(
+        &mut self,
+        lit: &Literal,
+        expected: Option<&InferType>,
+    ) -> Result<InferType, TypeError> {
+        let expected = expected.map(|t| self.solver.apply(t));
+        let ty = match &lit.kind {
+            LiteralKind::Int(value, suffix) => {
+                let ty = match suffix.as_deref() {
+                    Some("i8") => InferType::Con("Int8".into()),
+                    Some("i16") => InferType::Con("Int16".into()),
+                    Some("i32") => InferType::Con("Int32".into()),
+                    Some("i64") => InferType::Con("Int64".into()),
+                    Some("u8") => InferType::Con("Byte".into()),
+                    _ => expected
+                        .filter(|t| int_range(t).is_some())
+                        .unwrap_or_else(|| InferType::Con("Int32".into())),
+                };
+                let (min, max) = int_range(&ty).unwrap();
+                if !(min..=max).contains(value) {
+                    return rule(
+                        "number out of range",
+                        lit.span,
+                        format!("`{value}` does not fit in `{}` ({min} to {max})", ty.display(&self.solver)),
+                    );
+                }
+                ty
+            }
+            LiteralKind::Float(_, suffix) => match suffix.as_deref() {
                 Some("f16") => InferType::Con("Float16".into()),
                 Some("f32") => InferType::Con("Float32".into()),
                 Some("f64") => InferType::Con("Float64".into()),
-                _ => InferType::Con("Float32".into()),
-            }),
-            LiteralKind::Bool(_) => Ok(InferType::Con("Bool".into())),
-            LiteralKind::Str(_) => Ok(InferType::Con("Str".into())),
-            LiteralKind::Array(elements) => {
-                let elem = self.solver.fresh_var();
-                for item in elements {
-                    let item_ty = self.infer_expression(item)?;
-                    self.solver.unify(&item_ty, &elem, Some(item.span))?;
+                _ => expected.filter(is_float).unwrap_or_else(|| InferType::Con("Float32".into())),
+            },
+            LiteralKind::Bool(_) => InferType::Con("Bool".into()),
+            LiteralKind::Str(_) => InferType::Con("Str".into()),
+            LiteralKind::Array(items) => {
+                let wanted = expected
+                    .and_then(|t| self.array_elem_type(&t))
+                    .filter(|t| !matches!(t, InferType::Var(_)));
+                let mut elem = wanted.clone().unwrap_or_else(|| self.solver.fresh_var());
+                for item in items {
+                    if wanted.is_some() {
+                        self.check(item, &elem)?;
+                    } else {
+                        let ty = self.infer(item, None)?;
+                        elem = self.join(&elem, &ty, item.span)?;
+                    }
                 }
-                Ok(InferType::App("Array".into(), vec![elem]))
+                InferType::App("Array".into(), vec![elem])
+            }
+        };
+        Ok(ty)
+    }
+
+    /// Both operands of an arithmetic operator or a comparison. A plain number
+    /// next to a typed one gets its type: `b + 1` is an Int8 if `b` is.
+    fn infer_operands(
+        &mut self,
+        op: &Operator,
+        left: &Expression,
+        right: &Expression,
+        expected: Option<&InferType>,
+    ) -> Result<(InferType, InferType), TypeError> {
+        let near = |other: &InferType, number: &LiteralKind| match number {
+            LiteralKind::Int(value, _) => {
+                int_range(other).is_some_and(|(min, max)| (min..=max).contains(value))
+            }
+            _ => is_float(other),
+        };
+        let shift = matches!(op, Operator::Shl | Operator::Shr);
+        Ok(match (plain_number(left), plain_number(right)) {
+            (Some(number), None) if !shift => {
+                let right_ty = self.infer(right, expected)?;
+                let place = Some(&right_ty).filter(|t| near(t, number));
+                (self.infer(left, place)?, right_ty)
+            }
+            (None, Some(number)) => {
+                let left_ty = self.infer(left, expected)?;
+                let elem = self.array_elem_type(&left_ty);
+                let place = Some(elem.as_ref().unwrap_or(&left_ty)).filter(|t| near(t, number));
+                let right_ty = self.infer(right, place)?;
+                (left_ty, right_ty)
+            }
+            _ => {
+                let left_ty = self.infer(left, expected)?;
+                let right_ty = match self.array_elem_type(&left_ty) {
+                    Some(_) if literal_depth(right) >= left_ty.array_depth() => {
+                        self.infer(right, Some(&left_ty))?
+                    }
+                    Some(elem) => self.infer(right, Some(&elem))?,
+                    None => self.infer(right, expected)?,
+                };
+                (left_ty, right_ty)
+            }
+        })
+    }
+
+    /// `ty` as a number type; anything that is not one is an error.
+    fn number_type(&mut self, ty: &InferType, span: Span) -> Result<InferType, TypeError> {
+        match self.solver.apply(ty) {
+            InferType::Con(name) if numeric_rank(&name).is_some() => Ok(InferType::Con(name)),
+            other => {
+                let int = InferType::Con("Int32".into());
+                self.solver.unify(&int, &other, Some(span))?;
+                Ok(int)
             }
         }
     }
@@ -878,33 +1266,26 @@ impl TypeChecker {
         left: &Expression,
         right: &Expression,
         span: Span,
+        expected: Option<&InferType>,
     ) -> Result<InferType, TypeError> {
-        let left_ty = self.infer_expression(left)?;
-        let right_ty = self.infer_expression(right)?;
+        let bool_ty = InferType::Con("Bool".into());
         match op {
-            // `xs + ys` joins two arrays, `xs + z` appends one element.
-            Operator::Add if self.array_elem_type(&left_ty).is_some() => {
-                let elem = self.array_elem_type(&left_ty).unwrap();
-                let joins = self.solver.apply(&right_ty).array_depth()
-                    >= self.solver.apply(&left_ty).array_depth();
-                let added = match self.array_elem_type(&right_ty) {
-                    Some(right_elem) if joins => right_elem,
-                    _ => right_ty,
-                };
-                self.solver.unify(&elem, &added, Some(right.span))?;
-                Ok(InferType::App("Array".into(), vec![elem]))
-            }
             // Reading `xs[i]` gives an Option, but it is assigned a plain element.
             Operator::Assign if matches!(left.node, ExpressionKind::IndexAccess { .. }) => {
-                if let InferType::App(name, args) = self.solver.apply(&left_ty) {
-                    if name == "Option" && args.len() == 1 {
-                        self.solver.unify(&args[0], &right_ty, Some(right.span))?;
+                let left_ty = self.infer(left, None)?;
+                match self.solver.apply(&left_ty) {
+                    InferType::App(name, args) if name == "Option" && args.len() == 1 => {
+                        self.check(right, &args[0])?;
+                    }
+                    _ => {
+                        self.infer(right, None)?;
                     }
                 }
                 Ok(InferType::Con("Unit".into()))
             }
             Operator::Assign => {
-                self.solver.unify(&left_ty, &right_ty, Some(span))?;
+                let left_ty = self.infer(left, None)?;
+                self.check(right, &left_ty)?;
                 Ok(left_ty)
             }
             Operator::Add
@@ -917,43 +1298,37 @@ impl TypeChecker {
             | Operator::BitAnd
             | Operator::BitOr
             | Operator::BitXor => {
-                let result_ty = match (&left_ty, &right_ty) {
-                    (InferType::Con(l), InferType::Con(r)) => {
-                        match (numeric_rank(l), numeric_rank(r)) {
-                            (Some(lr), Some(rr)) if (lr < 10) == (rr < 10) => {
-                                if lr >= rr {
-                                    left_ty.clone()
-                                } else {
-                                    right_ty.clone()
-                                }
-                            }
-                            _ => {
-                                self.solver.unify(
-                                    &left_ty,
-                                    &InferType::Con("Int32".into()),
-                                    Some(span),
-                                )?;
-                                self.solver.unify(
-                                    &right_ty,
-                                    &InferType::Con("Int32".into()),
-                                    Some(span),
-                                )?;
-                                InferType::Con("Int32".into())
-                            }
-                        }
+                let (left_ty, right_ty) = self.infer_operands(op, left, right, expected)?;
+                if let Some(elem) = self.array_elem_type(&left_ty).filter(|_| *op == Operator::Add) {
+                    // `xs + ys` joins two arrays, `xs + z` appends one element.
+                    if right_ty.array_depth() >= left_ty.array_depth() {
+                        self.solver.unify(&left_ty, &right_ty, Some(right.span))?;
+                    } else {
+                        self.fits(&right_ty, &elem, right.span)?;
                     }
-                    _ => {
-                        self.solver
-                            .unify(&left_ty, &InferType::Con("Int32".into()), Some(span))?;
-                        self.solver.unify(
-                            &right_ty,
-                            &InferType::Con("Int32".into()),
-                            Some(span),
-                        )?;
-                        InferType::Con("Int32".into())
+                    return Ok(left_ty);
+                }
+                let left_ty = self.number_type(&left_ty, left.span)?;
+                let right_ty = self.number_type(&right_ty, right.span)?;
+                let result = match wider(&left_ty, &right_ty) {
+                    Some(wide) => wide,
+                    None => {
+                        self.solver.unify(&left_ty, &right_ty, Some(right.span))?;
+                        left_ty
                     }
                 };
-                Ok(result_ty)
+                let whole_only = !matches!(
+                    op,
+                    Operator::Add | Operator::Sub | Operator::Mul | Operator::Div | Operator::Mod
+                );
+                if whole_only && is_float(&result) {
+                    return rule(
+                        "bits of a decimal number",
+                        span,
+                        format!("this operator needs integers, not `{}`", result.display(&self.solver)),
+                    );
+                }
+                Ok(result)
             }
             Operator::Eq
             | Operator::Ne
@@ -961,19 +1336,38 @@ impl TypeChecker {
             | Operator::Gt
             | Operator::Le
             | Operator::Ge => {
-                let _ = self.solver.apply(&left_ty);
-                let _ = self.solver.apply(&right_ty);
-                self.solver.unify(&left_ty, &right_ty, Some(span))?;
-                Ok(InferType::Con("Bool".into()))
+                let (left_ty, right_ty) = self.infer_operands(op, left, right, None)?;
+                let ty = self.join(&left_ty, &right_ty, span)?;
+                let ordered = matches!(&ty, InferType::Con(name)
+                    if numeric_rank(name).is_some() || matches!(name.as_str(), "Byte" | "Char"));
+                let equal_only = matches!(op, Operator::Eq | Operator::Ne);
+                let equatable = ordered
+                    || matches!(&ty, InferType::Var(_))
+                    || matches!(&ty, InferType::Con(name) if matches!(name.as_str(), "Bool" | "Str"));
+                if !(ordered || equal_only && equatable) {
+                    let what = if equal_only {
+                        "`==` and `!=` compare numbers, Bool and Str"
+                    } else {
+                        "this operator compares numbers"
+                    };
+                    return rule(
+                        "values that cannot be compared",
+                        span,
+                        format!("{what}, not `{}`", ty.display(&self.solver)),
+                    );
+                }
+                Ok(bool_ty)
             }
             Operator::And | Operator::Or => {
-                self.solver
-                    .unify(&left_ty, &InferType::Con("Bool".into()), Some(span))?;
-                self.solver
-                    .unify(&right_ty, &InferType::Con("Bool".into()), Some(span))?;
-                Ok(InferType::Con("Bool".into()))
+                self.check(left, &bool_ty)?;
+                self.check(right, &bool_ty)?;
+                Ok(bool_ty)
             }
-            _ => Ok(self.solver.fresh_var()),
+            _ => {
+                self.infer(left, None)?;
+                self.infer(right, None)?;
+                Ok(self.solver.fresh_var())
+            }
         }
     }
 
@@ -1007,18 +1401,6 @@ impl TypeChecker {
                 Box::new(self.instantiate_ty(ret, mapping)),
             ),
         }
-    }
-
-    fn enum_variant_payload(&self, scrutinee: &InferType, variant: &str) -> Option<InferType> {
-        let (enum_name, _, stored_payload) = self.registry.enum_variants.get(variant)?;
-        let stored_payload = stored_payload.as_ref()?;
-        if let InferType::App(sname, sargs) = self.solver.apply(scrutinee) {
-            if &sname == enum_name {
-                let mapping = self.build_enum_var_mapping(&sname, &sargs);
-                return Some(Self::substitute_ty(stored_payload, &mapping));
-            }
-        }
-        Some(stored_payload.clone())
     }
 
     fn build_enum_var_mapping(
@@ -1060,148 +1442,147 @@ impl TypeChecker {
         }
     }
 
-    fn check_statement(
+    /// The type of a variable: the annotated one, or else the initializer's.
+    fn check_initializer(
         &mut self,
-        stmt: &Statement,
-        expected_return: Option<&InferType>,
-    ) -> Result<(), TypeError> {
+        annotation: Option<&Type>,
+        initializer: &Expression,
+    ) -> Result<InferType, TypeError> {
+        match annotation {
+            Some(annotation) => {
+                let annotated = self.lower_type(annotation, &HashMap::new())?;
+                self.check(initializer, &annotated)?;
+                Ok(annotated)
+            }
+            None => self.infer(initializer, None),
+        }
+    }
+
+    fn check_statement(&mut self, stmt: &Statement) -> Result<(), TypeError> {
+        let bool_ty = InferType::Con("Bool".into());
         match &stmt.node {
             StatementKind::LetBinding {
                 pattern,
                 type_annotation,
                 initializer,
                 else_block,
-                mutable,
+                ..
             } => {
-                let init_ty = self.infer_expression(initializer)?;
-                let ty = if let Some(annotation) = type_annotation {
-                    let annotated = self.lower_type(annotation, &HashMap::new())?;
-                    self.solver
-                        .unify(&init_ty, &annotated, Some(initializer.span))?;
-                    annotated
-                } else {
-                    init_ty
-                };
-                if let Some(id) = pattern.get_identifier() {
-                    let scheme = if *mutable {
-                        Scheme::mono(self.solver.apply(&ty))
-                    } else {
-                        self.generalize(&ty, None)
-                    };
-                    self.insert_local(id.name.clone(), scheme);
-                } else {
-                    self.bind_pattern(pattern, &ty)?;
+                let ty = self.check_initializer(type_annotation.as_ref(), initializer)?;
+                if let Some(block) = else_block {
+                    self.check_block(block, None)?;
+                    if !block_diverges(block) {
+                        return rule(
+                            "`else` must leave",
+                            block.span,
+                            "after this block the names in the pattern have no value: end it with `return`, `break` or `continue`".into(),
+                        );
+                    }
                 }
-                if let Some(else_blk) = else_block {
-                    self.check_block(else_blk, expected_return)?;
+                self.bind_pattern(pattern, &ty)?;
+                if else_block.is_none() {
+                    if let Some(missing) = self.not_covered(&[pattern], &ty) {
+                        return rule(
+                            "pattern may not match",
+                            pattern.span,
+                            format!("`{missing}` is not handled: add `else {{ ... }}` after the value"),
+                        );
+                    }
                 }
             }
             StatementKind::Expression(expr) => {
-                self.infer_expression(expr)?;
+                self.infer(expr, None)?;
             }
             StatementKind::Const {
                 name,
                 type_annotation,
                 initializer,
             } => {
-                let init_ty = self.infer_expression(initializer)?;
-                let ty = if let Some(annotation) = type_annotation {
-                    let annotated = self.lower_type(annotation, &HashMap::new())?;
-                    self.solver
-                        .unify(&init_ty, &annotated, Some(initializer.span))?;
-                    annotated
-                } else {
-                    init_ty
-                };
+                let ty = self.check_initializer(type_annotation.as_ref(), initializer)?;
                 self.insert_local(name.name.clone(), Scheme::mono(self.solver.apply(&ty)));
             }
-            StatementKind::Return(Some(expr)) => {
-                let ty = self.infer_expression(expr)?;
-                let expected = expected_return
-                    .cloned()
-                    .or_else(|| self.current_return.clone());
-                if let Some(expected) = expected {
-                    self.solver.unify(&ty, &expected, Some(expr.span))?;
-                }
-            }
-            StatementKind::Return(None) => {
-                let expected = expected_return
-                    .cloned()
-                    .or_else(|| self.current_return.clone());
-                if let Some(expected) = expected {
-                    self.solver.unify(
-                        &InferType::Con("Unit".into()),
-                        &expected,
-                        Some(stmt.span),
-                    )?;
+            StatementKind::Return(value) => {
+                let expected = self
+                    .current_return
+                    .clone()
+                    .unwrap_or_else(|| InferType::Con("Unit".into()));
+                match value {
+                    Some(expr) => self.check(expr, &expected)?,
+                    None => {
+                        self.solver.unify(&expected, &InferType::Con("Unit".into()), Some(stmt.span))?
+                    }
                 }
             }
             StatementKind::Conc { body } => {
-                self.check_block(body, expected_return)?;
+                // `return` ends the task, and a loop outside is not the task's.
+                let ret = self.current_return.replace(InferType::Con("Unit".into()));
+                let in_loop = std::mem::replace(&mut self.in_loop, false);
+                self.check_block(body, None)?;
+                self.in_loop = in_loop;
+                self.current_return = ret;
             }
             StatementKind::If {
                 condition,
                 then_branch,
                 else_branch,
             } => {
-                let cond = self.infer_expression(condition)?;
-                self.solver
-                    .unify(&cond, &InferType::Con("Bool".into()), Some(condition.span))?;
-                self.check_block(then_branch, expected_return)?;
-                if let Some(else_branch) = else_branch {
-                    match &else_branch.node {
-                        ElseBranchKind::Block(block) => {
-                            self.check_block(block, expected_return)?;
-                        }
-                        ElseBranchKind::If(stmt) => {
-                            self.check_statement(stmt, expected_return)?;
-                        }
+                self.check(condition, &bool_ty)?;
+                self.check_block(then_branch, None)?;
+                match else_branch.as_ref().map(|e| &e.node) {
+                    Some(ElseBranchKind::Block(block)) => {
+                        self.check_block(block, None)?;
                     }
+                    Some(ElseBranchKind::If(stmt)) => self.check_statement(stmt)?,
+                    None => {}
                 }
             }
             StatementKind::Match { expr, arms } => {
-                let scrutinee = self.infer_expression(expr)?;
+                let scrutinee = self.infer(expr, None)?;
                 for arm in arms {
                     self.push_scope();
                     self.bind_pattern(&arm.node.pattern, &scrutinee)?;
                     if let Some(guard) = &arm.node.guard {
-                        let guard_ty = self.infer_expression(guard)?;
-                        self.solver.unify(
-                            &guard_ty,
-                            &InferType::Con("Bool".into()),
-                            Some(guard.span),
-                        )?;
+                        self.check(guard, &bool_ty)?;
                     }
-                    self.infer_expression(&arm.node.body)?; // ← just infer, don't constrain to Unit
+                    self.infer(&arm.node.body, None)?;
                     self.pop_scope();
                 }
+                self.check_all_covered(&scrutinee, arms, expr.span)?;
             }
             StatementKind::Loop { kind, body } => match &kind.node {
                 LoopKindKind::For {
                     pattern, iterator, ..
                 } => {
-                    let iter_ty = self.infer_expression(iterator)?;
-                    let elem_ty = self
-                        .array_elem_type(&iter_ty)
-                        .unwrap_or_else(|| self.solver.fresh_var());
+                    let iter_ty = self.infer(iterator, None)?;
+                    let elem = self.solver.fresh_var();
+                    let array = InferType::App("Array".into(), vec![elem.clone()]);
+                    self.solver.unify(&array, &iter_ty, Some(iterator.span))?;
                     self.push_scope();
-                    self.bind_pattern(pattern, &elem_ty)?;
-                    self.check_block(body, expected_return)?;
+                    self.bind_pattern(pattern, &elem)?;
+                    if let Some(missing) = self.not_covered(&[pattern], &elem) {
+                        return rule(
+                            "pattern may not match",
+                            pattern.span,
+                            format!("`{missing}` is not handled: use a name here and a `match` inside the loop"),
+                        );
+                    }
+                    self.check_loop_body(body)?;
                     self.pop_scope();
                 }
                 LoopKindKind::While { condition, .. } => {
-                    let cond = self.infer_expression(condition)?;
-                    self.solver.unify(
-                        &cond,
-                        &InferType::Con("Bool".into()),
-                        Some(condition.span),
-                    )?;
-                    self.check_block(body, expected_return)?;
+                    self.check(condition, &bool_ty)?;
+                    self.check_loop_body(body)?;
                 }
-                LoopKindKind::Block(block) => {
-                    self.check_block(block, expected_return)?;
-                }
+                LoopKindKind::Block(block) => self.check_loop_body(block)?,
             },
+            StatementKind::Break | StatementKind::Continue if !self.in_loop => {
+                let word = if matches!(stmt.node, StatementKind::Break) { "break" } else { "continue" };
+                return rule(
+                    "not in a loop",
+                    stmt.span,
+                    format!("`{word}` needs a `for` or `while` around it, in the same task"),
+                );
+            }
             StatementKind::Break
             | StatementKind::Continue
             | StatementKind::Empty
@@ -1212,47 +1593,50 @@ impl TypeChecker {
 
     /// Codegen reads `types`, so every expression must be recorded, including
     /// the ones `infer_expression_kind` returns early for (method calls).
-    fn infer_expression(&mut self, expr: &Expression) -> Result<InferType, TypeError> {
-        let ty = self.infer_expression_kind(expr)?;
+    /// `expected` is the type of the place the value goes to, if it is known.
+    fn infer(
+        &mut self,
+        expr: &Expression,
+        expected: Option<&InferType>,
+    ) -> Result<InferType, TypeError> {
+        let ty = self.infer_expression_kind(expr, expected)?;
         let applied = self.solver.apply(&ty);
         self.types.insert(expr.id, applied.clone());
         Ok(applied)
     }
 
-    fn infer_expression_kind(&mut self, expr: &Expression) -> Result<InferType, TypeError> {
+    fn infer_expression_kind(
+        &mut self,
+        expr: &Expression,
+        expected: Option<&InferType>,
+    ) -> Result<InferType, TypeError> {
         let ty = match &expr.node {
-            ExpressionKind::Literal(lit) => self.literal_type(lit, expr.span)?,
+            ExpressionKind::Literal(lit) => self.literal_type(lit, expected)?,
             ExpressionKind::Identifier(id) => {
-                if id.name.as_str() == "chan" && self.lookup(&id.name).is_none() {
-                    let ty = InferType::App("Chan".into(), vec![self.solver.fresh_var()]);
-                    self.debug_type_event(
-                        &format!("builtin identifier `{}`", id.name),
-                        expr.span,
-                        &ty,
+                let ty = self.variable_type(id)?;
+                if let InferType::Fn(..) = ty {
+                    return rule(
+                        "function used as a value",
+                        id.span,
+                        format!("`{0}` can only be called: write `{0}(...)`", plain_name(&id.name)),
                     );
-                    return Ok(ty);
                 }
-                if self.try_inner_func(id.name.clone()) {
-                    return Ok(InferType::Con("Unit".into()));
-                }
-                let ty = self
-                    .lookup(&id.name)
-                    .cloned()
-                    .ok_or_else(|| TypeError::UnknownIdentifier {
-                        name: id.name.clone(),
-                        span: Some(id.span),
-                    })
-                    .map(|s| self.instantiate(&s))?;
-                self.debug_type_event(&format!("identifier `{}`", id.name), expr.span, &ty);
-                return Ok(ty);
+                ty
             }
             ExpressionKind::Cast {
                 expr: inner,
                 target_type,
             } => {
-                let src_raw = self.infer_expression(inner)?;
-                let src_ty = self.solver.apply(&src_raw);
                 let dst_ty = self.lower_type(target_type, &HashMap::new())?;
+                // `300 as Int8` cuts an Int32, but `5000000000 as Int64` is exact.
+                let place = match plain_number(inner) {
+                    Some(LiteralKind::Int(value, _)) => {
+                        int_range(&dst_ty).is_some_and(|(min, max)| (min..=max).contains(value))
+                    }
+                    Some(_) => is_float(&dst_ty),
+                    None => false,
+                };
+                let src_ty = self.infer(inner, Some(&dst_ty).filter(|_| place))?;
                 if expr.node.chan_constructor_type().is_some() {
                     self.solver.unify(&src_ty, &dst_ty, Some(expr.span))?;
                     return Ok(dst_ty);
@@ -1287,44 +1671,19 @@ impl TypeChecker {
                 }
                 dst_ty
             }
-            ExpressionKind::UnaryOp { op, expr: inner } => {
-                let ty = self.infer_expression(inner)?;
-                match op {
-                    Operator::Sub => match self.solver.apply(&ty) {
-                        InferType::Con(name) if numeric_rank(&name).is_some() => {
-                            InferType::Con(name)
-                        }
-                        _ => {
-                            self.solver.unify(
-                                &ty,
-                                &InferType::Con("Int32".into()),
-                                Some(inner.span),
-                            )?;
-                            InferType::Con("Int32".into())
-                        }
-                    },
-                    Operator::Not => {
-                        self.solver
-                            .unify(&ty, &InferType::Con("Bool".into()), Some(inner.span))?;
-                        InferType::Con("Bool".into())
-                    }
-                    _ => ty,
-                }
+            ExpressionKind::UnaryOp { op: Operator::Not, expr: inner } => {
+                let bool_ty = InferType::Con("Bool".into());
+                self.check(inner, &bool_ty)?;
+                bool_ty
+            }
+            ExpressionKind::UnaryOp { expr: inner, .. } => {
+                let ty = self.infer(inner, expected)?;
+                self.number_type(&ty, inner.span)?
             }
             ExpressionKind::BinaryOp { op, left, right } => {
-                self.infer_binary(op, left, right, expr.span)?
+                self.infer_binary(op, left, right, expr.span, expected)?
             }
             ExpressionKind::Call { func, args } => {
-                // Handle builtins that are variadic/untyped at call site
-                if let ExpressionKind::Identifier(id) = &func.node {
-                    if id.name == "chan" {
-                        return Ok(InferType::App(
-                            "Ref".into(),
-                            vec![InferType::App("Chan".into(), vec![self.solver.fresh_var()])],
-                        ));
-                    }
-                }
-                // Handle builtins that are variadic/untyped at call site
                 if let ExpressionKind::Identifier(id) = &func.node {
                     if id.name == "chan" {
                         return Ok(InferType::App(
@@ -1335,202 +1694,109 @@ impl TypeChecker {
                     if args.is_empty() && self.registry.struct_fields.contains_key(&id.name) {
                         return Ok(InferType::Con(id.name.clone()));
                     }
-                    if self.try_inner_func(id.name.clone()) {
-                        for arg in args {
-                            self.infer_expression(arg)?;
-                        } // still typecheck args
-                        return Ok(InferType::Con("Unit".into()));
-                    }
                 }
-
-                // ── Method call: base.method(args) ──────────────────────────────
                 if let ExpressionKind::FieldAccess { base, field } = &func.node {
-                    let base_ty = self.infer_expression(base)?;
-                    let mut arg_tys = Vec::new();
-                    for arg in args {
-                        arg_tys.push(self.infer_expression(arg)?);
-                    }
-
-                    let inner_ty = match self.solver.apply(&base_ty) {
-                        InferType::App(ref name, ref a) if name == "Ref" && a.len() == 1 => {
-                            self.solver.apply(&a[0])
-                        }
-                        other => other,
-                    };
-
-                    return Ok(match inner_ty {
-                        InferType::App(name, mut ty_args) => {
-                            if name == "Array" && field.name == "len" && arg_tys.is_empty() {
-                                InferType::Con("Int32".into())
-                            } else if name == "Chan" && ty_args.len() == 1 {
-                                let elem = ty_args.remove(0);
-                                match field.name.as_str() {
-                                    "send" => {
-                                        if let Some(first) = arg_tys.first().cloned() {
-                                            self.solver.unify(&first, &elem, Some(expr.span))?;
-                                        }
-                                        InferType::Con("Unit".into())
-                                    }
-                                    "consume" => {
-                                        if let Some(first) = arg_tys.first().cloned() {
-                                            let unwrapped = match self.solver.apply(&first) {
-                                                InferType::App(n, a)
-                                                    if n == "Ref" && a.len() == 1 =>
-                                                {
-                                                    self.solver.apply(&a[0])
-                                                }
-                                                other => other,
-                                            };
-                                            self.solver.unify(
-                                                &unwrapped,
-                                                &InferType::App("Chan".into(), vec![elem]),
-                                                Some(expr.span),
-                                            )?;
-                                        }
-                                        InferType::Con("Unit".into())
-                                    }
-                                    "recv" => self.make_enum_ty("Some", elem),
-                                    "try_recv" => self.make_enum_ty("Some", elem),
-                                    _ => self.infer_method_call(
-                                        &name,
-                                        &field.name,
-                                        base_ty,
-                                        arg_tys,
-                                        expr.span,
-                                    )?,
-                                }
-                            } else {
-                                self.debug_type_note(&format!(
-                                    "dispatch method `{}.{}` base={:?} args={:?}",
-                                    name, field.name, base_ty, arg_tys
-                                ));
-                                self.infer_method_call(
-                                    &name,
-                                    &field.name,
-                                    base_ty,
-                                    arg_tys,
-                                    expr.span,
-                                )?
-                            }
-                        }
-                        InferType::Con(type_name) if type_name == "Str" => {
-                            // length/at are hardcoded in codegen.rs's emit_method_call
-                            // (Str is a fat pointer struct with no real impl block for
-                            // the generic __ty_method__Str__* lookup below to find —
-                            // same reason Chan's send/recv/try_recv are special-cased
-                            // above instead of going through infer_method_call).
-                            match field.name.as_str() {
-                                "length" => InferType::Con("Int64".into()),
-                                "at" => {
-                                    if let Some(first) = arg_tys.first().cloned() {
-                                        self.solver.unify(
-                                            &first,
-                                            &InferType::Con("Int64".into()),
-                                            Some(expr.span),
-                                        )?;
-                                    }
-                                    InferType::Con("Int8".into())
-                                }
-                                _ => self.infer_method_call(
-                                    &type_name,
-                                    &field.name,
-                                    base_ty,
-                                    arg_tys,
-                                    expr.span,
-                                )?,
-                            }
-                        }
-                        InferType::Con(type_name) => self.infer_method_call(
-                            &type_name,
-                            &field.name,
-                            base_ty,
-                            arg_tys,
-                            expr.span,
-                        )?,
-                        _ => {
-                            // Unknown base type, fall through to generic call path
-                            let callee = self.infer_expression(func)?;
-                            let ret = self.solver.fresh_var();
-                            self.solver.unify(
-                                &callee,
-                                &InferType::Fn(arg_tys, Box::new(ret.clone())),
-                                Some(expr.span),
-                            )?;
-                            ret
-                        }
-                    });
+                    return self.infer_method_call(base, field, args, expr.span);
                 }
-
-                // ── Generic call ────────────────────────────────────────────────
-                let mut arg_tys = Vec::new();
-                for arg in args {
-                    arg_tys.push(self.infer_expression(arg)?);
+                let callee = match &func.node {
+                    ExpressionKind::Identifier(id) => self.variable_type(id)?,
+                    _ => self.infer(func, None)?,
+                };
+                let name = match &func.node {
+                    ExpressionKind::Identifier(id) => plain_name(&id.name),
+                    _ => "this",
+                };
+                let InferType::Fn(params, ret) = self.solver.apply(&callee) else {
+                    return rule(
+                        "not a function",
+                        func.span,
+                        format!("`{name}` is `{}`, not a function", callee.display(&self.solver)),
+                    );
+                };
+                // The place decides what a generic call returns: `Ok(1)` where a
+                // Result<Int64, Str> belongs holds an Int64.
+                if let Some(expected) = expected.filter(|_| !self.free_type_vars(&ret).is_empty()) {
+                    self.solver.unify(expected, &ret, Some(expr.span))?;
                 }
-                let callee = self.infer_expression(func)?;
-                self.debug_type_note(&format!(
-                    "generic call callee={:?} args={:?}",
-                    callee, arg_tys
-                ));
-                let ret = self.solver.fresh_var();
-                self.solver.unify(
-                    &callee,
-                    &InferType::Fn(arg_tys, Box::new(ret.clone())),
-                    Some(expr.span),
-                )?;
-                ret
+                self.check_args(name, &params, args, expr.span)?;
+                *ret
             }
             ExpressionKind::FieldAccess { base, field } => {
-                let base_ty = self.infer_expression(base)?;
+                let base_ty = self.infer(base, None)?;
                 match self.solver.apply(&base_ty) {
-                    InferType::Con(name) => {
-                        if field.name == "0" {
-                            self.registry
-                                .newtype_alias
-                                .get(&name)
-                                .cloned()
-                                .unwrap_or_else(|| self.solver.fresh_var())
-                        } else if let Some(fields) = self.registry.struct_fields.get(&name) {
-                            fields
-                                .get(&field.name)
-                                .cloned()
-                                .unwrap_or_else(|| self.solver.fresh_var())
-                        } else {
-                            self.solver.fresh_var()
-                        }
+                    InferType::Con(name)
+                        if field.name == "0" && self.registry.newtype_alias.contains_key(&name) =>
+                    {
+                        self.registry.newtype_alias[&name].clone()
                     }
-                    _ => self.solver.fresh_var(),
+                    InferType::Con(name) => self.field_type(&name, field)?,
+                    other => {
+                        return rule(
+                            "no such field",
+                            field.span,
+                            format!("`{}` has no field `{}`", other.display(&self.solver), field.name),
+                        )
+                    }
                 }
             }
             ExpressionKind::IndexAccess { base, index } => {
-                let base_ty = self.infer_expression(base)?;
-                let index_ty = self.infer_expression(index)?;
-                self.solver
-                    .unify(&index_ty, &InferType::Con("Int32".into()), Some(index.span))?;
-                if let Some(elem) = self.array_elem_type(&base_ty) {
-                    self.make_enum_ty("Some", elem)
-                } else {
-                    self.solver.fresh_var()
+                let base_ty = self.infer(base, None)?;
+                self.check(index, &InferType::Con("Int32".into()))?;
+                match self.array_elem_type(&base_ty) {
+                    Some(elem) => self.make_enum_ty("Some", elem),
+                    None => {
+                        return rule(
+                            "not an array",
+                            base.span,
+                            format!("only an array has `[i]`, not `{}`", base_ty.display(&self.solver)),
+                        )
+                    }
                 }
             }
             ExpressionKind::StructInit { name, fields } => {
-                for (_, field_expr) in fields {
-                    self.infer_expression(field_expr)?;
+                let shown = plain_name(&name.name);
+                let Some(declared) = self.registry.struct_fields.get(&name.name) else {
+                    return rule("unknown struct", name.span, format!("there is no struct `{shown}`"));
+                };
+                let mut missing: Vec<String> = declared
+                    .keys()
+                    .filter(|field| !fields.iter().any(|(given, _)| given.name == **field))
+                    .cloned()
+                    .collect();
+                missing.sort_unstable();
+                self.check_fields(&name.name, fields)?;
+                if !missing.is_empty() {
+                    return rule(
+                        "missing field",
+                        expr.span,
+                        format!("`{shown}` also needs `{}`", missing.join("`, `")),
+                    );
                 }
                 InferType::Con(name.name.clone())
             }
             ExpressionKind::MergeExpression { base, fields } => {
-                if let Some(base) = base {
-                    self.infer_expression(base)?;
+                let Some(base) = base else {
+                    return rule("nothing to copy", expr.span, "write `{ ...value, field: new }`".into());
+                };
+                let base_ty = self.infer(base, None)?;
+                match self.solver.apply(&base_ty) {
+                    InferType::Con(name) if self.registry.struct_fields.contains_key(&name) => {
+                        self.check_fields(&name, fields)?;
+                    }
+                    other => {
+                        return rule(
+                            "not a struct",
+                            base.span,
+                            format!("`...` copies a struct, not `{}`", other.display(&self.solver)),
+                        )
+                    }
                 }
-                for (_, field_expr) in fields {
-                    self.infer_expression(field_expr)?;
-                }
-                self.solver.fresh_var()
+                base_ty
             }
-            ExpressionKind::Block(block) => self.check_block(block, None)?,
+            ExpressionKind::Block(block) => self.check_block(block, expected)?,
             ExpressionKind::Pipe { left, right } => {
-                let left_ty = self.infer_expression(left)?;
-                let right_ty = self.infer_expression(right)?;
+                let left_ty = self.infer(left, None)?;
+                let right_ty = self.infer(right, None)?;
                 let ret = self.solver.fresh_var();
                 self.solver.unify(
                     &right_ty,
@@ -1543,27 +1809,11 @@ impl TypeChecker {
                 expr: scrutinee,
                 arms,
             } => {
-                let scrutinee_ty = self.infer_expression(scrutinee)?;
-                let arm_ty = self.solver.fresh_var();
-                for arm in arms {
-                    self.push_scope();
-                    self.bind_pattern(&arm.node.pattern, &scrutinee_ty)?;
-                    if let Some(guard) = &arm.node.guard {
-                        let guard_ty = self.infer_expression(guard)?;
-                        self.solver.unify(
-                            &guard_ty,
-                            &InferType::Con("Bool".into()),
-                            Some(guard.span),
-                        )?;
-                    }
-                    let body_ty = self.infer_expression(&arm.node.body)?;
-                    self.solver.unify(&body_ty, &arm_ty, Some(arm.span))?;
-                    self.pop_scope();
-                }
-                arm_ty
+                let scrutinee_ty = self.infer(scrutinee, None)?;
+                self.check_arms(&scrutinee_ty, arms, scrutinee.span, expected)?
             }
             ExpressionKind::TryOperator { expr: inner } => {
-                let inner_ty = self.infer_expression(inner)?;
+                let inner_ty = self.infer(inner, None)?;
                 self.try_inner_type(&inner_ty).unwrap_or(inner_ty)
             }
             ExpressionKind::IfLet {
@@ -1572,16 +1822,15 @@ impl TypeChecker {
                 then,
                 else_branch,
             } => {
-                let matched_ty = self.infer_expression(matched)?;
+                let matched_ty = self.infer(matched, None)?;
                 self.push_scope();
                 self.bind_pattern(pattern, &matched_ty)?;
-                let then_ty = self.check_block(then, None)?;
+                self.check_block(then, None)?;
                 self.pop_scope();
                 if let Some(else_branch) = else_branch {
-                    let else_ty = self.infer_expression(else_branch)?;
-                    self.solver.unify(&then_ty, &else_ty, Some(expr.span))?;
+                    self.infer(else_branch, None)?;
                 }
-                then_ty
+                InferType::Con("Unit".into())
             }
             ExpressionKind::Placeholder(_) => self.solver.fresh_var(),
         };
@@ -1590,82 +1839,105 @@ impl TypeChecker {
         Ok(applied)
     }
 
-    fn infer_method_call(
-        &mut self,
-        type_name: &str,
-        method: &str,
-        base_ty: InferType,
-        arg_tys: Vec<InferType>,
-        span: Span,
-    ) -> Result<InferType, TypeError> {
-        let rt_name = format!("__ty_rt__{}__{}", type_name, method);
-        let local_name = format!("__ty_method__{}__{}", type_name, method);
-        let scheme = if let Some(s) = self.lookup(&local_name).cloned() {
-            s
-        } else if let Some(s) = self.lookup(&rt_name).cloned() {
-            s
-        } else {
+    fn variable_type(&mut self, id: &Identifier) -> Result<InferType, TypeError> {
+        let Some(scheme) = self.lookup(&id.name).cloned() else {
             return Err(TypeError::UnknownIdentifier {
-                name: local_name,
-                span: Some(span),
+                name: id.name.clone(),
+                span: Some(id.span),
             });
         };
-        let callee = self.instantiate(&scheme);
-        self.debug_type_note(&format!(
-            "infer_method_call {}.{} callee={:?} base={:?} args={:?}",
-            type_name, method, callee, base_ty, arg_tys
-        ));
-        let full_args = match self.solver.apply(&callee) {
-            InferType::Fn(params, _) if params.len() == arg_tys.len() => arg_tys,
-            InferType::Fn(params, _) if params.len() == arg_tys.len() + 1 => {
-                let mut args = vec![base_ty];
-                args.extend(arg_tys);
-                args
-            }
-            InferType::Fn(params, _) if params.len() == arg_tys.len() + 2 => {
-                if matches!(params.first(), Some(InferType::Con(name)) if name == "Str") {
-                    let mut args = vec![InferType::Con("Str".into()), base_ty];
-                    args.extend(arg_tys);
-                    args
-                } else {
-                    let mut args = vec![base_ty];
-                    args.extend(arg_tys);
-                    args
-                }
-            }
-            InferType::Fn(params, _) if params.len() > arg_tys.len() + 2 => {
-                // More params than user-supplied args + self + task.
-                // This happens for value-returning stdlib wrappers that carry an
-                // internal out-param in their LLVM func_sig (e.g. a runtime method
-                // has task, self, addr, out* — but the call site only supplies addr).
-                // Prepend task (Str) and self, then pad the remainder with fresh vars
-                // so unification can still check the user-visible arguments.
-                let mut args = if matches!(params.first(), Some(InferType::Con(name)) if name == "Str")
-                {
-                    vec![InferType::Con("Str".into()), base_ty]
-                } else {
-                    vec![base_ty]
-                };
-                args.extend(arg_tys);
-                // Pad to the expected arity with fresh vars for the hidden out-params.
-                while args.len() < params.len() {
-                    args.push(self.solver.fresh_var());
-                }
-                args
-            }
-            _ => {
-                let mut args = vec![base_ty];
-                args.extend(arg_tys);
-                args
-            }
+        let ty = self.instantiate(&scheme);
+        Ok(self.solver.apply(&ty))
+    }
+
+    fn check_args(
+        &mut self,
+        name: &str,
+        params: &[InferType],
+        args: &[Expression],
+        span: Span,
+    ) -> Result<(), TypeError> {
+        if params.len() != args.len() {
+            let s = if params.len() == 1 { "" } else { "s" };
+            return rule(
+                "wrong number of arguments",
+                span,
+                format!("`{name}` takes {} argument{s}, but got {}", params.len(), args.len()),
+            );
+        }
+        args.iter().zip(params).try_for_each(|(arg, param)| self.check(arg, param))
+    }
+
+    fn infer_method_call(
+        &mut self,
+        base: &Expression,
+        method: &Identifier,
+        args: &[Expression],
+        span: Span,
+    ) -> Result<InferType, TypeError> {
+        let base_ty = self.infer(base, None)?;
+        let receiver = match self.solver.apply(&base_ty) {
+            InferType::App(name, args) if name == "Ref" && args.len() == 1 => self.solver.apply(&args[0]),
+            other => other,
         };
-        let ret = self.solver.fresh_var();
-        self.solver.unify(
-            &callee,
-            &InferType::Fn(full_args, Box::new(ret.clone())),
-            Some(span),
-        )?;
-        Ok(ret)
+        let name = method.name.as_str();
+        let con = |name: &str| InferType::Con(name.into());
+        // These have no declaration: code generation knows them.
+        let built_in = match &receiver {
+            InferType::App(ty, _) if ty == "Array" && name == "len" => Some((vec![], con("Int32"))),
+            InferType::App(ty, elem) if ty == "Chan" => match name {
+                "send" => Some((elem.clone(), con("Unit"))),
+                "recv" | "try_recv" => Some((vec![], self.make_enum_ty("Some", elem[0].clone()))),
+                _ => None,
+            },
+            InferType::Con(ty) if ty == "Str" => match name {
+                "length" => Some((vec![], con("Int64"))),
+                "at" => Some((vec![con("Int64")], con("Int8"))),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((params, ret)) = built_in {
+            self.check_args(name, &params, args, span)?;
+            return Ok(ret);
+        }
+
+        let (InferType::Con(type_name) | InferType::App(type_name, _)) = &receiver else {
+            return rule(
+                "no such method",
+                method.span,
+                format!("`{}` has no method `{name}`", receiver.display(&self.solver)),
+            );
+        };
+        let scheme = self
+            .lookup(&format!("__ty_method__{type_name}__{name}"))
+            .or_else(|| self.lookup(&format!("__ty_rt__{type_name}__{name}")))
+            .cloned();
+        let Some(scheme) = scheme else {
+            return rule(
+                "no such method",
+                method.span,
+                format!("`{}` has no method `{name}`", receiver.display(&self.solver)),
+            );
+        };
+        let InferType::Fn(params, ret) = self.instantiate(&scheme) else {
+            return rule("no such method", method.span, format!("`{name}` is not a method"));
+        };
+        // Runtime functions may take the task (declared as Str) before `self`, and
+        // the place for the result after the arguments.
+        let task_first = params.len() >= args.len() + 2 && params[0] == con("Str") && params[1] == receiver;
+        let own = if task_first { 2 } else { 1 };
+        let Some(receiver_param) = params.get(own - 1) else {
+            return rule("no such method", method.span, format!("`{name}` does not take `self`"));
+        };
+        self.solver.unify(receiver_param, &base_ty, Some(base.span))?;
+        let hidden = if self.registry.extern_fns.contains(&format!("__ty_rt__{type_name}__{name}")) {
+            params.len().saturating_sub(own + args.len())
+        } else {
+            0
+        };
+        self.check_args(name, &params[own..params.len() - hidden], args, span)?;
+        Ok(*ret)
     }
 
     pub fn lower_type(

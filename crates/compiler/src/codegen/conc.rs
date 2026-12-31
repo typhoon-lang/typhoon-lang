@@ -16,7 +16,6 @@ impl<'a> IrBuilder<'a> {
         let captured_names = self.collect_captured_vars(body);
         let captured: Vec<(String, String, String, bool)> = captured_names
             .iter()
-            .filter(|n| *n != "task" && *n != "arg")
             .filter_map(|name| {
                 if let Some(slot) = self.locals.get(name) {
                     let ty = self.locals_type.get(name).cloned().unwrap_or("i32".into());
@@ -75,8 +74,8 @@ impl<'a> IrBuilder<'a> {
         self.current_fn_name = Some(tramp_name.to_string());
         self.next_tmp = ctx.next_tmp;
         self.emit("entry:".to_string());
-        self.emit_function_param("task".to_string(), "i8*".to_string());
-        self.emit_function_param("arg".to_string(), "i8*".to_string());
+        self.emit_hidden_param("task");
+        self.emit_hidden_param("arg");
         // !! Remove the parent-locals copy here entirely.
         // Free variables must be captured via emit_conc_closure, not by
         // referencing parent alloca slots that won't exist in this coroutine.
@@ -177,10 +176,10 @@ impl<'a> IrBuilder<'a> {
         self.current_fn_name = Some(tramp_name.to_string());
         self.next_tmp = ctx.next_tmp;
         self.emit("entry:".to_string());
-        self.emit_function_param("task".to_string(), "i8*".to_string());
-        self.emit_function_param("arg".to_string(), "i8*".to_string());
+        self.emit_hidden_param("task");
+        self.emit_hidden_param("arg");
 
-        let arg_slot = self.locals["arg"].clone();
+        let arg_slot = self.locals["%arg"].clone();
         let arg_i8 = self.tmp();
         self.emit(format!("  {} = load i8*, i8** {}", arg_i8, arg_slot));
         let cl = self.tmp();
@@ -220,7 +219,7 @@ impl<'a> IrBuilder<'a> {
         self.emit_block_stmts(body, "void");
         // Free the heap-allocated closure after the body completes.
         let task_in_tramp = self.emit_task_load();
-        let arg_for_free = if let Some(slot) = self.locals.get("arg").cloned() {
+        let arg_for_free = if let Some(slot) = self.locals.get("%arg").cloned() {
             let t = self.tmp();
             self.emit(format!("  {} = load i8*, i8** {}", t, slot));
             t

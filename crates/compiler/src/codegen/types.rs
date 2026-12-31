@@ -99,6 +99,7 @@ impl<'a> IrBuilder<'a> {
             "declare void             @ty_array_extend     (i8*, %struct.TyArray*, %struct.TyArray*)",
             "declare void             @ty_array_set        (%struct.TyArray*, i64, i8*)",
             "declare i8*              @ty_array_get_ptr    (%struct.TyArray*, i64)",
+            "declare i32  @ty_str_eq       (%struct.Str*, %struct.Str*)",
             "declare i8*  @slab_arena_new  ()",
             "declare i8*  @slab_alloc      (i8* %task, i32 %size_class)",
             "declare void @slab_free       (i8* %task, i8* %ptr, i32 %size_class)",

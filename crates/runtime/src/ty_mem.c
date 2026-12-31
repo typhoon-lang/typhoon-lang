@@ -594,6 +594,11 @@ int64_t ty_str_len(TyStr* s) {
     return (int64_t)s->len;
 }
 
+int32_t ty_str_eq(TyStr* a, TyStr* b) {
+    int64_t len = ty_str_len(a);
+    return len == ty_str_len(b) && (len == 0 || memcmp(a->ptr, b->ptr, (size_t)len) == 0);
+}
+
 char ty_str_byte(TyStr* s, int64_t idx) {
     if (!s || idx < 0 || idx >= (int64_t)s->len) return 0;
     return s->ptr[(size_t)idx];

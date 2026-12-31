@@ -156,6 +156,9 @@ impl CompileError {
                 );
                 ce
             }
+            TypeError::Rule { title, message, .. } => {
+                CompileError::error("E0600", title, span, &message)
+            }
             TypeError::OccursCheck { .. } => CompileError::error(
                 "E0391",
                 "cycle detected in type definition",

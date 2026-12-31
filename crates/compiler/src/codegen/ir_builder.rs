@@ -5,7 +5,7 @@
 
 use crate::ast::*;
 use crate::codegen::typeregistry::CHAN_TY;
-use crate::codegen::{int_suffix_to_llvm, IrFunction, IrModule, TypeRegistry, is_main, build_fn_annotations, annotation_ns_for_symbol, link_symbol_name};
+use crate::codegen::{IrFunction, IrModule, TypeRegistry, is_main, build_fn_annotations, annotation_ns_for_symbol, link_symbol_name};
 use crate::free_names::free_names;
 use crate::liveness::DropInfo;
 use crate::span::Span;
@@ -24,7 +24,6 @@ pub struct FnContext {
     pub locals_type: HashMap<String, String>,
     pub mutable_vars: HashSet<String>,
     pub next_tmp: usize,
-    pub chan_elem_tys: HashMap<String, String>,
     pub scoped_chans: Vec<String>,
 }
 
@@ -46,7 +45,6 @@ pub struct IrBuilder<'a> {
     pub locals: HashMap<String, String>,
     pub locals_type: HashMap<String, String>,
     pub mutable_vars: HashSet<String>,
-    pub chan_elem_tys: HashMap<String, String>,
     /// Slots of the channels to release when their block ends, outermost first.
     pub scoped_chans: Vec<String>,
 
@@ -88,7 +86,6 @@ impl<'a> IrBuilder<'a> {
             original_ns_by_symbol,
             enum_variants,
             conc_functions: Vec::new(),
-            chan_elem_tys: HashMap::new(),
             scoped_chans: Vec::new(),
         }
     }
@@ -105,7 +102,6 @@ impl<'a> IrBuilder<'a> {
             locals_type: std::mem::take(&mut self.locals_type),
             mutable_vars: std::mem::take(&mut self.mutable_vars),
             next_tmp: self.next_tmp,
-            chan_elem_tys: std::mem::take(&mut self.chan_elem_tys),
             scoped_chans: std::mem::take(&mut self.scoped_chans),
         }
     }
@@ -119,7 +115,6 @@ impl<'a> IrBuilder<'a> {
         self.locals_type = ctx.locals_type;
         self.mutable_vars = ctx.mutable_vars;
         self.next_tmp = ctx.next_tmp;
-        self.chan_elem_tys = ctx.chan_elem_tys;
         self.scoped_chans = ctx.scoped_chans;
     }
 
@@ -132,7 +127,6 @@ impl<'a> IrBuilder<'a> {
         self.next_tmp = 0;
         self.current_fn_ret_ty = ret_ty.to_string();
         self.current_fn_name = Some(name.to_string());
-        self.chan_elem_tys.clear();
         self.scoped_chans.clear();
     }
 
@@ -185,7 +179,7 @@ impl<'a> IrBuilder<'a> {
 
     /// Load task from its alloca slot.
     pub fn emit_task_load(&mut self) -> String {
-        if let Some(slot) = self.locals.get("task").cloned() {
+        if let Some(slot) = self.locals.get("%task").cloned() {
             let t = self.tmp();
             self.emit(format!("  {} = load i8*, i8** {}", t, slot));
             t
@@ -197,10 +191,12 @@ impl<'a> IrBuilder<'a> {
     // ── Captured variable analysis ────────────────────────────────────────────
 
     pub fn collect_captured_vars(&self, block: &Block) -> Vec<String> {
-        // Functions are called by symbol, not captured.
+        // Functions are called by symbol and variants are built in place.
         let mut captured = free_names(block);
         captured.retain(|name| {
-            !self.reg.func_sigs.contains_key(name) && !self.reg.extern_fns.contains(name)
+            !self.reg.func_sigs.contains_key(name)
+                && !self.reg.extern_fns.contains(name)
+                && !self.enum_variants.contains_key(name)
         });
         captured
     }
@@ -222,28 +218,6 @@ impl<'a> IrBuilder<'a> {
         self.reg.method_symbol_for_call(base_ty, method)
     }
 
-    pub fn value_llvm_type(&self, value: &str) -> Option<String> {
-        if !value.starts_with('%') {
-            return None;
-        }
-        for line in self.lines.iter().rev() {
-            let t = line.trim_start();
-            if !t.starts_with(&format!("{} = ", value)) {
-                continue;
-            }
-            if let Some(rest) = t.strip_prefix(&format!("{} = call ", value)) {
-                return rest.split_whitespace().next().map(|s| s.to_string());
-            }
-            if let Some(rest) = t.strip_prefix(&format!("{} = load ", value)) {
-                return rest.split(',').next().map(|s| s.trim().to_string());
-            }
-            if let Some(rest) = t.strip_prefix(&format!("{} = extractvalue ", value)) {
-                return rest.split_whitespace().next().map(|s| s.to_string());
-            }
-        }
-        None
-    }
-
     pub fn expr_llvm_type(&mut self, expr: &Expression) -> String {
         // Locals (most specific)
         if let ExpressionKind::Identifier(id) = &expr.node {
@@ -251,40 +225,7 @@ impl<'a> IrBuilder<'a> {
                 return ty.clone();
             }
         }
-        // Literals have unambiguous LLVM types — check these BEFORE the type
-        // checker map, which can have NodeId collisions across merged modules.
-        match &expr.node {
-            ExpressionKind::Literal(Literal {
-                kind: LiteralKind::Str(_),
-                ..
-            }) => return "%struct.Str*".to_string(),
-            ExpressionKind::Literal(Literal {
-                kind: LiteralKind::Bool(_),
-                ..
-            }) => return "i1".to_string(),
-            ExpressionKind::Literal(Literal {
-                kind: LiteralKind::Int(_, suffix),
-                ..
-            }) => return int_suffix_to_llvm(suffix.as_deref().unwrap_or("")).to_string(),
-            ExpressionKind::Literal(Literal {
-                kind: LiteralKind::Float(_, suffix),
-                ..
-            }) => {
-                return if suffix.as_deref() == Some("f64") {
-                    "double"
-                } else {
-                    "float"
-                }
-                .to_string()
-            }
-            _ => {}
-        }
-        // For Call expressions, always prefer func_sigs lookup BEFORE falling back
-        // to the type checker map. The type checker's types HashMap is keyed by NodeId,
-        // but parsed .ty files all start NodeId from 1, so expressions from different
-        // files can have the same NodeId. This causes actual_inferred_type to return
-        // the wrong type when two expressions share an ID and one was type-checked first.
-        // func_sigs is populated from the .ll stdlib declarations and is safe from this.
+        // The declared type: functions that return through a pointer are special.
         if let ExpressionKind::Call { func, .. } = &expr.node {
             if let ExpressionKind::Identifier(id) = &func.node {
                 if id.name == "chan" {
@@ -299,16 +240,6 @@ impl<'a> IrBuilder<'a> {
                     return ret_ty;
                 }
             }
-            // Method calls (base.method()) have the exact same NodeId-collision
-            // hazard as the free-function case above, but never got the same
-            // func_sigs-first treatment — they fell straight through to
-            // actual_inferred_type below. This is what broke Socket.split():
-            // its real return type is SocketHalves, but a NodeId collision in
-            // the type checker's map returned some unrelated "i32" instead,
-            // which then corrupted the let-binding's alloca type and every
-            // subsequent .read/.write field access downstream. Same fix,
-            // same precedent: resolve via the mangled method symbol in
-            // func_sigs before ever consulting the NodeId-keyed map.
             if let ExpressionKind::FieldAccess { base, field } = &func.node {
                 let base_ty = self.expr_llvm_type(base);
                 let struct_name = base_ty
@@ -342,40 +273,6 @@ impl<'a> IrBuilder<'a> {
         if let ExpressionKind::Cast { target_type, .. } = &expr.node {
             return self.lower_type(target_type);
         }
-        // BinaryOp: result type matches the left operand's type. We MUST
-        // resolve it here (rather than via the NodeId-keyed types map
-        // below) because NodeId collisions across merged modules can return
-        // a stray entry — observed as `nm % 10` in Buf.__push_int_inner
-        // coming back typed `%struct.Str*`, which then cascaded into
-        // `ptrtoint %struct.Str* ... to i8` and `store %struct.Str* ...,
-        // %struct.Str** ...` for every subsequent arithmetic slot.
-        if let ExpressionKind::BinaryOp { op, left, right } = &expr.node {
-            // Comparisons yield i1 regardless of operand widths.
-            let lhs_ty = self.expr_llvm_type(left);
-            let rhs_ty = self.expr_llvm_type(right);
-            let cmp = matches!(
-                *op,
-                Operator::Eq
-                    | Operator::Ne
-                    | Operator::Lt
-                    | Operator::Gt
-                    | Operator::Le
-                    | Operator::Ge
-                    | Operator::And
-                    | Operator::Or
-            ) && lhs_ty != "i1"
-                && rhs_ty != "i1";
-            if cmp {
-                return "i1".to_string();
-            }
-            // Widen bool operands (i8 on codegen, i1 from locals)
-            // to the other side's width for the comparison path
-            // (already handled by the early i1 return above when
-            // either side is i1).
-            return lhs_ty;
-        }
-        // Type checker inference (can have NodeId collisions — only use for non-literals
-        // and non-function-calls, which have their types resolved from func_sigs above).
         if let Some(ty) = self.actual_inferred_type(expr) {
             return self.lower_infer_type(&ty);
         }
@@ -626,6 +523,21 @@ impl<'a> IrBuilder<'a> {
         self.reg.llvm_const_alignof(ty)
     }
 
+    /// The value of `expr`, widened to the type of the place it goes to.
+    pub fn emit_as(&mut self, expr: &Expression, ty: &str) -> String {
+        let val = self.emit_expr(expr);
+        let val_ty = self.expr_llvm_type(expr);
+        self.emit_widen(&val, &val_ty, ty)
+    }
+
+    /// The wider of two number types.
+    pub fn wider_llvm_type(a: String, b: String) -> String {
+        let rank = |ty: &str| {
+            ["i8", "i16", "i32", "i64", "half", "float", "double"].iter().position(|t| *t == ty)
+        };
+        if rank(&b) > rank(&a) { b } else { a }
+    }
+
     /// Widen a value from actual_ty to expected_ty.
     pub fn emit_widen(&mut self, val: &str, actual_ty: &str, expected_ty: &str) -> String {
         if actual_ty == expected_ty {
@@ -758,7 +670,7 @@ impl<'a> IrBuilder<'a> {
                 let body_ir = b.emit_function(name, params, &ret_ty, body);
                 let mut param_list: Vec<(String, String)> = params
                     .iter()
-                    .map(|p| (p.name.name.clone(), b.lower_type(&p.type_annotation)))
+                    .map(|p| (format!("p.{}", p.name.name), b.lower_type(&p.type_annotation)))
                     .collect();
                 param_list.insert(0, ("task".to_string(), "i8*".to_string()));
                 let annotations = build_fn_annotations(
@@ -793,7 +705,7 @@ impl<'a> IrBuilder<'a> {
                     .unwrap_or_else(|| "void".to_string());
                 let body_ir = b.emit_function(name, params, &ret_ty, body);
                 let mut param_list: Vec<(String, String)> = params.iter()
-                    .map(|p| (p.name.name.clone(), b.lower_type(&p.type_annotation,)))
+                    .map(|p| (format!("p.{}", p.name.name), b.lower_type(&p.type_annotation,)))
                     .collect();
                 param_list.insert(0, ("task".to_string(), "i8*".to_string()));
                 let annotations = build_fn_annotations(
@@ -844,8 +756,8 @@ impl<'a> IrBuilder<'a> {
         self.emit("entry:".to_string());
         self.emit("  call void @ty_safepoint()".to_string());
         // Bind task and arg params (arg is unused but must be accepted).
-        self.emit_function_param("task".to_string(), "i8*".to_string());
-        self.emit_function_param("arg".to_string(), "i8*".to_string());
+        self.emit_hidden_param("task");
+        self.emit_hidden_param("arg");
 
         // User params (main normally has none, but handle them anyway).
         for param in params {
@@ -869,17 +781,7 @@ impl<'a> IrBuilder<'a> {
             self.locals.insert(param.name.name.clone(), slot.clone());
             self.locals_type.insert(param.name.name.clone(), ty);
         }
-        if !self.emit_block_stmts(body, ret_ty) {
-            if ret_ty == "void" {
-                self.emit("  ret void".to_string());
-            } else {
-                let code = match &body.trailing_expression {
-                    Some(expr) => self.emit_expr(expr),
-                    None => self.zero_value(ret_ty),
-                };
-                self.emit(format!("  ret {} {}", ret_ty, code));
-            }
-        }
+        self.emit_body(body, ret_ty);
 
         self.finish_function_ir()
     }

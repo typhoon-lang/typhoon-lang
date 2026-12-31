@@ -197,6 +197,10 @@ impl LiveAnalyzer {
     }
 
     fn consume_identifier(&mut self, name: &Identifier, context: &str) -> Result<(), String> {
+        // The buffer behind "Hi {name}": each part is added to the same one.
+        if name.name.starts_with("__ty_buf") {
+            return Ok(());
+        }
         for set in self.stack.iter_mut().rev() {
             if set.bindings.contains_key(&name.name)
                 || set.mutables.contains(&name.name)
@@ -205,12 +209,8 @@ impl LiveAnalyzer {
                 return set.consume(&name.name, context);
             }
         }
-        Err(format!(
-            "Binding '{}' not found while {} (span {})",
-            name.name,
-            context,
-            format_span(name.span)
-        ))
+        // A function or a variant without a value: the type checker knows the name.
+        Ok(())
     }
 
     fn check_not_moved(&self, name: &Identifier) -> Result<(), String> {
@@ -304,6 +304,11 @@ impl LiveAnalyzer {
                     self.analyze_block(else_blk)?;
                 }
                 Ok(())
+            }
+            StatementKind::Const { name, initializer, .. } => {
+                self.consume_identifiers_in_expression(initializer)?;
+                let (ptr, copy) = (expr_is_ptr(initializer), expr_is_copy(initializer));
+                self.insert_binding(name, "constant", false, false, ptr, copy)
             }
             StatementKind::Expression(expr) => self.consume_identifiers_in_expression(expr),
             StatementKind::Return(Some(expr)) => self.consume_identifiers_in_expression(expr),
@@ -679,6 +684,13 @@ impl LiveAnalyzer {
             }
             ExpressionKind::Call { func, args } => {
                 if let ExpressionKind::Identifier(id) = &func.node {
+                    if id.name == "__ty_buf_push_str" {
+                        // "{name}" copies the text and leaves the variable alone.
+                        return args.iter().try_for_each(|arg| match &arg.node {
+                            ExpressionKind::Identifier(id) => self.check_not_moved(id),
+                            _ => self.consume_identifiers_in_expression(arg),
+                        });
+                    }
                     let is_live_binding = self.stack.iter().any(|set| {
                         set.bindings.contains_key(&id.name)
                             || set.mutables.contains(&id.name)
@@ -727,30 +739,7 @@ impl LiveAnalyzer {
                 }
                 Ok(())
             }
-            ExpressionKind::Match { expr, arms } => {
-                // The scrutinee is evaluated before any arm binds its names.
-                self.consume_identifiers_in_expression(expr)?;
-                // Now analyze each arm with pattern bindings pushed.
-                for arm in arms {
-                    self.push();
-                    if let Err(err) = self.insert_pattern_bindings(
-                        &arm.node.pattern,
-                        "match binding",
-                        false,
-                        false,
-                        false,
-                    ) {
-                        self.pop();
-                        return Err(err);
-                    }
-                    if let Some(guard) = &arm.node.guard {
-                        self.consume_identifiers_in_expression(guard)?;
-                    }
-                    self.consume_identifiers_in_expression(&arm.node.body)?;
-                    self.pop();
-                }
-                Ok(())
-            }
+            ExpressionKind::Match { .. } => self.analyze_expression(expr),
             ExpressionKind::Pipe { left, right } => {
                 self.consume_identifiers_in_expression(left)?;
                 self.consume_identifiers_in_expression(right)?;

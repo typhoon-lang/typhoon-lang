@@ -1043,7 +1043,7 @@ fn record_units_original_ns(
     decl_maps: &HashMap<String, HashMap<String, String>>,
     order: &[String],
 ) -> HashMap<String, String> {
-    let mut desugar = Desugar::new();
+    let mut desugar = Desugar::new(0);
     let mut original_ns_by_symbol = HashMap::new();
 
     for ns in order {
@@ -1171,6 +1171,8 @@ fn compute_transitive(
 
     let mut needed = HashSet::new();
     let mut stack = vec![entry_ns.to_string()];
+    // "Hi {name}" builds its text in a Buf, whether or not the program uses one.
+    stack.extend(namespaces.contains_key("std::buf").then(|| "std::buf".to_string()));
     while let Some(ns) = stack.pop() {
         if !needed.insert(ns.clone()) {
             continue;
@@ -1765,13 +1767,13 @@ pub fn compile_project(
 
     // Step 3: Build all_decls from transitive namespaces only
     let mut all_decls = Vec::new();
-    let mut desugar = Desugar::new();
+    let mut desugar = Desugar::new(next_id);
 
     for ns in order {
         let alias = build_alias_map(&ns, &units, &decl_maps)?;
         let unit = units.get(&ns).unwrap();
         for mut decl in unit.declarations.clone() {
-            desugar.rename_declaration(&mut decl, &alias);
+            // Renaming comes last, so that it reaches the names inside "{...}".
             desugar.desugar_declaration(&mut decl).map_err(|e| {
                 vec![SimpleError {
                     code: e.code,
@@ -1779,6 +1781,7 @@ pub fn compile_project(
                     span: e.span,
                 }]
             })?;
+            desugar.rename_declaration(&mut decl, &alias);
             for expanded in expand_impl_and_extension_decls(decl) {
                 all_decls.push(expanded);
             }

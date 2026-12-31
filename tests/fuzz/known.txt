@@ -2,48 +2,27 @@
 # Each is a place where the compiler disagrees with llm/spec.md or crashes.
 # After fixing one, delete its line. Rebuild the list: typhoon-fuzz MODE --update
 # Failures that `typhoon-fuzz` knows about, one per line: name => reason.
->> | hole 1 | minus sign => wrong value
-Option payload | Float64 * => clang: Cannot allocate unsized type
-Option payload | Float64 + => clang: Cannot allocate unsized type
-Option payload | Float64 variable => clang: Cannot allocate unsized type
-Option payload | Int32 as Float64 => clang: Cannot allocate unsized type
-Result payload | Float64 * => clang: '%t4' defined with type 'double' but expected '%struct.Float64 = type opaque'
-Result payload | Float64 + => clang: '%t4' defined with type 'double' but expected '%struct.Float64 = type opaque'
-Result payload | Float64 variable => clang: '%t4' defined with type 'double' but expected '%struct.Float64 = type opaque'
-Result payload | Int32 as Float64 => clang: '%t2' defined with type 'double' but expected '%struct.Float64 = type opaque'
-array element | Float64 * => clang: Cannot allocate unsized type
-array element | Float64 + => clang: Cannot allocate unsized type
-array element | Float64 variable => clang: Cannot allocate unsized type
-array element | Int32 as Float64 => clang: Cannot allocate unsized type
-feature: ? on Option => rejected: TypeMismatch { expected: App("Result", [Var(TypeVarId(74)), Var(TypeVarId(11))]), actual: App("Option", [Con("Int32")])
+# Failures that `typhoon-fuzz` knows about, one per line: name => reason.
+feature: ? on Option => rejected: Rule { title: "variant of another type", message: "`Ok` belongs to `Result`, but this value is `Option<Int32>`", span: Span { start: 763, end: 764, li
 feature: array spread => 21: Expected expression, got Spread
 feature: chan with capacity => 21: Expected ')' after chan<T>: Expected RParen, got IntLit
 feature: closure as an argument => 21: Expected expression, got BitwiseOr
 feature: closure in a variable => 21: Expected expression, got BitwiseOr
-feature: compare text => wrong value
-feature: compound assignment to an element => rejected: TypeMismatch { expected: App("Option", [Con("Int32")]), actual: Con("Int32")
+feature: compound assignment to an element => rejected: TypeMismatch { expected: Con("Int32"), actual: App("Option", [Con("Int32")])
 feature: enum path => 21: Expected expression, got PathSep
 feature: enum with fields => 21: Expected '=>' in match arm: Expected MatchArm, got LBrace
-feature: enum with payload => rejected: UnknownIdentifier { name: "main__A", span: Some(Span { start: 763, end: 764, line: 21, col: 10 }) }
-feature: enum without payload => rejected: UnknownIdentifier { name: "main__B", span: Some(Span { start: 756, end: 757, line: 21, col: 10 }) }
 feature: generic bound => 19: Expected identifier, got BitwiseAnd
-feature: generic function => clang: integer constant must have integer type
-feature: generic function, two types => clang: integer constant must have integer type
-feature: generic struct => rejected: TypeMismatch { expected: Con("main__Box"), actual: App("main__Box", [Con("Int32")])
+feature: generic function => rejected: Rule { title: "generic function", message: "generic functions do not work yet: write `first` for one type", span: Span { start: 719, end: 720, line: 1
+feature: generic function, two types => rejected: Rule { title: "generic function", message: "generic functions do not work yet: write `first` for one type", span: Span { start: 719, end: 720, line: 1
+feature: generic struct => rejected: TypeMismatch { expected: App("main__Box", [Con("Int32")]), actual: Con("main__Box")
 feature: global const => rejected: Unresolved identifier 'LIMIT'
 feature: interface => 19: Expected identifier, got BitwiseAnd
-feature: local const => rejected: Unresolved identifier 'LIMIT'
-feature: nested merge => clang: '%t15' defined with type '%struct.main__Q = type { %struct.main__P }' but expected 'i32'
+feature: nested merge => rejected: Binding 'q' is used after it was moved
 feature: newtype => rejected: UnknownIdentifier { name: "main__Id", span: Some(Span { start: 760, end: 762, line: 21, col: 12 }) }
 feature: select => 21: Expected expression, got Select
 feature: shadowing by merge => rejected: Duplicate declaration of 'p'
 feature: try_recv => the program stopped: did not finish
 feature: tuple => 21: Expected ')': Expected RParen, got Comma
-feature: widening => clang: '%t4' defined with type 'i32' but expected 'i8'
-if let value | Float64 * => clang: Cannot allocate unsized type
-if let value | Float64 + => clang: Cannot allocate unsized type
-if let value | Float64 variable => clang: Cannot allocate unsized type
-if let value | Int32 as Float64 => clang: Cannot allocate unsized type
 if let | pattern (_, _) => 21: Expected ')': Expected RParen, got Comma
 if let | pattern (name, _) => 21: Expected ')': Expected RParen, got Comma
 if let | pattern (number, _) => 21: Expected ')': Expected RParen, got Comma
@@ -51,24 +30,13 @@ if let | pattern (or, _) => 21: Expected ')': Expected RParen, got Comma
 if let | pattern (or, no match, _) => 21: Expected ')': Expected RParen, got Comma
 if let | pattern (other number, _) => 21: Expected ')': Expected RParen, got Comma
 if let | pattern (parentheses, _) => 21: Expected ')': Expected RParen, got Comma
-if let | pattern Err(or, no match) => wrong value
-if let | pattern Err(other number) => wrong value
-if let | pattern Ok(or, no match) => wrong value
-if let | pattern Ok(other number) => wrong value
-if let | pattern Some(Some(or, no match)) => wrong value
-if let | pattern Some(Some(other number)) => wrong value
-if let | pattern Some(or, no match) => wrong value
-if let | pattern Some(other number) => wrong value
-if let | pattern [_, _] => clang: extractvalue operand must be aggregate type
-if let | pattern [name, _] => clang: extractvalue operand must be aggregate type
-if let | pattern [number, _] => clang: extractvalue operand must be aggregate type
-if let | pattern [or, _] => clang: extractvalue operand must be aggregate type
-if let | pattern [or, no match, _] => clang: extractvalue operand must be aggregate type
-if let | pattern [other number, _] => clang: extractvalue operand must be aggregate type
-if let | pattern [parentheses, _] => clang: extractvalue operand must be aggregate type
-if let | pattern negative number => 21: Unsupported pattern start: Token { token_type: Minus, lexeme: "-", span: Span { start: 777, end: 778, line: 21, col: 46 } }
-if let | pattern or, no match => wrong value
-if let | pattern other text => wrong value
+if let | pattern [_, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+if let | pattern [name, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+if let | pattern [number, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+if let | pattern [or, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+if let | pattern [or, no match, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+if let | pattern [other number, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+if let | pattern [parentheses, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
 if let | pattern struct { _ } => 21: Expected '=' after if let pattern: Expected Assign, got LBrace
 if let | pattern struct { name } => 21: Expected '=' after if let pattern: Expected Assign, got LBrace
 if let | pattern struct { number } => 21: Expected '=' after if let pattern: Expected Assign, got LBrace
@@ -83,26 +51,13 @@ let else | pattern (or, _) => 21: Expected ')': Expected RParen, got Comma
 let else | pattern (or, no match, _) => 21: Expected ')': Expected RParen, got Comma
 let else | pattern (other number, _) => 21: Expected ')': Expected RParen, got Comma
 let else | pattern (parentheses, _) => 21: Expected ')': Expected RParen, got Comma
-let else | pattern Err(or, no match) => wrong value
-let else | pattern Err(other number) => wrong value
-let else | pattern Ok(or, no match) => wrong value
-let else | pattern Ok(other number) => wrong value
-let else | pattern Some(Some(or, no match)) => wrong value
-let else | pattern Some(Some(other number)) => wrong value
-let else | pattern Some(or, no match) => wrong value
-let else | pattern Some(other number) => wrong value
-let else | pattern [_, _] => clang: extractvalue operand must be aggregate type
-let else | pattern [name, _] => clang: extractvalue operand must be aggregate type
-let else | pattern [number, _] => clang: extractvalue operand must be aggregate type
-let else | pattern [or, _] => clang: extractvalue operand must be aggregate type
-let else | pattern [or, no match, _] => clang: extractvalue operand must be aggregate type
-let else | pattern [other number, _] => clang: extractvalue operand must be aggregate type
-let else | pattern [parentheses, _] => clang: extractvalue operand must be aggregate type
-let else | pattern false => wrong value
-let else | pattern negative number => 19: Unsupported pattern start: Token { token_type: Minus, lexeme: "-", span: Span { start: 756, end: 757, line: 19, col: 48 } }
-let else | pattern or, no match => wrong value
-let else | pattern other number => wrong value
-let else | pattern other text => wrong value
+let else | pattern [_, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+let else | pattern [name, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+let else | pattern [number, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+let else | pattern [or, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+let else | pattern [or, no match, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+let else | pattern [other number, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+let else | pattern [parentheses, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
 let else | pattern struct { _ } => 19: Expected '=': Expected Assign, got LBrace
 let else | pattern struct { name } => 19: Expected '=': Expected Assign, got LBrace
 let else | pattern struct { number } => 19: Expected '=': Expected Assign, got LBrace
@@ -110,11 +65,6 @@ let else | pattern struct { or } => 19: Expected '=': Expected Assign, got LBrac
 let else | pattern struct { or, no match } => 19: Expected '=': Expected Assign, got LBrace
 let else | pattern struct { other number } => 19: Expected '=': Expected Assign, got LBrace
 let else | pattern struct { parentheses } => 19: Expected '=': Expected Assign, got LBrace
-let | merge => clang: '%t11' defined with type '%struct.main__P = type { i32, ptr }' but expected 'i32'
-match arm value | Float64 * => clang: Cannot allocate unsized type
-match arm value | Float64 + => clang: Cannot allocate unsized type
-match arm value | Float64 variable => clang: Cannot allocate unsized type
-match arm value | Int32 as Float64 => clang: Cannot allocate unsized type
 match | pattern (_, _) => 21: Expected ')': Expected RParen, got Comma
 match | pattern (name, _) => 21: Expected ')': Expected RParen, got Comma
 match | pattern (number, _) => 21: Expected ')': Expected RParen, got Comma
@@ -122,24 +72,13 @@ match | pattern (or, _) => 21: Expected ')': Expected RParen, got Comma
 match | pattern (or, no match, _) => 21: Expected ')': Expected RParen, got Comma
 match | pattern (other number, _) => 21: Expected ')': Expected RParen, got Comma
 match | pattern (parentheses, _) => 21: Expected ')': Expected RParen, got Comma
-match | pattern Err(or, no match) => wrong value
-match | pattern Err(other number) => wrong value
-match | pattern Ok(or, no match) => wrong value
-match | pattern Ok(other number) => wrong value
-match | pattern Some(Some(or, no match)) => wrong value
-match | pattern Some(Some(other number)) => wrong value
-match | pattern Some(or, no match) => wrong value
-match | pattern Some(other number) => wrong value
-match | pattern [_, _] => clang: extractvalue operand must be aggregate type
-match | pattern [name, _] => clang: extractvalue operand must be aggregate type
-match | pattern [number, _] => clang: extractvalue operand must be aggregate type
-match | pattern [or, _] => clang: extractvalue operand must be aggregate type
-match | pattern [or, no match, _] => clang: extractvalue operand must be aggregate type
-match | pattern [other number, _] => clang: extractvalue operand must be aggregate type
-match | pattern [parentheses, _] => clang: extractvalue operand must be aggregate type
-match | pattern negative number => 21: Unsupported pattern start: Token { token_type: Minus, lexeme: "-", span: Span { start: 780, end: 781, line: 21, col: 49 } }
-match | pattern or, no match => wrong value
-match | pattern other text => wrong value
+match | pattern [_, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+match | pattern [name, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+match | pattern [number, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+match | pattern [or, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+match | pattern [or, no match, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+match | pattern [other number, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
+match | pattern [parentheses, _] => rejected: Rule { title: "unsupported pattern", message: "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`", span: Span { start: 7
 match | pattern struct { _ } => 21: Expected '=>' in match arm: Expected MatchArm, got LBrace
 match | pattern struct { name } => 21: Expected '=>' in match arm: Expected MatchArm, got LBrace
 match | pattern struct { number } => 21: Expected '=>' in match arm: Expected MatchArm, got LBrace
@@ -147,54 +86,13 @@ match | pattern struct { or } => 21: Expected '=>' in match arm: Expected MatchA
 match | pattern struct { or, no match } => 21: Expected '=>' in match arm: Expected MatchArm, got LBrace
 match | pattern struct { other number } => 21: Expected '=>' in match arm: Expected MatchArm, got LBrace
 match | pattern struct { parentheses } => 21: Expected '=>' in match arm: Expected MatchArm, got LBrace
-matched value | Float64 * => clang: Cannot allocate unsized type
-matched value | Float64 + => clang: Cannot allocate unsized type
-matched value | Float64 variable => clang: Cannot allocate unsized type
-matched value | Int32 as Float64 => clang: Cannot allocate unsized type
-panic in parser.rs: called … on an … value: ParseIntError { kind: PosOverflow } => the compiler crashes
-place: block value => rejected: TypeMismatch { expected: Con("Unit"), actual: Con("Int32")
-place: generic argument => clang: integer constant must have integer type
-place: last expression => wrong value
-send from conc | Float64 * => clang: Cannot allocate unsized type
-send from conc | Float64 + => clang: Cannot allocate unsized type
-send from conc | Float64 variable => clang: Cannot allocate unsized type
-send from conc | Int32 as Float64 => clang: Cannot allocate unsized type
-send | Float64 * => clang: Cannot allocate unsized type
-send | Float64 + => clang: Cannot allocate unsized type
-send | Float64 variable => clang: Cannot allocate unsized type
-send | Int32 as Float64 => clang: Cannot allocate unsized type
-struct field | Float64 * => clang: Cannot allocate unsized type
-struct field | Float64 + => clang: Cannot allocate unsized type
-struct field | Float64 variable => clang: Cannot allocate unsized type
-struct field | Int32 as Float64 => clang: Cannot allocate unsized type
-type: Option<Option<Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Option<Option<P>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Option<Option<Str>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Option<Result<Int32, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Option<Result<Int32, P>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Option<Result<Int32, Str>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Option<Result<P, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Option<Result<Str, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Option<Tuple<Int32, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Option<Tuple<P, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Option<Tuple<Str, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Option<ref chan<Int32>> => 19: Expected '>' after channel type: Expected GreaterThan, got ShiftRight
-type: Option<ref chan<P>> => 19: Expected '>' after channel type: Expected GreaterThan, got ShiftRight
-type: Option<ref chan<Str>> => 19: Expected '>' after channel type: Expected GreaterThan, got ShiftRight
-type: Result<Int32, Option<Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Result<Int32, Option<P>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Result<Int32, Option<Str>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Result<Int32, Result<Int32, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Result<Int32, Result<Int32, P>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Result<Int32, Result<Int32, Str>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Result<Int32, Result<P, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Result<Int32, Result<Str, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Result<Int32, Tuple<Int32, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Result<Int32, Tuple<P, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Result<Int32, Tuple<Str, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: Result<Int32, ref chan<Int32>> => 19: Expected '>' after channel type: Expected GreaterThan, got ShiftRight
-type: Result<Int32, ref chan<P>> => 19: Expected '>' after channel type: Expected GreaterThan, got ShiftRight
-type: Result<Int32, ref chan<Str>> => 19: Expected '>' after channel type: Expected GreaterThan, got ShiftRight
+place: generic argument => rejected: Rule { title: "generic function", message: "generic functions do not work yet: write `h0` for one type", span: Span { start: 716, end: 717, line: 19,
+type: Option<Tuple<Int32, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
+type: Option<Tuple<P, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
+type: Option<Tuple<Str, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
+type: Result<Int32, Tuple<Int32, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
+type: Result<Int32, Tuple<P, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
+type: Result<Int32, Tuple<Str, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
 type: Result<Tuple<Int32, Int32>, Int32> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
 type: Result<Tuple<P, Int32>, Int32> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
 type: Result<Tuple<Str, Int32>, Int32> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
@@ -227,28 +125,9 @@ type: [Tuple<Str, Int32>] => rejected: Unknown type 'Tuple', expected a struct/e
 type: ref Tuple<Int32, Int32> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
 type: ref Tuple<P, Int32> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
 type: ref Tuple<Str, Int32> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
-type: ref chan<Option<Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: ref chan<Option<P>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: ref chan<Option<Str>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: ref chan<Result<Int32, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: ref chan<Result<Int32, P>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: ref chan<Result<Int32, Str>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: ref chan<Result<P, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: ref chan<Result<Str, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: ref chan<Tuple<Int32, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: ref chan<Tuple<P, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: ref chan<Tuple<Str, Int32>> => 19: Expected '>' after type arguments: Expected GreaterThan, got ShiftRight
-type: ref chan<ref chan<Int32>> => 19: Expected '>' after channel type: Expected GreaterThan, got ShiftRight
-type: ref chan<ref chan<P>> => 19: Expected '>' after channel type: Expected GreaterThan, got ShiftRight
-type: ref chan<ref chan<Str>> => 19: Expected '>' after channel type: Expected GreaterThan, got ShiftRight
-value: && => 21: Expected expression, got LogicalAnd
-value: Float64 suffix => clang: integer constant must have integer type
-value: None => rejected: Binding 'None' not found while initializer (span 21:29 (757..761))
-value: a | b == c | d => 21: Expected expression, got BitwiseOr
-value: block as a value => rejected: TypeMismatch { expected: Con("Unit"), actual: Con("Int32")
+type: ref chan<Tuple<Int32, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
+type: ref chan<Tuple<P, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
+type: ref chan<Tuple<Str, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
 value: closure => 21: Expected expression, got BitwiseOr
-value: decimal => clang: integer constant must have integer type
 value: if as a value => 21: Expected expression, got If
-value: match with guard => rejected: Binding 'x' already consumed (initializer)
 value: text with a value inside => rejected: TypeMismatch { expected: Con("Str"), actual: Con("Int32")
-value: || => 21: Expected expression, got LogicalOr

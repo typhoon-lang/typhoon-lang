@@ -104,6 +104,7 @@ char    ty_buf_byte(SlabArena* arena, Buf* b, int64_t idx); /* 0 when out of ran
 void  ty_str_free_heap(TyStr* s);
 
 int64_t ty_str_len(TyStr* s);
+int32_t ty_str_eq(TyStr* a, TyStr* b);
 char    ty_str_byte(TyStr* s, int64_t idx);
 
 /* ── TyArray (dynamic array) ────────────────────────────────────────────────── */

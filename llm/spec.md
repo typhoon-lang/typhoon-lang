@@ -1131,7 +1131,7 @@ use myapp::services::auth
 use myapp::models::*
 ```
 
-Imported names are available unqualified within the file. Without a `use`, the full path is always valid:
+Imported names are available unqualified within the file. Without a `use`, the full path is always valid (not built yet):
 
 ```typhoon
 let user = myapp::models::User { name: "Alice", age: 30, tags: [] }

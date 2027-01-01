@@ -1,45 +1,7 @@
 /*
- * test_phase2_into_chan.c — Task 2.5
- *
- * "Write a test: into_chan produces the same bytes as direct read() in
- * the same order" and the backpressure half ("slow consumer, fast
- * sender; confirm no OOM; confirm sender slows down"). Genuinely
- * unblocked now that scheduler.h and ty_net.h are available.
- *
- * The top-level spawn/arena pattern (ty_spawn from bare main() after
- * ty_sched_init(), passing NULL as ty_spawn's first argument since it's
- * ignored) is now confirmed against scheduler.c — see
- * test_phase2_coroutine_loopback.c's header for the full detail, not
- * repeated here.
- *
- * ============================== ASSUMPTIONS ==============================
- * One real, still-unconfirmed assumption remains, specific to this file:
- * the element type/size of the `chan<Buf>` that __ty_rt__ReadSocket__into_chan
- * hands back. scheduler.c doesn't touch ty_net.c's socket_reader_coro (the
- * internal reader into_chan spawns), so the exact `ty_chan_new(elem_size,
- * cap)` call it makes internally still isn't confirmed. Betting on
- * `sizeof(Buf*)` — i.e. each `ty_chan_recv` fills a `Buf*`-sized slot
- * with one chunk's `Buf*` — on the strength that Buf is used
- * exclusively by pointer everywhere else confirmed in this codebase
- * (ty_buf_new returns `Buf*`, buf.ty's whole API is `Buf`-by-value at
- * the Typhoon level which lowers to a pointer, per the ABI conventions
- * seen elsewhere). If the real element is an inline `Buf` value instead
- * of a pointer, `ty_chan_recv`'s `out` buffer size below is wrong and
- * this won't compile/will misread memory — flagging clearly rather than
- * silently shipping it as certain.
- *
- * To read each received Buf's contents without touching its fields
- * directly (Buf's exact struct layout isn't confirmed public — same
- * class of mistake `TyFile` caught earlier this session when its real
- * header turned out to declare it opaque), this converts each Buf to a
- * TyStr via the confirmed non-static ty_buf_into_str, then reads via
- * the confirmed non-static ty_str_len/ty_str_byte. All three were
- * directly observed (not static) in ty_mem.c earlier in this
- * conversation, and ty_buf_into_str is independently confirmed by
- * buf.ty's own extern "C" block — but none of the three appear in any
- * header I've been given, so they're forward-declared by hand below,
- * same as ty_net.c's split_host_port has no header of its own.
- * ==========================================================================
+ * test_phase2_read_half.c — the read half of a socket gives every byte once and
+ * in order, in small pieces, and also when the other side sends faster than we
+ * read. Closing the write half alone already tells the other side.
  */
 
 #include "ty_net.h"
@@ -65,13 +27,7 @@ typedef int test_sock_t;
 #endif
 
 #define TEST_PORT 30383
-#define CHUNK_SIZE 16   /* small on purpose: forces many chunks through
-                           the channel for a short payload, exercising
-                           more of the chunking/reassembly path than one
-                           big chunk would */
-#define CHAN_CAP 2      /* small on purpose: for the backpressure test,
-                           this is what should make the sender's OS
-                           socket buffer (and therefore TCP) push back */
+#define CHUNK_SIZE 16 /* small on purpose: many reads for a short payload */
 
 static void close_test_sock(test_sock_t s) {
 #if defined(_WIN32)
@@ -88,7 +44,7 @@ static TyStr make_str(const char* s) {
   return str;
 }
 
-/* ── Test 1: into_chan reassembles the same bytes, in order ─────────────── */
+/* ── Test 1: the same bytes, in order ───────────────────────────────────── */
 
 typedef struct {
   TyNetwork* net;
@@ -124,26 +80,19 @@ static void order_server_coro(void* task, void* arg) {
   __ty_rt__Socket__split(task, accepted.value, &halves);
   assert(halves.read != NULL && halves.write != NULL);
 
-  struct TyChan* chunks = __ty_rt__ReadSocket__into_chan(
-      task, halves.read, CHUNK_SIZE, CHAN_CAP);
-  assert(chunks != NULL);
-
-  /* Let spawned reader run and post first recv before client sends. */
-  ty_yield();
-
   ready = 2;
   ty_chan_send(arena, ctx->ready_chan, &ready);
 
-  /* Drain until the channel reports closed-and-drained (-1). */
   for (;;) {
-    Buf* chunk = NULL;
-    int rc = ty_chan_recv(arena, chunks, &chunk);
-    if (rc == -1) break;
-    assert(rc == 1 && "expected either an item or closed-and-drained, not 0 (empty) — "
-        "ty_chan_recv should block cooperatively rather than return 0 here");
-    assert(chunk != NULL);
+    TyResult_Buf_i32 got;
+    __ty_rt__ReadSocket__read_buf(task, halves.read, CHUNK_SIZE, &got);
+    if (got.tag) {
+      assert(got.err == 0 && "the other side closed, nothing went wrong");
+      break;
+    }
+    assert(got.value->len > 0 && got.value->len <= CHUNK_SIZE);
 
-    TyStr* piece = ty_buf_into_str(arena, chunk);
+    TyStr* piece = ty_buf_into_str(arena, got.value);
     assert(piece != NULL);
     int64_t piece_len = ty_str_len(piece);
     assert(ctx->reassembled_len + piece_len <= (int64_t)sizeof(ctx->reassembled));
@@ -152,7 +101,6 @@ static void order_server_coro(void* task, void* arg) {
     }
     ctx->reassembled_len += piece_len;
     ctx->chunk_count++;
-    ty_str_free_heap(piece);
   }
 
   /* Closing only the write half must already give the peer EOF. */
@@ -193,7 +141,7 @@ static void order_client_coro(void* task, void* arg) {
 
   /* Send in small, deliberately awkward pieces rather than one write —
    * exercises reassembly across multiple underlying TCP reads, not
-   * just across into_chan's own chunk_size boundaries. */
+   * just across the sizes that the server asks for. */
   size_t total = strlen(ORDER_MSG);
   size_t sent = 0;
   while (sent < total) {
@@ -229,7 +177,7 @@ static void order_client_coro(void* task, void* arg) {
   close_test_sock(c); /* triggers EOF on the server's read side */
 }
 
-static void test_into_chan_order(void) {
+static void test_read_half_order(void) {
   ty_net_init();
   ty_sched_init();
 
@@ -253,11 +201,10 @@ static void test_into_chan_order(void) {
   ty_chan_close(ctx.ready_chan);
   ty_sched_shutdown();
   ty_net_shutdown();
-  printf("[phase2] into_chan byte-order reassembly — PASS\n");
+  printf("[phase2] read half byte-order reassembly — PASS\n");
 }
 
-/* ── Test 2: slow consumer + small channel cap ⇒ sender observably
- * slows down (backpressure), and nothing grows unbounded ─────────────── */
+/* ── Test 2: a sender that is faster than the reader ────────────────────── */
 
 typedef struct {
   TyNetwork* net;
@@ -267,12 +214,7 @@ typedef struct {
   volatile int server_finished;
 } BackpressureCtx;
 
-#define BP_TOTAL_BYTES (CHUNK_SIZE * 40) /* enough chunks that a
-                                             CHAN_CAP=2 channel will
-                                             fill and force the internal
-                                             reader coroutine to block
-                                             on ty_chan_send well before
-                                             the client finishes sending */
+#define BP_TOTAL_BYTES (CHUNK_SIZE * 40)
 
 static void bp_server_coro(void* task, void* arg) {
   BackpressureCtx* ctx = (BackpressureCtx*)arg;
@@ -292,21 +234,18 @@ static void bp_server_coro(void* task, void* arg) {
 
   TySplitResult halves;
   __ty_rt__Socket__split(task, accepted.value, &halves);
-  struct TyChan* chunks = __ty_rt__ReadSocket__into_chan(
-      task, halves.read, CHUNK_SIZE, CHAN_CAP);
-  assert(chunks != NULL);
-
   for (;;) {
-    Buf* chunk = NULL;
-    int rc = ty_chan_recv(arena, chunks, &chunk);
-    if (rc == -1) break;
-    assert(rc == 1);
-    assert(chunk != NULL);
+    TyResult_Buf_i32 got;
+    __ty_rt__ReadSocket__read_buf(task, halves.read, CHUNK_SIZE, &got);
+    if (got.tag) {
+      assert(got.err == 0 && "the other side closed, nothing went wrong");
+      break;
+    }
+    assert(got.value->len > 0 && got.value->len <= CHUNK_SIZE);
 
-    TyStr* piece = ty_buf_into_str(arena, chunk);
+    TyStr* piece = ty_buf_into_str(arena, got.value);
     ctx->total_bytes_received += ty_str_len(piece);
     ctx->chunks_received++;
-    ty_str_free_heap(piece);
   }
 
   __ty_rt__ReadSocket__close(task, halves.read);
@@ -353,7 +292,7 @@ static void bp_client_coro(void* task, void* arg) {
   close_test_sock(c);
 }
 
-static void test_into_chan_backpressure(void) {
+static void test_read_half_backpressure(void) {
   ty_net_init();
   ty_sched_init();
 
@@ -372,16 +311,14 @@ static void test_into_chan_backpressure(void) {
       BP_TOTAL_BYTES, (long long)ctx.total_bytes_received, ctx.chunks_received);
 
   assert(ctx.server_finished &&
-      "should complete without deadlock, OOM, or crash even with a "
-      "small channel cap and a payload much larger than it");
+      "should complete without deadlock, OOM, or crash");
   assert(ctx.total_bytes_received == BP_TOTAL_BYTES &&
-      "no bytes should be lost or duplicated despite the channel "
-      "filling and the reader blocking mid-stream");
+      "no bytes should be lost or duplicated");
 
   ty_chan_close(ctx.ready_chan);
   ty_sched_shutdown();
   ty_net_shutdown();
-  printf("[phase2] into_chan backpressure, no data loss (%d chunks, %lld bytes) — PASS\n",
+  printf("[phase2] read half backpressure, no data loss (%d chunks, %lld bytes) — PASS\n",
       ctx.chunks_received, (long long)ctx.total_bytes_received);
 }
 
@@ -389,8 +326,8 @@ static void test_into_chan_backpressure(void) {
 
 int main(void) {
   setbuf(stdout, NULL);
-  test_into_chan_order();
-  test_into_chan_backpressure();
-  printf("[phase2] All into_chan tests PASSED\n");
+  test_read_half_order();
+  test_read_half_backpressure();
+  printf("[phase2] All read half tests PASSED\n");
   return 0;
 }

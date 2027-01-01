@@ -10,17 +10,7 @@ struct Socket {}
 struct ReadSocket {}
 struct WriteSocket {}
 
-// ReadSocket/WriteSocket/SocketHalves — Task 2.5. Socket.consume() (below)
-// sent one channel op per BYTE (chan<Int8>), the opposite of D4's
-// chunk-based backpressure model, and its C implementation
-// (__ty_rt__Socket__consume) has been deleted from ty_net.c — this
-// extern declaration is now dead and calling it will fail to link.
-// split()/into_chan() is the replacement.
-//
-// Named struct instead of an anonymous tuple return for Socket.split():
-// field access (self.ar-style) is confirmed syntax in this codebase;
-// tuple destructuring isn't confirmed anywhere I've seen, so this is the
-// lower-risk choice. Field names match TySplitResult in ty_net.c exactly.
+// One task can read while another writes: each gets a half.
 struct SocketHalves {
   read: ReadSocket,
   write: WriteSocket,
@@ -45,6 +35,17 @@ impl Listener {
 }
 
 impl Socket {
+  // Waits until something arrives and gives what there is, at most `max` bytes.
+  // `Err(0)` when the other side has closed.
+  fn read(self: Socket, max: Int64) -> Result<Buf, Int32> {
+    return __ty_rt__Socket__read_buf(self, max);
+  }
+
+  // Writes all of it, and gives its length.
+  fn write(self: Socket, s: Str) -> Result<Int32, Int32> {
+    return __ty_rt__Socket__write_str(self, s);
+  }
+
   fn split(self: Socket) -> SocketHalves {
     return __ty_rt__Socket__split(self);
   }
@@ -55,11 +56,8 @@ impl Socket {
 }
 
 impl ReadSocket {
-  // Spawns the reader coroutine in ty_net.c and returns the channel
-  // immediately (fire-and-forget) — chunk_size bytes per read, cap
-  // chunks of backpressure buffering in the channel.
-  fn into_chan(self: ReadSocket, chunk_size: Int64, cap: Int64) -> ref chan<Buf> {
-    return __ty_rt__ReadSocket__into_chan(self, chunk_size, cap);
+  fn read(self: ReadSocket, max: Int64) -> Result<Buf, Int32> {
+    return __ty_rt__ReadSocket__read_buf(self, max);
   }
 
   fn close(self: ReadSocket) {
@@ -68,17 +66,8 @@ impl ReadSocket {
 }
 
 impl WriteSocket {
-  // LOWER CONFIDENCE than the rest of this file: __ty_rt__WriteSocket__write
-  // exists in ty_net.c and delegates straight to Socket__write's logic, but
-  // Socket.read/Socket.write themselves were never in this file to begin
-  // with (only consume/close were) — so I have no existing Typhoon-level
-  // precedent in net.ty for how a buffer parameter or a plain (non-Result
-  // wrapping a resource type) Result<Int32, Int32> should look here. This
-  // is my best-effort match to the established Result<T, Int32> pattern
-  // used elsewhere in this file, not a confirmed convention for this
-  // specific shape.
-  fn write(self: WriteSocket, buf: Str, len: Int32) -> Result<Int32, Int32> {
-    return __ty_rt__WriteSocket__write(self, buf, len);
+  fn write(self: WriteSocket, s: Str) -> Result<Int32, Int32> {
+    return __ty_rt__WriteSocket__write_str(self, s);
   }
 
   fn close(self: WriteSocket) {
@@ -93,8 +82,10 @@ extern "C" {
     fn __ty_rt__Listener__close(self: Listener)
     fn __ty_rt__Socket__close(self: Socket)
     fn __ty_rt__Socket__split(self: Socket) -> SocketHalves
-    fn __ty_rt__ReadSocket__into_chan(self: ReadSocket, chunk_size: Int64, cap: Int64) -> ref chan<Buf>
+    fn __ty_rt__Socket__read_buf(self: Socket, max: Int64) -> Result<Buf, Int32>
+    fn __ty_rt__Socket__write_str(self: Socket, s: Str) -> Result<Int32, Int32>
+    fn __ty_rt__ReadSocket__read_buf(self: ReadSocket, max: Int64) -> Result<Buf, Int32>
     fn __ty_rt__ReadSocket__close(self: ReadSocket)
-    fn __ty_rt__WriteSocket__write(self: WriteSocket, buf: Str, len: Int32) -> Result<Int32, Int32>
+    fn __ty_rt__WriteSocket__write_str(self: WriteSocket, s: Str) -> Result<Int32, Int32>
     fn __ty_rt__WriteSocket__close(self: WriteSocket)
 }

@@ -32,7 +32,7 @@ Typhoon is a systems language built around four principles working together:
 
 **Correctness by construction.** Errors are values. Null does not exist. Pattern matching is exhaustive. The type system makes illegal states unrepresentable.
 
-**Ownership without ceremony.** Memory is managed through linear types — each value has exactly one owner at a time. There are no garbage collectors, no borrow annotations, and no lifetime parameters in the common case. Region inference handles what Rust requires you to spell out.
+**Ownership without ceremony.** What a method can change has exactly one owner at a time; everything else is a value and shared freely (§10). There are no garbage collectors, no borrow annotations, and no lifetime parameters in the common case. Region inference handles what Rust requires you to spell out.
 
 **Mutation is explicit and local.** External state changes are expressed through merge expressions that consume and replace bindings. Internal mutation inside a function body is unrestricted. The boundary between the two is enforced by the type system.
 
@@ -253,7 +253,7 @@ A type is *size-dynamic* if it can grow at runtime (growable arrays `[T]` with `
 | `let mut` | size-stable    | **heap**   |
 | `let mut` | size-dynamic   | **heap**   |
 
-The programmer never writes `new`, `Box`, `alloc`, or `free`. Deallocation is inserted by the compiler at the point a linear binding is consumed (see §10).
+The programmer never writes `new`, `Box`, `alloc`, or `free`. Memory is freed at the latest when its task ends, and earlier where the compiler sees that nothing uses it.
 
 ```typhoon
 let point  = Point { x: 1.0, y: 2.0 }  // stack — immutable, size-stable
@@ -270,7 +270,7 @@ let more = nums + 4                     // legal — a new array, nums is unchan
 
 Each task owns a **private slab** — a contiguous virtual memory region reserved at task spawn time (default 4 MB, configurable). Allocation within a slab uses a bump pointer: incrementing a counter is the entire allocation cost.
 
-Within a slab, a **size-class free list** handles mid-task deallocation from linear consumption:
+Within a slab, a **size-class free list** handles mid-task deallocation of what the compiler drops:
 
 - 8 size classes: 8, 16, 32, 64, 128, 256, 512 bytes, and one large-object class.
 - Freed objects are returned to their size class and immediately reusable.
@@ -290,7 +290,7 @@ Each slab allocation carries a **header cookie** — an 8-byte `SlotCookie` plac
 
 Every `SlabArena` gets a `generation` that no other arena in the program has had. Every allocation writes it into its cookie. When a task dies, `slab_arena_free()` **sets the arena's generation to 0** before releasing memory, and the next task to use that memory gets a new one. Any external pointer into the dead slab now carries a stale cookie; the next access (or explicit `slab_verify_generation()` check) detects the mismatch and aborts.
 
-This is a **safety check**, not a garbage collection mechanism. It fits the linear model without adding write barriers or scan overhead to the hot path. The cost is one integer compare on free/verify — allocation remains a pure bump-pointer increment.
+This is a **safety check**, not a garbage collection mechanism. It works without adding write barriers or scan overhead to the hot path. The cost is one integer compare on free/verify — allocation remains a pure bump-pointer increment.
 
 ### `ref T` — Shared Ownership
 
@@ -299,7 +299,7 @@ When data genuinely needs to be shared across tasks, wrap it in `ref T`:
 ```typhoon
 let config = ref(Config::load())  // allocate a shared reference
 let c2     = config.clone()       // cheap — increments reference count only
-conc { worker(c2) }               // c2 moved into task; config still valid here
+conc { worker(c2) }               // both tasks may read it
 ```
 
 `ref T` allocates on the global allocator (not the slab) and is freed when its reference count reaches zero. The content of a `ref T` is always **immutable**. For shared mutable state, use `ref Mutex<T>` — mutability is explicit at the type level.
@@ -449,12 +449,10 @@ use http::{Server, Request, Response}
 
 ```typhoon
 let name: Type = expr   // immutable, type annotation optional
-let mut name = expr     // mutable — heap allocated, liveness not tracked
+let mut name = expr     // may be assigned again
 ```
 
-`let` bindings are **linear** — consumed on first use (move or function call). The compiler tracks liveness. Using a consumed binding is a compile error.
-
-`let mut` bindings are **local** — they may be reassigned freely within their scope. They are never moved; they die at scope end. Their mutation never escapes the function.
+A `let` name always stands for the same thing. A `let mut` name may be assigned again, and so may its fields and elements. Assignment never changes anything outside the function, or what another name shows. What may be used after it is stored or passed on is decided by its type, not by `let` or `let mut` (see §10).
 
 ### Assignment
 
@@ -489,10 +487,11 @@ The compiler appends, joins and assigns in place when no other name can see the 
 
 ```typhoon
 for item in collection {
-  // item is a copy of each element
-  // collection is consumed by the loop
+  // item is each element in turn
 }
 ```
+
+The loop looks at the collection, which is still there afterwards, unless the body gives away an element that has one owner (see §10). An array of values is gone through as it was when the loop started; an array of things with one owner cannot change during its loop.
 
 Iteration is defined by the `Iter` interface. Built-in collections implement it.
 
@@ -609,12 +608,12 @@ Pipe is purely syntactic. It is eliminated during AST lowering before type check
 
 ### Merge Expression
 
-The only mechanism for producing a modified copy of a struct or array from outside a function. The source binding is **consumed** — it becomes invalid after the merge.
+The only mechanism for producing a modified copy of a struct or array from outside a function. The source stays as it was, except for fields with one owner that the merge does not replace: those move to the new struct (see §10).
 
 ```typhoon
 // Struct merge
 let user = User { name: "Alice", age: 30, tags: [] }
-let user = { ...user, age: 31 }       // user (old) consumed; user (new) is live
+let user = { ...user, age: 31 }       // the name now stands for the new user
 // println(user.name)  ← still valid — refers to the new user
 
 // Nested merge
@@ -624,7 +623,7 @@ let company = { ...company, ceo: { ...company.ceo, age: 46 } }
 let cart = { ...cart, items: [...cart.items, new_item] }
 ```
 
-Merge is not a general mutation mechanism. It produces a new value from an old one. The compiler optimizes this to in-place mutation when it can prove single ownership (which it usually can, because the source is consumed).
+Merge is not a general mutation mechanism. It produces a new value from an old one. The compiler optimizes this to in-place mutation when no other name can see the old value.
 
 ### Try Expression (`?`)
 
@@ -831,78 +830,66 @@ impl From<DbError> for AppError {
 
 ## 10. Ownership and Liveness
 
-### Linear Types
+### The Three Rules
 
-Every `let` binding is **linear**: it must be used exactly once. The compiler tracks a *live set* of bindings per scope. A binding is removed from the live set when it is consumed. Using a consumed binding is a compile error.
-
-```typhoon
-let a = User { name: "Alice", age: 30, tags: [] }
-let b = a                    // a is consumed — moved into b
-// println(a.name)           ← compile error: a was moved
-
-let c = b.clone()            // explicit deep copy — b still live
-println(b.name)              // ok
-```
-
-### Consumption Points
-
-A binding is consumed at:
-
-- Assignment to another `let` binding: `let b = a`
-- Function call: `greet(a)` — a shallow copy is passed; the original is consumed
-- Merge source: `{ ...a, age: 31 }` — a is consumed
-- `conc` block capture: the binding is consumed in the enclosing scope
-- Channel send: `ch.send(a)` — ownership transfers into the channel
-
-### Shallow Copy Semantics
-
-Function arguments receive a **shallow copy** of the value. For size-stable types (structs of primitives, fixed arrays), this is a stack copy and is trivially cheap. For heap-containing types (growable arrays, `Buf`, `Map`), the copy copies the fat pointer — the underlying heap data is not duplicated.
-
-This is safe because the original binding is simultaneously consumed. There is never a moment where two live bindings point to the same heap data. Aliasing is impossible by construction.
-
-To intentionally duplicate heap data, call `.clone()`. This performs a full deep copy and is always explicit.
-
-### Conditional and Loop Consumption
-
-A binding consumed in one branch must be consumed in all branches:
+1. **If a method can change it, it has one owner. If nothing can change it, share it freely.**
+   `Buf`, `File`, `Socket`, `Listener`, the two halves of a socket, and every struct, array, option or enum that holds one of them have one owner. Numbers, `Str`, and arrays, structs and options of those are values. Handles that are made for sharing, such as channels and `Stdout`, are the exception (see below).
+2. **`=` needs `let mut`, whatever the type. A method call never does.** `x[0] = 6` changes the variable `x`, and no other name sees it. `b.push_str("a")` changes the `Buf` itself, also with a plain `let b`.
+3. **A function or method only uses what you pass to it, unless it keeps it, finishes it or gives it away.** The compiler finds out which, through any number of calls. `close`, `split` and `toStr` finish it.
 
 ```typhoon
-let x = make_value()
+let a = "text"
+let b = a                    // a value: both names can be used
 
-// This is a compile error — x is consumed in the if branch but not the else
-if cond {
-  use_value(x)    // x consumed here
-} else {
-  // x not consumed — liveness mismatch
-}
-
-// Correct: consume in both branches
-if cond {
-  use_value(x)
-} else {
-  drop(x)         // explicit discard
-}
+let f = open("log.txt", 4)?
+write_header(f)              // only uses f
+let g = f                    // f is given away
+// f.write("x")              ← compile error: `f` was given away on line 6
+g.close()                    // finishes it
 ```
 
-In a `for` loop, the iteration variable is consumed each iteration. The collection itself is consumed by the loop.
+### What Gives Something Away
 
-### `let mut` Bindings and Escape
+For a thing with one owner: `let b = a`, putting it in a struct, array or variant, `return`, `conc` and `send`. The old name cannot be used again, unless it is a `let mut` variable that is assigned first.
 
-`let mut` bindings live and die with their scope. They are never moved, never passed to the liveness checker, and are freed at scope exit. They exist purely for local computation:
+- Fields count separately. After `let w = h.write`, `h.read` is still there, but `h` as a whole is not.
+- `match`, `if let`, `let … else` and `for` look without taking; `?` takes. Giving away a name they bind gives away that part.
+- One element cannot be given away from an array. A `for` whose body gives away its element gives up the whole array.
+- `{ ...r, file: g }` takes from `r` only the fields it does not replace.
+- Everything named in a call, struct, array, variant or `+` goes away once all of it is evaluated, so `Msg { body: b, size: b.length() }` works. One call cannot get the same thing twice if it gives either away.
+- A name that looks into a variable cannot be used after that variable is assigned. `xs += v` only adds, so names that look at an element of `xs` stay.
+
+### Branches and Loops
+
+After an `if` or `match`, what any branch gave away is gone, unless that branch left the code around it:
+
+```typhoon
+if done {
+  f.close()
+  return 0
+}
+f.write("more")              // fine: the branch that closed f returned
+```
+
+What the body of a loop gives away must be there again for the next round. Nothing with one owner can be given away or replaced in a guard, or to the right of `&&` and `||`, because that code may not run.
+
+### Parameters
+
+What a function gets cannot be assigned to. It returns a changed value, or makes a copy of its own with `let mut xs = xs`:
 
 ```typhoon
 fn sum(nums: [Int32]) -> Int32 {
   let mut total = 0
   for n in nums { total += n }
-  total    // pure Int32 returned — no mut escapes
+  return total
 }
 ```
 
-The function's signature `([Int32]) -> Int32` is purely functional from the outside. The internal `mut` is an implementation detail.
+A function may still call methods that change what it gets, such as adding to a `Buf`. The caller sees that, and still has the `Buf`.
 
-### `ref T` and the Escape Hatch
+### Shared Handles
 
-When aliasing is genuinely required (shared configuration, read-only reference data), use `ref T`. Cloning an `ref T` is cheap (atomic reference count increment). The data is freed when the last `ref` is dropped.
+Channels and other `ref` values, `Stdout`, `Stdin` and `Network` may be used through any number of names and in any number of tasks. `ref T` holds only values. One `print` or `println` is written at once and whole, and one `read_line` gives one whole line to one task.
 
 ---
 
@@ -910,30 +897,22 @@ When aliasing is genuinely required (shared configuration, read-only reference d
 
 ### `conc` Blocks
 
-`conc { }` spawns a lightweight coroutine. Bindings closed over are moved into the coroutine — they are consumed in the enclosing scope at the `conc` statement.
+`conc { }` spawns a lightweight coroutine. It follows the rules of §10 for every variable that its body names, `let` or `let mut`: the task gets its own copy of a value, made when the task starts, and things with one owner are given away to it. Of a struct, it takes only the parts that its body names.
 
 ```typhoon
-let data = fetch_data()
-
-conc {
-  // data is moved here — consumed in parent
-  let result = process(data)
-  results_ch.send(result)
+let log = open("log.txt", 4)?
+let mut i = 0
+while i < 3 {
+  conc { results_ch.send(work(i)) }  // each task has its own i
+  i += 1
 }
-
-// println(data)  ← compile error: data was moved into conc block
+conc { log.write("started") }
+// log.write("x")  ← compile error: `log` was given to a task on line 7
 ```
 
-**The Isolation Guard Mechanism**
+**Isolation.** Two tasks never share anything that can change. A task cannot assign to a variable from outside: it has its own copy, and sends a result on a channel. A task that waits for a variable to change, as in `while !stop {}`, therefore never ends.
 
-The core safety rule of Typhoon is that `mut` is a local-only permission that cannot cross the "Isolation Boundary" of a `conc` block.
-
-*   **Capture Analysis:** When the compiler encounters a `conc` statement, it inspects the bindings being moved into the block.
-*   **The Restriction:** Any variable marked as `mut` in the parent scope is forbidden from appearing in these move captures.
-*   **The Workflow:**
-    *   A user can mutate a local variable (e.g., building a list).
-    *   To send it to a concurrent task, they must "freeze" it by re-binding it as an immutable linear type: `let frozen_data = my_mut_data`.
-    *   Only `frozen_data` can be moved into the `conc` block.
+What a task allocates stays in memory until the task ends. Give each piece of a long job its own task.
 
 Coroutines are **stackful** — each has its own 128 KB stack, of which only the pages it touches take up memory, below which a guard page turns an overflow into an error message. Stacks and the start of each task's slab are allocated in blocks of 64 tasks. They are multiplexed onto a fixed pool of OS threads by the M:N scheduler (one thread per hardware core by default).
 
@@ -941,24 +920,38 @@ Scheduling is cooperative at I/O operations (blocked `chan.recv()`, blocked `cha
 
 ### Channels
 
-`chan<T>` is a typed, bounded channel. Ownership of a value transfers through the channel — sending moves the value in, receiving moves it out.
+`chan<T>` is a typed, bounded channel. Sending copies a value, and gives away a thing with one owner. Without a capacity it has room for 64 messages.
 
 ```typhoon
 let ch = chan<Int32>()           // unbuffered (capacity 0)
 let ch = chan<Int32>(16)         // buffered (capacity 16)
 
 // Send — blocks if channel is full
-ch.send(value)
+ch.send(value)             // Bool: false if the channel is closed
 
 // Receive — blocks until a value is available
-let value = ch.recv()
+let value = ch.recv()      // Option<T>: None if the channel is closed and empty
+
+// Nothing more will come
+ch.close()
 
 // Non-blocking variants never wait and return Option
-let maybe = ch.try_send(value)  // Option<()>: None if the channel is full
+let maybe = ch.try_send(value)  // Option<()>: None if the channel is full or closed
 let maybe = ch.try_recv()       // Option<T>: None if the channel is empty
 ```
 
-`chan<T>` is itself a linear resource — it is consumed when moved into a `conc` block. The type system prevents a closed channel from being used.
+`close` is for the receivers: they still get what is in the channel, and then `None`. Tasks that wait in `recv` or `send` go on at once. Any user of a channel may close it, and closing it again does nothing. With several senders, close it after the last one is done, for example when each has reported on another channel. What is sent to a closed channel is lost, also when it has one owner.
+
+```typhoon
+conc {
+  for job in list { jobs.send(job) }
+  jobs.close()
+}
+while true {
+  let Some(job) = jobs.recv() else { break }
+  run(job)
+}
+```
 
 A channel, with any messages still in it, is freed when nothing uses it any more. Its users are the tasks that created, captured or received it, each until it ends, and the messages that hold it. A channel created with `let` and only sent to, received from or captured by `conc` in its block stops being used by that task at the end of the block, so a loop can create one per iteration. Channels that hold each other in unread messages are not freed until the program ends.
 
@@ -1000,10 +993,10 @@ conc process_orders([{ID: "orderID"}])?
 
 Data races are **impossible by construction**:
 
-- `conc` blocks capture by move — no binding is simultaneously live in two coroutines.
-- Channels transfer ownership — the sender loses access when the value is sent.
+- `conc` copies values and gives away what has one owner — no two coroutines can reach the same changeable thing.
+- Channels do the same: the sender loses access to what has one owner.
 - `ref T` content is immutable (mutation requires `Mutex<T>` wrapping, which is a separate type).
-- The liveness checker enforces all of the above at compile time.
+- The ownership check enforces all of the above at compile time.
 
 ---
 
@@ -1099,6 +1092,8 @@ fn main(net: Network) -> Result<(), AppError> {
 }
 ```
 
+The program ends when `main` returns, with its value as the exit code. Tasks that are still running stop where they are, so `main` waits for the results it needs on a channel. What was printed before is always written whole.
+
 ### Project Manifest (`typhoon.toml`)
 
 ```toml
@@ -1187,7 +1182,7 @@ C runtime exports are intentionally minimal:
 
 - `ty_sys_write(fd: Int32, ptr: Str, n: Int64) -> Int64`
 - `ty_sys_read(fd: Int32, ptr: Ptr<Byte>, cap: Int64) -> Int64`
-- `ty_stdout_new()`, `ty_stdin_new()` — per-instance handle constructors. Each holds its own `Buf*` plus a Windows console handle (where applicable). **No global buffer** — two `Stdout{}` instances in two coroutines produce two independent buffers; concurrency is safe.
+- `ty_stdout_new()`, `ty_stdin_new()` — per-instance handle constructors. Each task prints from a buffer of its own, and a lock keeps each `print` whole. There is one `Stdin` for the program, so what was read ahead reaches whoever reads next.
 - `ty_stdout_flush(self)`, `ty_stdout_getbuf(self) -> Buf` — instance methods.
 - `ty_buf_new`, `ty_buf_push_byte`, `ty_buf_push_str`, `ty_buf_into_str`, `ty_str_len`, `ty_str_byte` — buffer + string primitives. All other formatting (integer-to-string, percent-spec parsing) is **pure Typhoon** in `crates/stdlib/src/std/io.ty`.
 
@@ -1368,7 +1363,7 @@ enum SeekPos {
 }
 ```
 
-**`File`** (linear)
+**`File`** (one owner)
 ```typhoon
 fn fs::open(path: Str, mode: Mode) -> Result<File, IoError>
 
@@ -1396,27 +1391,43 @@ impl Listener {
 }
 
 impl Socket {
-  fn read(self, buf: Buf) -> (Socket, Buf, Result<Int32, IoError>)
-  fn write(self, buf: Buf) -> (Socket, Buf, Result<Int32, IoError>)
-  fn read_vectored(self, bufs: [Buf]) -> (Socket, [Buf], Result<Int32, IoError>)
-  fn write_vectored(self, bufs: [Buf]) -> (Socket, [Buf], Result<Int32, IoError>)
-  fn split(self) -> (ReadSocket, WriteSocket)
+  fn read(self, max: Int64) -> Result<Buf, Int32>
+  fn write(self, s: Str) -> Result<Int32, Int32>
+  fn read_vectored(self, bufs: [Buf]) -> Result<Int32, Int32>    // not built yet
+  fn write_vectored(self, bufs: [Buf]) -> Result<Int32, Int32>   // not built yet
+  fn split(self) -> SocketHalves        // { read: ReadSocket, write: WriteSocket }
   fn close(self) -> ()
 }
 
 impl ReadSocket {
-  fn read(self, buf: Buf) -> (ReadSocket, Buf, Result<Int32, IoError>)
-  fn read_vectored(self, bufs: [Buf]) -> (ReadSocket, [Buf], Result<Int32, IoError>)
-  fn into_chan(self, chunk_size: Int32, cap: Int32) -> chan<Buf>
+  fn read(self, max: Int64) -> Result<Buf, Int32>
+  fn read_vectored(self, bufs: [Buf]) -> Result<Int32, Int32>    // not built yet
   fn close(self) -> ()
 }
 
 impl WriteSocket {
-  fn write(self, buf: Buf) -> (WriteSocket, Buf, Result<Int32, IoError>)
-  fn write_vectored(self, bufs: [Buf]) -> (WriteSocket, [Buf], Result<Int32, IoError>)
+  fn write(self, s: Str) -> Result<Int32, Int32>
+  fn write_vectored(self, bufs: [Buf]) -> Result<Int32, Int32>   // not built yet
   fn close(self) -> ()
 }
 ```
+
+- `read` waits until something arrives and gives what there is, at most `max` bytes and never more than 1 MB at once. It gives `Err(0)` when the other side has closed, and the system's error code when something went wrong. Messages have no borders: one `write` can arrive in several reads.
+- `write` writes all of it.
+- Either side can `close`. What was written before still arrives, and then the other side's `read` gives `Err(0)`. Read first what the other side sent: with unread data left, the system may cut the connection and lose what you wrote last.
+- `split` is for reading in one task and writing in another. Each half has one owner and is closed on its own. Closing the write half tells the other side that nothing more will come, while the read half can still read.
+
+```typhoon
+fn echo(socket: Socket) {
+  while true {
+    let Ok(data) = socket.read(4096) else { break }
+    let Ok(n) = socket.write(data.toStr()) else { break }
+  }
+  socket.close()
+}
+```
+
+A socket has one owner, so no other task can close it while its owner waits in `read`.
 
 **`stdin` / `stdout` / `stderr`**
 ```typhoon
@@ -1505,7 +1516,7 @@ Virtual address space per task:
   
   bump_ptr starts at slab_start
   Allocation = bump_ptr += align_up(size); return old bump_ptr
-  Linear free = return to size-class free list
+  Early free  = return to size-class free list
   Task death = bump_ptr = slab_start (entire slab reclaimed in one op)
 ```
 
@@ -1549,7 +1560,7 @@ PGO (optional)   profile-guided optimization for hot path specialization
 Native binary / WebAssembly
 ```
 
-Linear types provide LLVM with strong aliasing information. Every non-`ref` pointer gets `noalias`. The optimizer can freely reorder loads, eliminate redundant reads, and vectorize loops over arrays.
+Ownership provides LLVM with strong aliasing information. Every non-`ref` pointer gets `noalias`. The optimizer can freely reorder loads, eliminate redundant reads, and vectorize loops over arrays.
 
 **Overflow:** In debug builds, integer arithmetic uses LLVM's `nsw`/`nuw` poison value semantics — overflow produces a trap. In release builds, wrap semantics are used.
 
@@ -1559,7 +1570,7 @@ Linear types provide LLVM with strong aliasing information. Every non-`ref` poin
 
 ### Capability Model
 
-Networking uses `Network` capability and linear IO types from §14.
+Networking uses `Network` capability and the IO types with one owner from §14.
 
 ```typhoon
 fn main(net: Network) -> Result<(), AppError> {
@@ -1574,7 +1585,7 @@ A `Network` token cannot be created by user code — it can only be passed down 
 let (net_a, net_b) = net.split()    // fork into two restricted tokens
 ```
 
-`Socket` is linear. Moving it into a `conc` block transfers ownership and revokes access from the sender.
+`Socket` has one owner. Using it in a `conc` block gives it to that task.
 
 ```typhoon
 let socket = listener.accept()?
@@ -1676,24 +1687,11 @@ Output milestone: all example programs type-check. Invalid programs produce clea
 
 ### Phase 3 — Liveness Checker
 
-**Goal:** enforce linear type rules; annotate every binding with its consumption point.
+**Goal:** enforce the ownership rules of §10.
 
-The checker maintains a live set per scope. Rules:
+The checker walks each function once per loop round until nothing changes, and keeps for each variable which parts were given away, where and how. What a function takes from its parameters is inferred the same way over all functions together, until nothing changes. An error names the line, and the function in which it happened.
 
-```
-let x = expr         add x to live set
-use x                if x not in live set → error "x was moved"
-                     else remove x from live set
-merge { ...x, .. }   x consumed; result binding added
-conc { ... x ... }   x consumed in parent at conc statement
-end of scope         remaining live bindings → insert compiler-generated drop
-```
-
-`let mut` bindings are exempt from liveness tracking. They are freed at scope exit unconditionally.
-
-Conditional liveness: all branches of `if`/`match` must consume the same live bindings. Divergence is a compile error.
-
-Output milestone: every ownership violation from the design discussion is caught with a clear error message. Test suite covers conditional moves, loop moves, closure captures, conc captures.
+Output milestone: every ownership violation is caught with a clear error message. `tests/correctness/language/ownership.py` holds the programs that tried to break the rules.
 
 ---
 
@@ -1735,7 +1733,7 @@ Output milestone: `conc` and `chan` examples run correctly under concurrent load
 - IO driver: `io_uring` on Linux, `kqueue` on macOS, `IOCP` on Windows — via thin Rust FFI bridge
 - Read/write operations transparently yield to the coroutine scheduler
 - `Network` capability token generated by the compiler's `main` entry point
-- `Socket` as a linear resource; liveness checker enforces single-owner semantics
+- `Socket` has one owner, enforced by the ownership check
 - HTTP/1.1 resumable state machine parser; `StrView` pointers into slab
 - Header linear scan; no `HashMap` in the hot path
 - `Response` builder writes directly into the slab; IO driver reads from slab
@@ -1768,7 +1766,7 @@ The following concerns are identified but deferred. They do not block the implem
 
 **Recursive data structures.** A `struct Node { children: [Node] }` requires the compiler to handle types of unknown size. The canonical solution is to require heap indirection at the recursive position: `children: [ref Node]`. This should be a compiler error with a helpful message ("recursive types must use ref at the recursive position") rather than undefined behavior.
 
-**`select` ownership semantics.** `select` waits on multiple channels simultaneously. If two channels become ready simultaneously, one is chosen and the other is not. The binding for the unchosen arm was never consumed. The liveness checker needs explicit rules for `select` arms — likely: all arms must consume the same set of external live bindings, same as `match`.
+**`select` ownership semantics.** `select` waits on multiple channels simultaneously. If two channels become ready simultaneously, one is chosen and the other is not. Only the chosen arm runs, so the arms follow the same rules as those of `match`.
 
 **WebAssembly target differences.** Wasm has no threads in the base spec (threads require the Atomics proposal), no `mmap`, and no signal-based preemption. The scheduler and slab allocator need Wasm-specific implementations. This is a platform variant, not a language change.
 

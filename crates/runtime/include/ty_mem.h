@@ -68,7 +68,7 @@ typedef struct Buf {
                             ty_buf_new_heap: plain malloc-backed, NOT tied
                             to any coroutine's SlabArena. Needed for Bufs
                             that cross a coroutine boundary through a
-                            channel (e.g. ReadSocket.into_chan's chan<Buf>)
+                            channel
                             — SlabArena has no locking (by design, for
                             single-owner speed), so a Buf produced by one
                             coroutine and consumed by another on a
@@ -90,17 +90,14 @@ Buf*  ty_buf_new_heap(int64_t cap);
 void  ty_buf_push_str(SlabArena* arena, Buf* b, TyStr* s);
 void  ty_buf_push_byte(SlabArena* arena, Buf* b, char c);
 TyStr* ty_buf_into_str(SlabArena* arena, Buf* b);
+Buf*   slab_arena_out(SlabArena* arena);
 int64_t ty_buf_len(SlabArena* arena, Buf* b);
 char    ty_buf_byte(SlabArena* arena, Buf* b, int64_t idx); /* 0 when out of range */
 /* Frees a TyStr produced by ty_buf_into_str() from a heap_owned Buf
  * (ty_buf_new_heap). Do NOT call this on a TyStr from an arena-owned
  * Buf — that memory belongs to the arena's bump pages, not malloc, and
  * freeing it here will corrupt the heap.
- * Chunks from into_chan are now heap-allocated (ty_buf_new_heap), not
- * arena-allocated, precisely so they're safe to hand across the
- * coroutine boundary the channel represents. ty_buf_into_str wraps them
- * into a TyStr as before, but that TyStr must be released with this
- * instead of just letting the arena reclaim it at teardown. */
+ */
 void  ty_str_free_heap(TyStr* s);
 
 int64_t ty_str_len(TyStr* s);

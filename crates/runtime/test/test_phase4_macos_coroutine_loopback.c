@@ -6,7 +6,7 @@
 //
 // STATUS BEFORE THIS FILE: both fully open — nothing macOS-specific had been
 // exercised at all; the only coroutine-based IO tests (test_phase2_coroutine_loopback.c,
-// test_phase2_into_chan.c) are Windows-only, written specifically to chase the
+// test_phase2_read_half.c) are Windows-only, written specifically to chase the
 // IOCP cross-worker re-association bug and never intended to run against kqueue.
 //
 // This file is structured in two parts on purpose rather than one, because the
@@ -84,8 +84,7 @@ static TyStr make_str(SlabArena* a, const char* s) {
 // until well after that (it's just enqueued on some worker's deque under
 // 1,000-way fan-out) — an arena allocation here would be a use-after-free
 // for any conn_coro that runs late. Same cross-coroutine-handoff class as
-// ty_mem.c's ty_buf_new_heap (the into_chan reader -> channel -> consumer
-// handoff): plain heap allocation, freed by whichever side consumes it last.
+// ty_mem.c's ty_buf_new_heap (a Buf sent on a channel): plain heap allocation, freed by whichever side consumes it last.
 typedef struct {
     TySocket* sock;
     int idx;

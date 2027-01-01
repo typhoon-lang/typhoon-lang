@@ -23,7 +23,7 @@ MODELS = {
     "Queue": ("Senders = {s1, s2}\nReceivers = {r1, r2}\nEach = 2\nCap = 1", ["NoMoveUp"], "Ends"),
     "Deque": ("Thieves = {t1, t2}\nItems = 4\nCap = 2", ["NoFence"], None),
     "Accept": ("Tasks = {t1, t2, t3}\nClients = 3", ["OneSlot", "CloseForgets"], "Served"),
-    "Socket": ("Room = 1\nChunks = 3", ["UncountedReader"], "Ends"),
+    "Socket": ("Chunks = 3", ["CloseWithHalf"], "Ends"),
 }
 
 

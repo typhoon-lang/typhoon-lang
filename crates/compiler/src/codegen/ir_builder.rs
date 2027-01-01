@@ -242,12 +242,8 @@ impl<'a> IrBuilder<'a> {
             }
             if let ExpressionKind::FieldAccess { base, field } = &func.node {
                 let base_ty = self.expr_llvm_type(base);
-                let struct_name = base_ty
-                    .trim_start_matches("%struct.")
-                    .trim_end_matches('*')
-                    .to_string();
-                let local_name = format!("__ty_method__{}__{}", struct_name, field.name);
-                let rt_name = format!("__ty_rt__{}__{}", struct_name, field.name);
+                let local_name = self.method_symbol(base, &base_ty, &field.name).unwrap_or_default();
+                let rt_name = local_name.replacen("__ty_method__", "__ty_rt__", 1);
                 if let Some((ret_ty, _)) = self
                     .reg
                     .func_sigs
@@ -344,6 +340,14 @@ impl<'a> IrBuilder<'a> {
     // ── Type inference helpers ─────────────────────────────────────────────────────
 
     /// Get the inferred type for an expression from the type checker's map.
+    /// Methods are named after the type as the program writes it.
+    pub fn method_symbol(&self, base: &Expression, base_ty: &str, method: &str) -> Option<String> {
+        match self.inferred_expr_type(base) {
+            Some(InferType::Con(name) | InferType::App(name, _)) => Some(format!("__ty_method__{}__{}", name, method)),
+            _ => self.reg.method_symbol_for_call(base_ty, method),
+        }
+    }
+
     pub fn inferred_expr_type(&self, expr: &Expression) -> Option<&InferType> {
         // SAFETY: types map lives longer than this builder call.
         let types = unsafe { &*self.types? };
@@ -733,24 +737,22 @@ impl<'a> IrBuilder<'a> {
     }
 }
 
-    /// Emit the coroutine that runs the user's `main`. `arg` points at the exit
-    /// code slot owned by the bootstrap `main()`.
+    /// Emit the coroutine that runs the user's `main` and then ends the program.
     fn emit_main_entry(has_exit_code: bool) -> String {
         if has_exit_code {
             "entry:\n  \
                %code = call i32 @__ty_main_body(i8* %task, i8* %arg)\n  \
-               %slot = bitcast i8* %arg to i32*\n  \
-               store i32 %code, i32* %slot\n  \
-               ret void"
+               call void @ty_program_end(i32 %code)\n  \
+               unreachable"
         } else {
-            "entry:\n  call void @__ty_main_body(i8* %task, i8* %arg)\n  ret void"
+            "entry:\n  call void @__ty_main_body(i8* %task, i8* %arg)\n  call void @ty_program_end(i32 0)\n  unreachable"
         }
         .to_string()
     }
 
     /// Emit the user's `main` body as `__ty_main_body(task: i8*, arg: i8*)`,
-    /// which ignores `arg`.  Scheduler init/shutdown are NOT emitted here — the
-    /// thin bootstrap `main()` owns those.
+    /// which ignores `arg`.  Scheduler init is NOT emitted here — the thin
+    /// bootstrap `main()` owns that.
     pub fn emit_main_body(&mut self, params: &[Parameter], body: &Block, ret_ty: &str) -> String {
         self.reset_for_function("__ty_main_body", ret_ty);
         self.emit("entry:".to_string());
@@ -789,8 +791,7 @@ impl<'a> IrBuilder<'a> {
     /// Emit the thin C-style `main()` that:
     ///   1. initialises the arena, scheduler, and I/O subsystem
     ///   2. spawns `__ty_main_entry` as a coroutine (Go-style: main IS a goroutine)
-    ///   3. runs the scheduler to completion
-    ///   4. tears down I/O and returns the exit code from the user's `main`
+    ///   3. runs the scheduler, until `__ty_main_entry` ends the program
     pub fn emit_bootstrap_main(&mut self) -> String {
         vec![
             "entry:".to_string(),
@@ -798,18 +799,11 @@ impl<'a> IrBuilder<'a> {
             "  %arena = call i8* @slab_arena_new()".to_string(),
             "  call void @ty_sched_init()".to_string(),
             "  call void @ty_net_init()".to_string(),
-            "  %exit_code = alloca i32".to_string(),
-            "  store i32 0, i32* %exit_code".to_string(),
-            "  %exit_arg = bitcast i32* %exit_code to i8*".to_string(),
             // Cast __ty_main_entry to i8* function pointer and spawn it
             "  %main_fn = bitcast void(i8*, i8*)* @__ty_main_entry to i8*".to_string(),
-            "  call i8* @ty_spawn(i8* %arena, i8* %main_fn, i8* %exit_arg)".to_string(),
-            // Run scheduler until all coroutines finish
+            "  call i8* @ty_spawn(i8* %arena, i8* %main_fn, i8* null)".to_string(),
             "  call void @ty_sched_run()".to_string(),
-            "  call void @ty_sched_shutdown()".to_string(),
-            "  call void @ty_net_shutdown()".to_string(),
-            "  %code = load i32, i32* %exit_code".to_string(),
-            "  ret i32 %code".to_string(),
+            "  unreachable".to_string(),
         ]
         .join("\n")
     }

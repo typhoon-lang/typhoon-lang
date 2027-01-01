@@ -83,7 +83,7 @@ pub fn compile_to_ir(input: &str, output: &str) -> std::path::PathBuf {
         std::process::exit(1);
     }
 
-    let mut liveness = LiveAnalyzer::new();
+    let mut liveness = LiveAnalyzer::with_types(checker.types());
     let result = match liveness.analyze_module(&module) {
         Ok(drop_map) => drop_map,
         Err(errors) => {
@@ -105,7 +105,7 @@ pub fn compile_to_ir(input: &str, output: &str) -> std::path::PathBuf {
                         &format!("E{:04}", 4000 + i),
                         "ownership error",
                         span,
-                        &e,
+                        e.split(" [span ").next().unwrap_or(&e),
                     )
                 })
                 .collect();

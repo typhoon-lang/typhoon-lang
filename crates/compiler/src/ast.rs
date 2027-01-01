@@ -215,11 +215,9 @@ pub enum LoopKindKind {
     For {
         pattern: Pattern,
         iterator: Expression,
-        body: Block,
     },
     While {
         condition: Expression,
-        body: Block,
     },
 }
 

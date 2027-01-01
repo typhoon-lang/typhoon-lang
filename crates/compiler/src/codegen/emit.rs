@@ -133,11 +133,15 @@ impl<'a> IrBuilder<'a> {
                 let val = self.emit_as(initializer, &ty);
                 let else_lbl = self.label("letelse_fail");
                 let merge_lbl = self.label("letelse_ok");
+                // The names of the pattern are not known in the `else` block.
+                let before = (self.locals.clone(), self.locals_type.clone());
                 self.emit_pattern(pattern, &val, &ty, &else_lbl);
                 self.emit(format!("  br label %{}", merge_lbl));
                 self.emit(format!("{}:", else_lbl));
                 if let Some(block) = else_block {
+                    let after = (std::mem::replace(&mut self.locals, before.0), std::mem::replace(&mut self.locals_type, before.1));
                     self.in_scope(|s| s.emit_block_stmts(block, ret_ty));
+                    (self.locals, self.locals_type) = after;
                 }
                 // The type checker made sure that this place is never reached.
                 if !self.terminated() {

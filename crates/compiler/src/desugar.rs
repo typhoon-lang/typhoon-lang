@@ -215,7 +215,6 @@ impl Desugar {
                 self.rename_type(trait_name, aliases);
                 self.rename_type(type_name, aliases);
                 for m in methods {
-                    self.rename_decl_name(m, aliases);
                     self.rename_in_decl(m, aliases);
                 }
             }
@@ -226,7 +225,6 @@ impl Desugar {
             } => {
                 self.rename_type(type_constraint, aliases);
                 for m in methods {
-                    self.rename_decl_name(m, aliases);
                     self.rename_in_decl(m, aliases);
                 }
             }
@@ -365,18 +363,11 @@ impl Desugar {
             LoopKindKind::For {
                 pattern,
                 iterator,
-                body,
             } => {
                 self.rename_pattern(pattern, aliases);
                 self.rename_expression(iterator, aliases);
-                let mut aliases = Cow::Borrowed(aliases);
-                hide_binders(&mut aliases, pattern);
-                self.rename_block(body, &aliases);
             }
-            LoopKindKind::While { condition, body } => {
-                self.rename_expression(condition, aliases);
-                self.rename_block(body, aliases);
-            }
+            LoopKindKind::While { condition } => self.rename_expression(condition, aliases),
         }
     }
 
@@ -543,21 +534,8 @@ impl Desugar {
             StatementKind::Loop { kind, body } => {
                 match &mut kind.node {
                     LoopKindKind::Block(b) => self.desugar_block(b)?,
-                    LoopKindKind::For {
-                        iterator,
-                        body: inner,
-                        ..
-                    } => {
-                        self.desugar_expression(iterator)?;
-                        self.desugar_block(inner)?;
-                    }
-                    LoopKindKind::While {
-                        condition,
-                        body: inner,
-                    } => {
-                        self.desugar_expression(condition)?;
-                        self.desugar_block(inner)?;
-                    }
+                    LoopKindKind::For { iterator, .. } => self.desugar_expression(iterator)?,
+                    LoopKindKind::While { condition } => self.desugar_expression(condition)?,
                 }
                 self.desugar_block(body)
             }

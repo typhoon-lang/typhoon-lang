@@ -498,27 +498,45 @@ void ty_stdout_resetbuf(TyStdout* h) {
 }
 
 Buf* ty_stdout_getbuf(SlabArena* arena, TyStdout* h) {
-    (void)arena;
-    return h ? h->buf : NULL;
+    /* A Stdout may be in many tasks: each prints from its own buffer. */
+    (void)h;
+    return slab_arena_out(arena);
+}
+
+static TyMutex out_lock = TY_MUTEX_INIT;
+
+/* Writes all of it, with nothing from another task in between. */
+void ty_out_write(void* buf) {
+    Buf* b = (Buf*)buf;
+    if (b->len == 0) return;
+    ty_mutex_lock(&out_lock);
+    for (int64_t done = 0; done < b->len;) {
+        int64_t n = ty_sys_write(TY_STDOUT_FD, b->data + done, (size_t)(b->len - done));
+        if (n <= 0) break;
+        done += n;
+    }
+    ty_mutex_unlock(&out_lock);
+    b->len = 0;
+    b->data[0] = '\0';
+}
+
+/* `main` returned: other tasks stop where they are, but not halfway a line. */
+void ty_program_end(int32_t code) {
+    ty_mutex_lock(&out_lock);
+    _exit(code);
 }
 
 void ty_stdout_flush(SlabArena* arena, TyStdout* h) {
-    (void)arena;
-    if (!h || !h->buf) return;
-    if (h->buf->len > 0) {
-        ty_sys_write(TY_STDOUT_FD, h->buf->data, (size_t)h->buf->len);
-    }
-    h->buf->len = 0;
-    h->buf->data[0] = '\0';
+    (void)h;
+    Buf* b = slab_arena_out(arena);
+    ty_out_write(b);
 }
 
+/* One for the program: what was read ahead must reach whoever reads next. */
 TyStdin* ty_stdin_new(SlabArena* arena) {
-    int32_t cls_h = size_to_class(sizeof(TyStdin));
-    TyStdin* h = (TyStdin*)slab_alloc(arena, cls_h);
-    h->pending = ty_buf_new(arena);
-    h->pos = 0;
-    h->eof = 0;
-    return h;
+    (void)arena;
+    static TyStdin the_stdin;
+    return &the_stdin;
 }
 
 #define TY_STDIN_CHUNK 4096
@@ -538,6 +556,7 @@ TyStdin* ty_stdin_new(SlabArena* arena) {
  */
 static Buf* ty_stdin_read_line_buf(SlabArena* arena, TyStdin* h) {
     if (!h) return ty_buf_new(arena);
+    if (!h->pending) h->pending = ty_buf_new_heap(0);
 
     for (;;) {
         /* Scan what's already buffered for a newline. */
@@ -570,7 +589,7 @@ static Buf* ty_stdin_read_line_buf(SlabArena* arena, TyStdin* h) {
         /* Need more data: compact unread bytes to the front of a fresh
          * buffer, then read another chunk from fd 0. */
         int64_t unread = h->pending->len - h->pos;
-        Buf* fresh = ty_buf_new_sized(arena, unread + TY_STDIN_CHUNK);
+        Buf* fresh = ty_buf_new_heap(unread + TY_STDIN_CHUNK);
         if (unread > 0)
             memcpy(fresh->data, h->pending->data + h->pos, (size_t)unread);
 
@@ -583,6 +602,8 @@ static Buf* ty_stdin_read_line_buf(SlabArena* arena, TyStdin* h) {
         }
         fresh->data[fresh->len] = '\0';
 
+        free(h->pending->data);
+        free(h->pending);
         h->pending = fresh;
         h->pos = 0;
     }
@@ -599,7 +620,10 @@ static Buf* ty_stdin_read_line_buf(SlabArena* arena, TyStdin* h) {
  * guessing at Option<Str> construction syntax I have no evidence for.
  */
 TyStr* ty_stdin_read_line(SlabArena* arena, TyStdin* h) {
+    static TyMutex lock = TY_MUTEX_INIT;
+    ty_mutex_lock(&lock);
     Buf* line = ty_stdin_read_line_buf(arena, h);
+    ty_mutex_unlock(&lock);
     return ty_buf_into_str(arena, line);
 }
 

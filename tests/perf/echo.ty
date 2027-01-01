@@ -2,24 +2,14 @@ namespace main
 
 use std::net::Network;
 use std::net::Socket;
-use std::net::SocketHalves;
-use std::option::Some;
 use std::result::Ok;
-use std::buf::Buf;
 
 fn serve(socket: Socket) {
-  let halves = socket.split()
-  let read = halves.read
-  let write = halves.write
-  let chunks: ref chan<Buf> = read.into_chan(4096, 16)
   while true {
-    let Some(chunk) = chunks.recv() else { break; };
-    let data = chunk.toStr()
-    let size = data.length() as Int32
-    let Ok(sent) = write.write(data, size) else { break; };
+    let Ok(data) = socket.read(4096) else { break; };
+    let Ok(sent) = socket.write(data.toStr()) else { break; };
   }
-  read.close()
-  write.close()
+  socket.close()
 }
 
 // Sends every byte back. One task per connection.

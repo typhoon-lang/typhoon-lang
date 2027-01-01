@@ -3,7 +3,7 @@
  * pointer into a finished task's memory is told apart from a new task's.
  *
  * The test keeps one use of every channel it checks, so the count must come
- * back to 1 once every task, message and socket that shared it is gone.
+ * back to 1 once every task and message that shared it is gone.
  */
 #include "io_driver.h"
 #include "scheduler.h"
@@ -12,19 +12,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#if defined(_WIN32)
-# include <winsock2.h>
-# include <ws2tcpip.h>
-typedef SOCKET test_sock_t;
-# define close_test_sock closesocket
-#else
-# include <arpa/inet.h>
-# include <sys/socket.h>
-# include <unistd.h>
-typedef int test_sock_t;
-# define close_test_sock close
-#endif
 
 /* Not assert(): these must also fire in NDEBUG builds. */
 #define CHECK(c) do { if (!(c)) { \
@@ -157,60 +144,12 @@ static void test_close(void* t) {
     puts("close PASS");
 }
 
-/* ── sockets and their readers ── */
-#define PORT 30397
-typedef struct { TyResult_Socket_i32 s; _Atomic(Chan*) chunks; } Conn;
-static void serve_one(void* t, void* arg) {
-    Conn* conn = (Conn*)arg;
-    TySplitResult h;
-    __ty_rt__Socket__split(t, conn->s.value, &h);
-    Chan* chunks = __ty_rt__ReadSocket__into_chan(t, h.read, 4, 2);
-    ty_chan_retain(chunks);
-    atomic_store_explicit(&conn->chunks, chunks, memory_order_release);
-    Buf* b;
-    CHECK(ty_chan_recv(t, chunks, &b) == 1); /* and leave the rest unread */
-    ty_str_free_heap(ty_buf_into_str(t, b));
-    __ty_rt__ReadSocket__close(t, h.read);
-    __ty_rt__WriteSocket__close(t, h.write);
-}
-
-static void test_sockets(void* t) {
-    char text[] = "127.0.0.1:30397";
-    TyStr addr = { text, (int32_t)strlen(text) };
-    TyResult_Listener_i32 l;
-    __ty_rt__Network__listen(t, ty_net_global(), &addr, &l);
-    CHECK(l.tag == 0);
-    for (int i = 0; i < 20; i++) {
-        struct sockaddr_in sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sin_family = AF_INET;
-        sa.sin_port = htons(PORT);
-        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        test_sock_t c = socket(AF_INET, SOCK_STREAM, 0);
-        CHECK(connect(c, (struct sockaddr*)&sa, sizeof(sa)) == 0);
-        CHECK(send(c, "hello typhoon, and more", 23, 0) == 23);
-        Conn conn;
-        Chan* chunks;
-        atomic_init(&conn.chunks, NULL);
-        __ty_rt__Listener__accept(t, l.value, &conn.s);
-        CHECK(conn.s.tag == 0);
-        ty_spawn(t, serve_one, &conn);
-        while (!(chunks = atomic_load_explicit(&conn.chunks, memory_order_acquire))) ty_yield();
-        wait_last_use(chunks);
-        ty_chan_release(chunks);
-        close_test_sock(c);
-    }
-    __ty_rt__Listener__close(t, l.value);
-    puts("sockets PASS");
-}
-
 static void root(void* t, void* arg) {
     (void)arg;
     test_tasks(t);
     test_scopes(t);
     test_messages(t);
     test_close(t);
-    test_sockets(t);
 }
 
 int main(void) {

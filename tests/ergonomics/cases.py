@@ -47,7 +47,7 @@ MISTAKES = {
     "number as a condition": ("^if 1 { return 0; }\nreturn 1;", ["Bool", "Int32"]),
     "= instead of ==": ("let mut n = 1;\n^if n = 1 { return 0; }\nreturn 1;", ["=="]),
     "change a let": ("let n = 1;\n^n = 2;\nreturn 0;", ["n", "mut"]),
-    "use after move": ('let p = P { a: 1, s: "x" };\nlet q = p;\n^let r = p;\nreturn 0;', ["p", "moved"]),
+    "use after move": ("let p = Buf{};\nlet q = p;\n^let r = p;\nreturn 0;", ["p", "given away"]),
     "match leaves out a case": ("let o = Some(1);\n^match o { Some(n) => { return 0; } }\nreturn 1;", ["None"]),
     "forgotten import": ("^let input = Stdin{};\nreturn 0;", ["Stdin", "use"]),
     "variant of another type": ("let o = chan<Int32>();\n^let Ok(n) = o.recv() else { return 1; };\nreturn n;", ["Ok", "Option"]),

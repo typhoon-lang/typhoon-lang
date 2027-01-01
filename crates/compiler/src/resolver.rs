@@ -145,7 +145,8 @@ impl Resolver {
                 for param in params {
                     self.declare(fn_scope, param.name.clone())?;
                 }
-                self.resolve_block(fn_scope, body)
+                let body_scope = self.enter_scope(Some(fn_scope));
+                self.resolve_block(body_scope, body)
             }
             DeclarationKind::Struct {
                 generics, fields, ..
@@ -405,14 +406,14 @@ impl Resolver {
                 LoopKindKind::For {
                     pattern,
                     iterator,
-                    body: _,
                 } => {
                     self.resolve_expression(scope, iterator)?;
                     let loop_scope = self.enter_scope(Some(scope));
                     self.declare_pattern(loop_scope, pattern)?;
-                    self.resolve_block(loop_scope, body)
+                    let body_scope = self.enter_scope(Some(loop_scope));
+                    self.resolve_block(body_scope, body)
                 }
-                LoopKindKind::While { condition, body: _ } => {
+                LoopKindKind::While { condition } => {
                     self.resolve_expression(scope, condition)?;
                     let loop_scope = self.enter_scope(Some(scope));
                     self.resolve_block(loop_scope, body)

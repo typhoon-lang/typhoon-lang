@@ -88,7 +88,7 @@ static void wait_started(int n) {
     for (int i = 0; i < 3; i++) { ty_yield(); ty_sleep_ns(1000000); }
 }
 
-/* ── sequential connections through into_chan ── */
+/* ── sequential connections, read in small pieces ── */
 #define CONNS 1000
 #define PORT 30391
 static struct TyChan* turn; /* server -> client: ready for the next one */
@@ -126,16 +126,15 @@ static void conn_server(void* t, void* a) {
         CHECK(s.tag == 0);
         TySplitResult h;
         __ty_rt__Socket__split(t, s.value, &h);
-        struct TyChan* chunks = __ty_rt__ReadSocket__into_chan(t, h.read, 4, 2);
         char got[32];
         int len = 0;
-        Buf* b;
-        while (ty_chan_recv(t, chunks, &b) == 1) {
-            TyStr* p = ty_buf_into_str(t, b);
-            CHECK(len + p->len <= (int)sizeof(got));
-            memcpy(got + len, p->ptr, (size_t)p->len);
-            len += p->len;
-            ty_str_free_heap(p);
+        for (;;) {
+            TyResult_Buf_i32 r;
+            __ty_rt__ReadSocket__read_buf(t, h.read, 4, &r);
+            if (r.tag) { CHECK(r.err == 0); break; }
+            CHECK(len + r.value->len <= (int)sizeof(got));
+            memcpy(got + len, r.value->data, (size_t)r.value->len);
+            len += (int)r.value->len;
         }
         CHECK(len == 13 && memcmp(got, "hello typhoon", 13) == 0);
         __ty_rt__ReadSocket__close(t, h.read);

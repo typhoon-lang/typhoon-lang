@@ -54,16 +54,6 @@ impl Popcount {
 
 fn handle_connection(socket: Socket) {
   let out = Stdout{}
-  // socket.consume(ch) no longer exists — Socket__consume was deleted
-  // (Phase 2, Task 2.1): it sent one channel op per BYTE, the opposite
-  // of the chunk-based backpressure model (D4). split()/into_chan()
-  // replaces it: the reader coroutine sends one Buf per CHUNK.
-  // Confirmed against the real net.ty (SocketHalves { read, write }).
-  let halves = socket.split();
-  let read_sock = halves.read;
-  let write_sock = halves.write;
-  let ch: ref chan<Buf> = read_sock.into_chan(1, 16);
-
   // `p` is declared `let mut` so the liveness checker does not track it as a
   // linear resource. This allows `p.check(...)` to be called on every loop
   // iteration without the checker seeing a use-after-move. `mut` is scoped to
@@ -73,7 +63,7 @@ fn handle_connection(socket: Socket) {
   }
 
   while true {
-    let Some(chunk) = ch.recv() else { break; }  // None = channel closed = EOF
+    let Ok(chunk) = socket.read(16) else { break; }  // the client closed
     // Buf.toStr() consumes chunk, returns Str. Str.length()/Str.at() walk it.
     let data = chunk.toStr();
     let clen = data.length()
@@ -85,11 +75,7 @@ fn handle_connection(socket: Socket) {
       idx = idx + 1
     }
   }
-  // Both halves are separate linear resources now (Task 2.5) — each needs
-  // its own close, same "compiler inserts a drop at scope exit if not
-  // explicitly closed" behavior as the original single Socket had.
-  read_sock.close();
-  write_sock.close();
+  socket.close();
 }
 
 fn client_self_test(net: Network, out: Stdout) -> Int32 {
@@ -99,20 +85,17 @@ fn client_self_test(net: Network, out: Stdout) -> Int32 {
   };
   out.println("[PASS] connect")
 
-  let halves = socket.split();
-  let mut write_sock = halves.write;
-
   let mut passes = 1;
 
   let mut payload = Buf{}
   payload.push_byte(0 as Int8)
-  let Ok(_) = write_sock.write(payload.toStr(), 1 as Int32) else { return 0; };
+  let Ok(_) = socket.write(payload.toStr()) else { return 0; };
   out.println("[PASS] zero byte")
   passes += 1;
 
   payload = Buf{}
   payload.push_byte(-1 as Int8)
-  let Ok(_) = write_sock.write(payload.toStr(), 1 as Int32) else { return 0; };
+  let Ok(_) = socket.write(payload.toStr()) else { return 0; };
   out.println("[PASS] ff byte")
   passes += 1;
 
@@ -125,13 +108,13 @@ fn client_self_test(net: Network, out: Stdout) -> Int32 {
   payload.push_byte(32 as Int8)
   payload.push_byte(64 as Int8)
   payload.push_byte(-128 as Int8)
-  let Ok(_) = write_sock.write(payload.toStr(), 1 as Int32) else { return 0; };
+  let Ok(_) = socket.write(payload.toStr()) else { return 0; };
   out.println("[PASS] power-of-two bytes")
   passes += 1;
 
   payload = Buf{}
   payload.push_byte(15 as Int8)
-  let Ok(_) = write_sock.write(payload.toStr(), 1 as Int32) else { return 0; };
+  let Ok(_) = socket.write(payload.toStr()) else { return 0; };
   out.println("[PASS] nibble byte")
   passes += 1;
 
@@ -143,7 +126,7 @@ fn client_self_test(net: Network, out: Stdout) -> Int32 {
   payload.push_byte(-1 as Int8)
   payload.push_byte(-128 as Int8)
   payload.push_byte(0 as Int8)
-  let Ok(_) = write_sock.write(payload.toStr(), 1 as Int32) else { return 0; };
+  let Ok(_) = socket.write(payload.toStr()) else { return 0; };
   out.println("[PASS] mixed bytes")
   passes += 1;
 
@@ -153,11 +136,11 @@ fn client_self_test(net: Network, out: Stdout) -> Int32 {
     payload.push_byte(n as Int8)
     n = n + 1
   }
-  let Ok(_) = write_sock.write(payload.toStr(), 1 as Int32) else { return 0; };
+  let Ok(_) = socket.write(payload.toStr()) else { return 0; };
   out.println("[PASS] full byte sweep")
   passes += 1;
 
-  write_sock.close();
+  socket.close();
   out.printf("RESULTS: %d/7\r\n", passes as Int64, 0 as Int64, 0 as Int64, 0 as Int64);
   return passes;
 }

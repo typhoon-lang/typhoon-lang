@@ -50,12 +50,6 @@ static int32_t ty_net_last_error(void) { return (int32_t)WSAGetLastError(); }
 static void ty_sock_close(ty_sock_t s) { closesocket(s); }
 static void ty_sock_force_shutdown(ty_sock_t s) { shutdown(s, SD_BOTH); }
 static void ty_sock_shutdown_send(ty_sock_t s) { shutdown(s, SD_SEND); }
-/* End a read in progress, and any later one. Unlike on POSIX, shutdown() alone
- * leaves a pending WSARecv waiting. */
-static void ty_sock_stop_reads(ty_sock_t s) {
-    shutdown(s, SD_RECEIVE);
-    CancelIoEx((HANDLE)s, NULL);
-}
 
 static const char* ty_net_errstr_win32(int32_t code, char* buf, size_t buf_len) {
     if (buf_len == 0) return "";
@@ -88,7 +82,6 @@ static int32_t ty_net_last_error(void) { return (int32_t)errno; }
 static void ty_sock_close(ty_sock_t s) { close(s); }
 static void ty_sock_force_shutdown(ty_sock_t s) { shutdown(s, SHUT_RDWR); }
 static void ty_sock_shutdown_send(ty_sock_t s) { shutdown(s, SHUT_WR); }
-static void ty_sock_stop_reads(ty_sock_t s) { shutdown(s, SHUT_RD); } /* reads return 0 */
 
 static const char* ty_net_errstr_errno(int32_t code, char* buf, size_t buf_len) {
     (void)buf;
@@ -274,22 +267,10 @@ static TySocket* socket_new(ty_sock_t s) {
     sock->sock = s;
     sock->closed = 0;
     atomic_init(&sock->half_count, 1);
-    atomic_init(&sock->refs, 1);
-    sock->chunks = NULL;
     Worker* w = ty_sched_current_worker();
     sock->fds = w ? &w->fd_set : NULL;
     if (sock->fds) ty_fdset_add(sock->fds, (ty_fd_t)s);
     return sock;
-}
-
-static void socket_unref(TySocket* sock) {
-    if (atomic_fetch_sub_explicit(&sock->refs, 1, memory_order_acq_rel) != 1) return;
-    /* Not the current worker's set: we may have moved since socket_new(). */
-    if (sock->fds) ty_fdset_remove(sock->fds, (ty_fd_t)sock->sock);
-    ty_sock_close(sock->sock);
-    sock->sock = TY_SOCK_INVALID;
-    if (sock->chunks) ty_chan_release(sock->chunks);
-    g_socket_pool_free(sock);
 }
 
 static void accept_done(TyResult_Socket_i32* out, TySocket* sock) {
@@ -661,94 +642,11 @@ void __ty_rt__Listener__accept(void* task, TyListener* self, TyResult_Socket_i32
     accept_done(out, socket_new(c));
 }
 
-/* ── Socket.split() / ReadSocket.into_chan() ─────────────────────────────────
+/* ── Socket.split() ───────────────────────────────────────────────────────────
  *
- * Task 2.1/2.5, OQ3 resolved design:
- *   Socket.split() -> (ReadSocket, WriteSocket)
- *   ReadSocket.into_chan(chunk_size, cap) -> chan<Buf>   — owns read direction
- *   WriteSocket is the only write-capable handle
- *   fd is shared internally; ownership is directionally encoded in the
- *   type system (TySocket.half_count tracks when both halves have closed).
- *
- * Replaces Socket__consume, which sent one channel op per BYTE (chan<int8>
- * under the hood) — the opposite of D4's backpressure model, and the
- * function whose 4096-byte slab_alloc(size_to_class(...)) call was the
- * live heap overflow fixed earlier. into_chan sends one channel op per
- * CHUNK (chan<Buf>), matching D4, and reads directly into a correctly
- * sized Buf via slab_alloc_sized/ty_buf_new_sized rather than a
- * class-rounded raw buffer.
+ * The two halves share the fd, so that one task can read while another writes.
+ * TySocket.half_count tracks when both have closed.
  */
-
-typedef struct {
-    TySocket* sock; /* holds a reference; never the TyReadSocket, which is reused */
-    struct TyChan* chan;
-    int64_t chunk_size;
-    /* Chunks are allocated via ty_buf_new_heap (plain malloc, not tied
-     * to any SlabArena) — see ty_mem.h's Buf.heap_owned comment. This
-     * used to carry the caller's arena for chunk allocation, on the
-     * theory that the caller's arena outlives the reader coroutine. It
-     * does, but that fix traded a use-after-free for a data race: the
-     * caller's arena has no locking (SlabArena is single-owner by
-     * design), and the reader coroutine can run on a different OS
-     * worker thread than the caller, so both ends could mutate the same
-     * arena's bump pointer / free lists concurrently. Neither
-     * coroutine's arena is a safe home for data crossing between them;
-     * malloc is. */
-} TyIntoChanCtx;
-
-/* Same cross-thread alloc/free pattern as Socket/Listener: ctx is built on
- * the calling coroutine's worker, unpacked and freed on the newly spawned
- * reader coroutine's worker — likely a different thread. Pool it too. */
-TY_NET_DEFINE_POOL(g_intochan_ctx_pool, TyIntoChanCtx)
-
-static void ty_read_into_chan_coro(void* task, void* arg) {
-    TyIntoChanCtx* ctx = (TyIntoChanCtx*)arg;
-    TySocket* sock = ctx->sock;
-    struct TyChan* ch = ctx->chan;
-    int64_t chunk_size = ctx->chunk_size;
-    g_intochan_ctx_pool_free(ctx);
-
-    /* arena = reader's own spawn-created arena — fine for temporary
-     * things like op submission and ty_chan_send's own internal
-     * bookkeeping (only this coroutine ever touches it), but chunk
-     * *data* must not live here — see ty_buf_new_heap below. */
-    SlabArena* arena = (SlabArena*)task;
-
-    for (;;) {
-        /* Heap-allocated, not arena-allocated: this Buf crosses to a
-         * different coroutine (whoever drains the channel), which the
-         * scheduler can run on a different OS worker thread. Neither
-         * this reader's arena nor the consumer's arena is a safe home
-         * for it without locking SlabArena doesn't have — see
-         * ty_mem.h's Buf.heap_owned comment for the full story. */
-        Buf* chunk = ty_buf_new_heap(chunk_size);
-        if (!chunk) break; /* OOM */
-
-        TyIoOp op;
-        memset(&op, 0, sizeof(op));
-        op.type = TY_IO_OP_READ;
-        op.fd = sock->sock;
-        op.buf = chunk->data;
-        op.len = (size_t)chunk_size;
-        op.coro = ty_current_coro_raw();
-        ty_io_submit(&op);
-        int64_t got = ty_io_take_result(op.coro);
-        if (got > 0) {
-            chunk->len = got;
-            chunk->data[got] = '\0';
-            /* One channel op per CHUNK, not one per byte — D4's backpressure
-             * model: chan<Buf> capacity bounds chunks in flight. */
-            if (ty_chan_send_open(arena, ch, &chunk) == 1) continue;
-        }
-        /* EOF, error, or the program closed the socket: nobody took the chunk. */
-        free(chunk->data);
-        free(chunk);
-        break;
-    }
-    ty_chan_close(ch);
-    ty_chan_release(ch);
-    socket_unref(sock);
-}
 
 /*
  * Socket__split — consumes a whole Socket, returns two directional halves.
@@ -771,49 +669,6 @@ void __ty_rt__Socket__split(void* task, TySocket* self, TySplitResult* out) {
 
     out->read = r;
     out->write = w;
-}
-
-/*
- * ReadSocket__into_chan — spawns the reader coroutine above and returns
- * the channel immediately; the caller doesn't wait for it to finish.
- *
- * ABI: returns struct TyChan* BY VALUE, not via out-pointer. chan<T> lowers to a bare
- * i8* (see codegen.rs: "Chan" => "i8*", same slot as Ref), not an
- * aggregate like Result<T,E> that needs sret/out-pointer treatment.
- * net.ty's own declaration (`-> ref chan<Buf>`) is what the compiler
- * actually builds its expected C signature from, and it expects a
- * direct 4-param/return-value shape, not the 5-param/void/out-pointer
- * shape I originally wrote here.
- */
-struct TyChan* __ty_rt__ReadSocket__into_chan(void* task, TyReadSocket* self,
-    int64_t chunk_size, int64_t cap) {
-    if (chunk_size <= 0) chunk_size = 4096;
-
-    struct TyChan* ch = ty_chan_new_in((SlabArena*)task, sizeof(Buf*), (size_t)cap);
-    atomic_store_explicit(&ch->holds, CHAN_HOLDS_BUFS, memory_order_relaxed);
-
-    if (!self) {
-        ty_chan_close(ch);
-        return ch;
-    }
-
-    TyIntoChanCtx* ctx = g_intochan_ctx_pool_alloc();
-    if (!ctx) {
-        /* OOM: close the channel immediately so the receiver sees EOF. */
-        ty_chan_close(ch);
-        return ch;
-    }
-    ctx->sock = self->sock;
-    atomic_fetch_add_explicit(&ctx->sock->refs, 1, memory_order_relaxed);
-    if (ctx->sock->chunks) ty_chan_release(ctx->sock->chunks);
-    ctx->sock->chunks = ch;
-    ty_chan_retain(ch); /* for the socket */
-    ty_chan_retain(ch); /* for the reader */
-    ctx->chan = ch;
-    ctx->chunk_size = chunk_size;
-
-    ty_spawn((SlabArena*)task, ty_read_into_chan_coro, (void*)ctx);
-    return ch;
 }
 
 /* ReadSocket__close / WriteSocket__close — release this half. The
@@ -850,101 +705,41 @@ void __ty_rt__WriteSocket__close(void* task, TyWriteSocket* self) {
     g_write_pool_free(self);
 }
 
-/* WriteSocket__write — thin delegate onto Socket__write; WriteSocket is
- * just a directional wrapper around the same underlying TySocket.
- *
- * buf is Str at the Typhoon level (net.ty: fn write(self, buf: Str, len:
- * Int32)), which is now a fat pointer { ptr, len }, not raw char* — see
- * codegen.rs's "%struct.Str" and ty_mem.c's matching TyStr. The `len`
- * parameter net.ty still passes is redundant now that buf carries its
- * own length; ignored here in favor of buf->len, which can't be wrong
- * the way a separately-passed len could (caller mismatch). Worth
- * dropping `len` from net.ty's signature entirely as a follow-up. */
-void __ty_rt__WriteSocket__write(void* task, TyWriteSocket* self, TyStr* buf,
-    int32_t len, TyResult_i32_i32* out) {
-    (void)len;
-    if (!self || !buf) {
-        TyResult_i32_i32 result;
-        result.tag = 1;
-        result.value = 0;
-        result.err = -1;
-        *out = result;
-        return;
-    }
-    __ty_rt__Socket__write(task, self->sock, buf->ptr, buf->len, out);
-}
-
-/*
- * Socket__recv — blocking receive.
- *
- * Blocks the calling coroutine until a byte arrives on the channel or the
- * channel is closed (remote EOF / error). Returns:
- * tag=0, value=byte — byte received, connection still open
- * tag=1, err=0 — channel closed (EOF), caller should stop reading
- * tag=1, err=-1 — self or chan is NULL (programming error)
- *
- * Maps to: let Some(i) = ch.recv() else { break; }
- */
-void __ty_rt__Socket__recv(void* task, TySocket* self, struct TyChan* chan, TyResult_i32_i32* out) {
-    TyResult_i32_i32 result;
-    result.tag = 1;
-    result.value = 0;
-    result.err = -1;
-
-    if (!self || !chan) { *out = result; return; }
-
-    int8_t byte = 0;
-    /* ty_chan_recv now returns 1 (data) or -1 (closed/EOF). */
-    int status = ty_chan_recv(task, chan, &byte);
-    if (status == -1) {
-        /* Channel closed — signal EOF cleanly, not as an error. */
-        result.err = 0;
-        *out = result;
-        return;
-    }
-
-    result.tag = 0;
-    result.value = (int32_t)(uint8_t)byte;
-    result.err = 0;
-    *out = result;
-}
-
-/*
- * Socket__try_recv — non-blocking receive.
- *
- * Returns immediately whether or not a byte is available:
- * tag=0, value=byte — byte received
- * tag=1, err=1 — would block (no data yet, connection still open)
- * tag=1, err=0 — channel closed (EOF)
- * tag=1, err=-1 — self or chan is NULL
- *
- * Maps to: let Some(i) = ch.try_recv() else { break; }
- * Callers MUST distinguish err=1 (retry later) from err=0 (stop reading).
- */
-void __ty_rt__Socket__try_recv(void* task, TySocket* self, struct TyChan* chan, TyResult_i32_i32* out) {
-    TyResult_i32_i32 result;
-    result.tag = 1;
-    result.value = 0;
-    result.err = -1;
-
-    if (!self || !chan) { *out = result; return; }
-
-    int8_t byte = 0;
-    /* ty_chan_try_recv returns:
-     * 1 — data received (TY_CHAN_OK)
-     * 0 — empty, still open (TY_CHAN_EMPTY) → err=1 (would block)
-     * -1 — channel closed (EOF) (TY_CHAN_CLOSED) → err=0 */
-    int status = ty_chan_try_recv(task, chan, &byte);
-    if (status == 1) {
-        result.tag = 0;
-        result.value = (int32_t)(uint8_t)byte;
-        result.err = 0;
-    } else if (status == 0) {
-        result.err = 1; /* would block — not an error, not EOF */
+/* `Err(0)` means that the other side closed. Only what arrived takes memory in
+ * the task, not `max`, and a task that waits holds no more than MAX_READ. */
+#define MAX_READ (1 << 20)
+void __ty_rt__Socket__read_buf(void* task, TySocket* self, int64_t max, TyResult_Buf_i32* out) {
+    out->tag = 1;
+    out->value = NULL;
+    out->err = -3;
+    int32_t room = max < 1 ? 1 : max > MAX_READ ? MAX_READ : (int32_t)max;
+    char* bytes = (char*)malloc((size_t)room);
+    if (!bytes) return;
+    TyResult_i32_i32 got;
+    __ty_rt__Socket__read(task, self, bytes, room, &got);
+    if (got.tag || got.value == 0) {
+        out->err = got.err;
     } else {
-        result.err = 0; /* -1 == closed — EOF */
+        Buf* b = ty_buf_new_sized((SlabArena*)task, got.value);
+        memcpy(b->data, bytes, (size_t)got.value);
+        b->len = got.value;
+        b->data[b->len] = '\0';
+        out->tag = 0;
+        out->value = b;
     }
-    *out = result;
+    free(bytes);
+}
+
+void __ty_rt__ReadSocket__read_buf(void* task, TyReadSocket* self, int64_t max, TyResult_Buf_i32* out) {
+    __ty_rt__Socket__read_buf(task, self->sock, max, out);
+}
+
+void __ty_rt__Socket__write_str(void* task, TySocket* self, TyStr* s, TyResult_i32_i32* out) {
+    __ty_rt__Socket__write(task, self, s->ptr, s->len, out);
+}
+
+void __ty_rt__WriteSocket__write_str(void* task, TyWriteSocket* self, TyStr* s, TyResult_i32_i32* out) {
+    __ty_rt__Socket__write_str(task, self->sock, s, out);
 }
 
 void __ty_rt__Socket__write(void* task, TySocket* self, char* buf, int32_t len, TyResult_i32_i32* out) {
@@ -1087,11 +882,9 @@ void __ty_rt__Socket__close(void* task, TySocket* self) {
     /* ── Debug guard: catch double-close from liveness checker bugs ── */
     TY_ASSERT(!self->closed, "Socket__close called twice — liveness checker bug");
     self->closed = 1;
-    if (self->chunks) {
-        /* The reader may be waiting for data or for room in the channel. End
-         * both, or it would wait, and keep the program running, forever. */
-        ty_sock_stop_reads(self->sock);
-        ty_chan_close(self->chunks);
-    }
-    socket_unref(self);
+    /* Not the current worker's set: we may have moved since socket_new(). */
+    if (self->fds) ty_fdset_remove(self->fds, (ty_fd_t)self->sock);
+    ty_sock_close(self->sock);
+    self->sock = TY_SOCK_INVALID;
+    g_socket_pool_free(self);
 }

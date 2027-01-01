@@ -1,6 +1,7 @@
 namespace main
+use std::buf::Buf;
 fn main() -> Int32 {
-    let x: Str = "x";
+    let x = Buf{};
     let y = x;
     let z = x;
     return 0;

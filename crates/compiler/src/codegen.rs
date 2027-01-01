@@ -321,7 +321,7 @@ mod tests {
         checker
             .check_module(&module, &std::collections::HashMap::new())
             .unwrap();
-        let mut liveness = crate::liveness::LiveAnalyzer::new();
+        let mut liveness = crate::liveness::LiveAnalyzer::with_types(checker.types());
         let drop_map = liveness
             .analyze_module(&module)
             .unwrap_or(&std::collections::HashMap::new())
@@ -417,7 +417,7 @@ mod tests {
         assert!(text.contains("void (i8*, i8*)* @__ty_copy_struct_M)"));
         assert!(text.contains(", i64 24, i64 64)"), "message plus its memory");
         assert!(text.contains(", i64 4, i64 64)"));
-        assert!(text.contains("call void @ty_chan_send(i8*"), "numbers are not copied");
+        assert!(text.contains("call i32 @ty_chan_send(i8*"), "numbers are not copied");
         assert!(text.contains(", void (i8*, i8*)* null)"), "nor captures without pointers");
     }
 
@@ -460,9 +460,9 @@ mod tests {
 
     #[test]
     fn mutable_structs_get_room_for_all_their_fields() {
-        // Three 8-byte fields after padding: size class 2 (17 to 32 bytes).
+        // Three 8-byte fields after padding.
         let text = compile("struct S { a: Int32, b: Int64, c: [Int32] } fn main() -> Int32 { let mut s = S { a: 1, b: 2, c: [3] }; return s.a; }");
-        assert!(text.contains("@slab_alloc(i8* %t") && text.contains(", i32 2)"));
+        assert!(text.contains("@slab_alloc_sized(i8* %t") && text.contains(", i64 24)"));
     }
 
     #[test]
@@ -728,7 +728,7 @@ mod tests {
         let text = compile("fn main() -> Int32 { while true { return 3; } return 0; }");
         assert!(text.contains("define i32 @__ty_main_body("));
         assert!(text.contains("ret i32 3"), "return inside a loop must return");
-        assert!(text.contains("ret i32 %code"));
+        assert!(text.contains("call void @ty_program_end(i32 %code)"));
     }
 
     #[test]

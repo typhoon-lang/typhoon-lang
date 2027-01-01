@@ -71,7 +71,7 @@ if(BUILD_TESTS)
     test/test_net_stress.c
     test/test_phase2_accept_write_close.c
     test/test_phase2_coroutine_loopback.c
-    test/test_phase2_into_chan.c
+    test/test_phase2_read_half.c
     test/test_phase2_listener_close.c
     test/test_phase2_write_read_roundtrip.c
     test/test_phase3_buf_growth_10k.c

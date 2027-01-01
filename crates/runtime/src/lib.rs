@@ -108,7 +108,7 @@ mod c_tests {
         test_phase2_coroutine_loopback,
         "C_TEST_PATH_TEST_PHASE2_COROUTINE_LOOPBACK"
     );
-    c_test!(test_phase2_into_chan, "C_TEST_PATH_TEST_PHASE2_INTO_CHAN");
+    c_test!(test_phase2_read_half, "C_TEST_PATH_TEST_PHASE2_READ_HALF");
     c_test!(
         test_phase2_write_read_roundtrip,
         "C_TEST_PATH_TEST_PHASE2_WRITE_READ_ROUNDTRIP"

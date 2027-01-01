@@ -21,6 +21,14 @@ fn big() -> Int64 { let b: Int64 = 5000000000; return b; }
 fn text(s: Str) -> Str { return s; }
 """
 
+OWN_DECLARATIONS = "fn g(n: Int32) -> Int32 { return n; } fn len(s: Str) -> Int64 { return s.length(); } fn sum(xs: [Int32]) -> Int32 { let mut t = 0; for x in xs { t += x; } return t; } fn px(p: P) -> Int32 { return p.a; } fn pick(o: Option<Int32>) -> Int32 { match o { Some(n) => { return n; } None => { return 0; } } } struct H { xs: [Int32] }"
+OWN_VALUES = 'let s = text("ab"); let xs = [1, 2]; let p = P { a: 1, s: "x" }; let o = some(1); let n = g(4); let b = n == 4; '
+
+
+def own(body, want=0):
+    return c(OWN_VALUES + body, want, OWN_DECLARATIONS)
+
+
 CASES = {
     'Some(6) vs 5': c('match some(5) { Some(6) => { return 1; } Some(n) => { return 0; } None => { return 2; } } return 3;'),
     'if let Some(6)': c('if let Some(6) = some(5) { return 1; } return 0;'),
@@ -252,4 +260,51 @@ CASES = {
     'try_send wrong type': c('let ch = chan<Int32>(); let Some(_) = ch.try_send("a") else { return 1; }; return 0;','reject'),
     'send still has no answer': c('let ch = chan<Int32>(); let Some(_) = ch.send(3) else { return 1; }; return 0;','reject'),
     'try_send with a named answer': c('let ch = chan<Int32>(); match ch.try_send(1) { Some(sent) => { return 0; } None => { return 1; } }'),
+    'own: num let twice': own('let a = n; let d = n; return a - d;'),
+    'own: num call twice': own('return g(n) - g(n);'),
+    'own: num in one arm': own('match o { Some(k) => { return n - 4; } None => { return 1; } } '),
+    'own: num in one arm goes on': own('let mut r = 0; match o { Some(k) => { r = n; } None => { } } return r - n;'),
+    'own: num in if': own('if b { let a = n; } return n - 4;'),
+    'own: num in loop': own('let mut t = 0; for x in [1,2] { let a = n; t += a; } return t - 8;'),
+    'own: num from pattern twice': own('let Some(k) = o else { return 1; }; let a = k; let d = k; return a - d;'),
+    'own: num from array twice': own('let Some(k) = xs[0] else { return 1; }; let a = k; let d = k; return a - d;'),
+    'own: num from field twice': own('let k = p.a; let a = k; let d = k; return a - d;'),
+    'own: num from loop var twice': own('for x in xs { let a = x; let d = x; } return 0;'),
+    'own: bool twice': own('let a = b; let d = b; if a { return 0; } return 1;'),
+    'own: num param twice': c('return f(3) - 6;',0,'fn f(n: Int32) -> Int32 { let a = n; let b = n; return a + b; }'),
+    'own: num after conc': own('let ch = chan<Int32>(); conc { ch.send(n); } let Some(k) = ch.recv() else { return 1; }; return k - n;'),
+    'own: num after send': own('let ch = chan<Int32>(); ch.send(n); ch.send(n); return n - 4;'),
+    'own: text call twice': own('if len(s) == len(s) { return 0; } return 1;'),
+    'own: text in struct then read': own('let q = P { a: 2, s: s }; if q.s == s { return 0; } return 1;'),
+    'own: text in array then read': own('let ys = [s, s]; if s == "ab" { return 0; } return 1;'),
+    'own: text returned after use': c('let a = f("ab"); if a == "ab" { return 0; } return 1;',0,'fn f(s: Str) -> Str { let t = s; return s; }'),
+    'own: text in option then read': own('let q = Some(s); if s == "ab" { return 0; } return 1;'),
+    'own: text captured then read': own('conc { let a = s; } if s == "ab" { return 0; } return 1;',0),
+    'own: text sent then read': own('let ch = chan<Str>(); ch.send(s); if s == "ab" { return 0; } return 1;',0),
+    'own: text sent in arm that returns': own('let ch = chan<Str>(); match o { Some(k) => { } None => { ch.send(s); return 1; } } if s == "ab" { return 0; } return 1;'),
+    'own: text sent in arm then read': own('let ch = chan<Str>(); match o { Some(k) => { ch.send(s); } None => { } } if s == "ab" { return 0; } return 1;',0),
+    'own: text sent in if then read': own('let ch = chan<Str>(); if b { ch.send(s); } if s == "ab" { return 0; } return 1;',0),
+    'own: text sent in if that returns': own('let ch = chan<Str>(); if n == 9 { ch.send(s); return 1; } if s == "ab" { return 0; } return 1;'),
+    'own: text sent in loop': own('let ch = chan<Str>(); for x in xs { ch.send(s); } return 0;',0),
+    'own: text sent in loop then break': own('let ch = chan<Str>(); for x in xs { ch.send(s); break; } return 0;'),
+    'own: text sent then assigned': own('let ch = chan<Str>(); let mut t = text("a"); ch.send(t); t = "b"; if t == "b" { return 0; } return 1;'),
+    'own: array for twice': own('let mut t = 0; for x in xs { t += x; } for x in xs { t = t - x; } return t;'),
+    'own: array for then index': own('for x in xs { } let Some(k) = xs[0] else { return 1; }; return k - 1;'),
+    'own: mut array let then set original': own('let mut a = [1]; let d = a; a[0] = 9; let Some(k) = d[0] else { return 1; }; return k - 1;'),
+    'own: array in struct then set': own('let mut a = [1]; let h = H { xs: a }; a[0] = 9; let Some(k) = h.xs[0] else { return 1; }; return k - 1;'),
+    'own: array in array then set': own('let mut a = [1]; let h = [a]; a[0] = 9; let Some(r) = h[0] else { return 1; }; let Some(k) = r[0] else { return 1; }; return k - 1;'),
+    'own: array in option then set': own('let mut a = [1]; let h = Some(a); a[0] = 9; let Some(r) = h else { return 1; }; let Some(k) = r[0] else { return 1; }; return k - 1;'),
+    'own: array field then set': own('let h = H { xs: [1] }; let mut a = h.xs; a[0] = 9; let Some(k) = h.xs[0] else { return 1; }; return k - 1;'),
+    'own: mut struct let then set original': own('let mut q = p; let r = q; q.a = 9; return r.a - 1;'),
+    'own: struct captured then read': own('conc { let a = p.a; } return p.a - 1;',0),
+    'own: array captured then read': own('conc { let a = xs.len(); } return xs.len() - 2;',0),
+    'own: socket like: chan twice': own('let ch = chan<Int32>(); let d = ch; ch.send(1); let Some(k) = d.recv() else { return 1; }; return k - 1;'),
+    'own: text sent before break then read': own('let ch = chan<Str>(); for x in xs { ch.send(s); break; } if s == "ab" { return 0; } return 1;',0),
+    'own: text sent before continue': own('let ch = chan<Str>(); for x in xs { if x == 1 { ch.send(s); continue; } } return 0;',0),
+    'own: text sent in branch that breaks then read': own('let ch = chan<Str>(); for x in xs { if x == 1 { ch.send(s); break; } } if s == "ab" { return 0; } return 1;',0),
+    'own: text sent in branch that returns inside a loop': own('let ch = chan<Str>(); for x in xs { if x == 9 { ch.send(s); return 1; } } if s == "ab" { return 0; } return 1;'),
+    'own: text sent in else of let': own('let ch = chan<Str>(); let Some(k) = o else { ch.send(s); return 1; }; if s == "ab" { return 0; } return 1;'),
+    'own: text given by try_send then read': own('let ch = chan<Str>(); let Some(_) = ch.try_send(s) else { return 1; }; if s == "ab" { return 0; } return 1;',0),
+    'own: text sent inside a struct then read': own('let ch = chan<P>(); ch.send(P { a: 1, s: s }); if s == "ab" { return 0; } return 1;',0),
+    'own: text sent as a match arm then read': own('let ch = chan<Str>(); match n { 4 => ch.send(s), _ => ch.send(s) } if s == "ab" { return 0; } return 1;',0),
 }

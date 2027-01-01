@@ -245,8 +245,9 @@ void ty_copy_chan(SlabArena* arena, void* slot);
 void ty_chan_drop(SlabArena* arena, struct TyChan* chan);
 
 /* Send `elem` (pointer to elem_size bytes) into chan.
- * Blocks (cooperative) if the channel is full. */
-void ty_chan_send(SlabArena* arena, struct TyChan* chan, void* elem);
+ * Blocks (cooperative) if the channel is full.
+ * Returns 1 if the element was taken, 0 if the channel is closed. */
+int ty_chan_send(SlabArena* arena, struct TyChan* chan, void* elem);
 
 /* The same for a sender that must cope with a closed channel: returns 1 if the
  * element was taken, 0 if the channel was closed, -1 if it closed while waiting. */
@@ -268,12 +269,13 @@ int ty_chan_try_recv(SlabArena* arena, struct TyChan* chan, void* out);
 
 /* The same, for elements that point into task memory. The channel must have
  * room for a SlabArena* after each element, except when copy is ty_copy_buf. */
-void ty_chan_send_copy(SlabArena* arena, struct TyChan* chan, void* elem, TyCopyFn copy);
+int  ty_chan_send_copy(SlabArena* arena, struct TyChan* chan, void* elem, TyCopyFn copy);
 int  ty_chan_try_send_copy(SlabArena* arena, struct TyChan* chan, void* elem, TyCopyFn copy);
 int  ty_chan_recv_copy(SlabArena* arena, struct TyChan* chan, void* out, TyCopyFn copy);
 int  ty_chan_try_recv_copy(SlabArena* arena, struct TyChan* chan, void* out, TyCopyFn copy);
 
-/* Close a channel; receivers drain remaining items then get zeroed values. */
+/* Close a channel: receivers get what is left, senders are refused. Closing it
+ * again does nothing. */
 void ty_chan_close(struct TyChan* chan);
 
 #ifdef __cplusplus

@@ -1371,7 +1371,6 @@ impl Parser {
                         LoopKindKind::For {
                             pattern,
                             iterator,
-                            body: body.clone(),
                         },
                         start_span.join(self.last_token_span()),
                     ),
@@ -1387,7 +1386,6 @@ impl Parser {
                     kind: self.make_spanned_with_span(
                         LoopKindKind::While {
                             condition,
-                            body: body.clone(),
                         },
                         start_span.join(self.last_token_span()),
                     ),

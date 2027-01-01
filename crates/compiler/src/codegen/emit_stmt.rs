@@ -1,7 +1,6 @@
 //! Statement emission helpers (Let, If, Loop, Match, Conc, etc.)
 
 use crate::ast::*;
-use crate::codegen::get_size_class;
 use crate::codegen::ir_builder::IrBuilder;
 use crate::type_inference::InferType;
 
@@ -124,12 +123,11 @@ impl<'a> IrBuilder<'a> {
         {
             // Slab allocation for mutable user struct values only (not enum aggregates)
             let size = self.llvm_const_sizeof(&ty);
-            let class_id = get_size_class(size);
             let tv = self.emit_task_load();
             let raw_ptr = self.tmp();
             self.emit(format!(
-                "  {} = call i8* @slab_alloc(i8* {}, i32 {})",
-                raw_ptr, tv, class_id
+                "  {} = call i8* @slab_alloc_sized(i8* {}, i64 {})",
+                raw_ptr, tv, size
             ));
             let typed_ptr = self.tmp();
             self.emit(format!(

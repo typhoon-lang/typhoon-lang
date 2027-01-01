@@ -2,8 +2,8 @@
  * test_net_stress.c — servers whose clients do not cooperate: they stay idle,
  * read slowly, keep the connection open after being answered, or disappear.
  * Each case used to hang, kill, or corrupt the server on some platform. Two
- * more stress into_chan(), whose reader task passes a socket's data on through
- * a channel: many streams at once, and closing one while its channel is full.
+ * more split the socket: one task reads and passes the data on through a channel
+ * to another that writes, and the writer stops while the reader waits for room.
  *
  * Clients are plain threads with blocking sockets, so they cannot be disturbed
  * by the scheduler under test. Nothing here depends on timing.
@@ -89,60 +89,70 @@ static int read_some(void* t, TySocket* s, char* b, int n) {
     return r.value;
 }
 
-/* 'a': answer the first message and close, although the client is not done. The
- * reader behind into_chan() must stop, or the program never ends. */
+/* 'a': answer the first message and close, although the client is not done. */
 static void answer_and_close(void* t, TySocket* s) {
-    TySplitResult h;
-    __ty_rt__Socket__split(t, s, &h);
-    struct TyChan* ch = __ty_rt__ReadSocket__into_chan(t, h.read, 4, 1);
-    Buf* b;
-    CHECK(ty_chan_recv(t, ch, &b) == 1);
-    TyStr* p = ty_buf_into_str(t, b);
-    CHECK(p->len == 4);
-    CHECK(write_all(t, s, p->ptr, 4) == 0);
-    ty_str_free_heap(p);
-    __ty_rt__ReadSocket__close(t, h.read);
-    __ty_rt__WriteSocket__close(t, h.write);
+    char b[4];
+    for (int have = 0; have < 4; ) {
+        int n = read_some(t, s, b + have, 4 - have);
+        CHECK(n > 0);
+        have += n;
+    }
+    CHECK(write_all(t, s, b, 4) == 0);
+    __ty_rt__Socket__close(t, s);
 }
-/* 's', chunk size, capacity: echo until EOF, in a task that is given the channel. */
+/* 's', chunk size, capacity: echo until EOF. 'f': the writer gives up once the
+ * reader waits for room in the full channel. */
 static const int chunk_sizes[] = { 16, 100, 1000, 4096 };
 static const int capacities[] = { 0, 1, 3, 64 };
-typedef struct { TySocket* s; TySplitResult h; struct TyChan* ch; } Stream;
+typedef struct { TySplitResult h; struct TyChan* ch; int chunk; int give_up; } Stream;
 static void copy_stream(SlabArena* arena, void* slot) { ty_copy_chan(arena, &((Stream*)slot)->ch); }
-static void echo_stream(void* t, void* arg) {
+static void read_stream(void* t, void* arg) {
+    Stream* st = (Stream*)arg;
+    TyResult_Buf_i32 got;
+    for (;;) {
+        __ty_rt__ReadSocket__read_buf(t, st->h.read, st->chunk, &got);
+        if (got.tag) break;
+        CHECK(got.value->len > 0 && got.value->len <= st->chunk);
+        if (!ty_chan_send_copy(t, st->ch, &got.value, ty_copy_buf)) break;
+    }
+    CHECK(st->give_up ? got.tag == 0 : got.tag == 1 && got.err == 0);
+    ty_chan_close(st->ch);
+    __ty_rt__ReadSocket__close(t, st->h.read);
+}
+static void write_stream(void* t, void* arg) {
     Stream* st = (Stream*)arg;
     Buf* b;
-    while (ty_chan_recv(t, st->ch, &b) == 1) {
-        TyStr* p = ty_buf_into_str(t, b);
-        CHECK(p->len > 0 && write_all(t, st->s, p->ptr, p->len) == 0);
-        ty_str_free_heap(p);
+    if (st->give_up) {
+        int waiting = 0;
+        while (!waiting) {
+            ty_yield();
+            ty_mutex_lock(&st->ch->lock);
+            waiting = st->ch->send_q != NULL;
+            ty_mutex_unlock(&st->ch->lock);
+        }
+        ty_chan_close(st->ch);
+    } else {
+        while (ty_chan_recv_copy(t, st->ch, &b, ty_copy_buf) == 1) {
+            TyStr* p = ty_buf_into_str(t, b);
+            TyResult_i32_i32 r;
+            __ty_rt__WriteSocket__write_str(t, st->h.write, p, &r);
+            CHECK(r.tag == 0 && r.value == p->len);
+        }
     }
-    __ty_rt__ReadSocket__close(t, st->h.read);
     __ty_rt__WriteSocket__close(t, st->h.write);
     atomic_fetch_add_explicit(&served, 1, memory_order_acq_rel);
 }
-static void start_stream(void* t, TySocket* s) {
-    char size, cap;
-    CHECK(read_some(t, s, &size, 1) == 1 && read_some(t, s, &cap, 1) == 1);
-    Stream st = { s };
+static void start_stream(void* t, TySocket* s, int give_up) {
+    char size = 0, cap = 1;
+    if (!give_up) CHECK(read_some(t, s, &size, 1) == 1 && read_some(t, s, &cap, 1) == 1);
+    Stream st;
+    memset(&st, 0, sizeof(st));
     __ty_rt__Socket__split(t, s, &st.h);
-    st.ch = __ty_rt__ReadSocket__into_chan(t, st.h.read, chunk_sizes[(int)size], capacities[(int)cap]);
-    ty_spawn_closure(t, echo_stream, &st, sizeof(st), copy_stream);
-}
-/* 'f': close while the reader waits for room in a full channel. */
-static void close_when_full(void* t, TySocket* s) {
-    TySplitResult h;
-    __ty_rt__Socket__split(t, s, &h);
-    struct TyChan* ch = __ty_rt__ReadSocket__into_chan(t, h.read, 16, 1);
-    int waiting = 0;
-    while (!waiting) {
-        ty_yield();
-        ty_mutex_lock(&ch->lock);
-        waiting = ch->send_q != NULL;
-        ty_mutex_unlock(&ch->lock);
-    }
-    __ty_rt__ReadSocket__close(t, h.read);
-    __ty_rt__WriteSocket__close(t, h.write);
+    st.ch = ty_chan_new_in(t, sizeof(Buf*), capacities[(int)cap]);
+    st.chunk = chunk_sizes[(int)size];
+    st.give_up = give_up;
+    ty_spawn_closure(t, read_stream, &st, sizeof(st), copy_stream);
+    ty_spawn_closure(t, write_stream, &st, sizeof(st), copy_stream);
 }
 /* 'b': one large write to a client that is not reading yet. */
 static void write_big(void* t, TySocket* s) {
@@ -174,8 +184,8 @@ static void serve(void* t, void* sock) {
     CHECK(read_some(t, s, &kind, 1) == 1);
     switch (kind) {
     case 'a': answer_and_close(t, s); break;
-    case 's': start_stream(t, s); return; /* its task counts it */
-    case 'f': close_when_full(t, s); break;
+    case 's': start_stream(t, s, 0); return; /* its task counts it */
+    case 'f': start_stream(t, s, 1); return;
     case 'b': write_big(t, s); break;
     case 'e': echo(t, s); break;
     case 'g': write_to_nobody(t, s); break;
@@ -197,7 +207,7 @@ static void* clients(void* arg) {
         c[i] = dial();
         put(c[i], "aping", 5);
         CHECK(get(c[i], b, 5) == 4 && memcmp(b, "ping", 4) == 0);
-        if (i & 1) (void)send(c[i], "ignored", 7, 0); /* a reused reader would deliver this elsewhere */
+        if (i & 1) (void)send(c[i], "ignored", 7, 0);
     }
     for (int i = 0; i < ANSWERS; i++) hang_up(c[i]);
     puts("server closes first PASS");

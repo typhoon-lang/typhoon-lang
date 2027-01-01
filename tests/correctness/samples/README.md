@@ -25,14 +25,14 @@ instead of 8080). An empty program takes 11 ms.
 
 | Test suite | Time |
 |---|---|
-| Compiler, 76 tests | 0.01 s |
+| Compiler, 68 tests | 0.01 s |
 | Runtime, 21 tests, one thread | 9.5 s |
 | - `test_sched_races` alone | 2,774 ms |
 | - `test_coro_stress` alone (added 2026-12-30) | 1,090 ms |
 | - `test_memory_lifetime` alone (added 2026-12-30) | 110 ms |
 | - `test_net_stress` alone | 1,940 ms |
 | - `test_phase4_macos_coroutine_loopback` alone | 171 ms |
-| - `test_phase2_into_chan` alone | 135 ms |
+| - `test_phase2_read_half` alone | 135 ms |
 | - `test_stack_overflow` alone | 30 ms |
 | - each of the other 14 alone | 69-87 ms |
 

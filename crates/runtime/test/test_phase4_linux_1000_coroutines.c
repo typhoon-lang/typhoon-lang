@@ -4,7 +4,7 @@
 //   "Test: 1,000 concurrent coroutines doing loopback read/write; all complete; no deadlock"
 //
 // STATUS BEFORE THIS FILE: fully open on Linux. The only coroutine-level IO tests
-// that existed (test_phase2_coroutine_loopback.c, test_phase2_into_chan.c) are
+// that existed (test_phase2_coroutine_loopback.c, test_phase2_read_half.c) are
 // Windows-only — they exist specifically to exercise the IOCP cross-worker bug and
 // were never run, or intended to run, against io_uring.
 //
@@ -88,8 +88,7 @@ typedef struct {
 // until well after that (it's just enqueued on some worker's deque under
 // 1,000-way fan-out) — an arena allocation here would be a use-after-free
 // for any conn_coro that runs late. Same cross-coroutine-handoff class as
-// ty_mem.c's ty_buf_new_heap (the into_chan reader -> channel -> consumer
-// handoff): plain heap allocation, freed by whichever side consumes it last.
+// ty_mem.c's ty_buf_new_heap (a Buf sent on a channel): plain heap allocation, freed by whichever side consumes it last.
 typedef struct {
     TySocket* sock;
     int idx;

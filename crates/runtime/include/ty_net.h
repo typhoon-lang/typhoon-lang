@@ -24,7 +24,6 @@ typedef int ty_sock_t;
 
 typedef struct TyNetwork { uint32_t _tag; } TyNetwork;
 struct TyFdSet;
-struct TyChan;
 
 typedef struct TyListener { ty_sock_t sock; struct TyFdSet* fds; } TyListener;
 typedef struct TySocket {
@@ -35,10 +34,6 @@ typedef struct TySocket {
      * before). set to 2 by split(); the fd is only actually closed once
      * both ReadSocket__close and WriteSocket__close have run. */
     _Atomic(int) half_count;
-    /* The fd stays open until the program has closed the socket and the
-     * into_chan() reader, if any, has stopped using it. */
-    _Atomic(int) refs;
-    struct TyChan* chunks; /* what that reader sends to, or NULL */
     struct TyFdSet* fds;   /* the set that tracks this fd, or NULL */
 } TySocket;
 typedef struct TyReadSocket  { TySocket* sock; int closed; } TyReadSocket;
@@ -85,6 +80,13 @@ typedef struct TyResult_Socket_i32 {
 	int32_t err; /* valid when tag=1 — small error code, never a pointer */
 } TyResult_Socket_i32;
 
+/* Result<Buf, Int32> */
+typedef struct TyResult_Buf_i32 {
+	int32_t tag; /* 0 = Ok, 1 = Err */
+	struct Buf* value; /* valid when tag=0 */
+	int32_t err; /* valid when tag=1 — 0 when the other side closed */
+} TyResult_Buf_i32;
+
 void ty_net_init(void);
 void ty_net_shutdown(void);
 TyNetwork* ty_net_global(void);
@@ -112,16 +114,13 @@ typedef struct TyResult_i32_i32 {
 } TyResult_i32_i32;
 void __ty_rt__Socket__read(void* task, TySocket* self, char* buf, int32_t cap, TyResult_i32_i32* out);
 void __ty_rt__Socket__write(void* task, TySocket* self, char* buf, int32_t len, TyResult_i32_i32* out);
-/* chan<T> lowers to a bare i8*\/struct TyChan* (same slot as Ref in
- * codegen.rs), not an out-pointer-requiring aggregate like Result<T,E> —
- * returned by value, 4 params. This was previously a 5-param/void/
- * out-pointer signature that didn't match what net.ty's own declaration
- * (`-> ref chan<Buf>`) causes the compiler to actually expect, which is
- * what caused the "conflicting types" build error. */
-struct TyChan* __ty_rt__ReadSocket__into_chan(void* task, TyReadSocket* self, int64_t chunk_size, int64_t cap);
 void __ty_rt__ReadSocket__close(void* task, TyReadSocket* self);
 void __ty_rt__WriteSocket__close(void* task, TyWriteSocket* self);
-void __ty_rt__WriteSocket__write(void* task, TyWriteSocket* self, TyStr* buf, int32_t len, TyResult_i32_i32* out);
+/* What Typhoon programs call: one `Buf` or `Str` instead of a pointer and a length. */
+void __ty_rt__Socket__read_buf(void* task, TySocket* self, int64_t max, TyResult_Buf_i32* out);
+void __ty_rt__ReadSocket__read_buf(void* task, TyReadSocket* self, int64_t max, TyResult_Buf_i32* out);
+void __ty_rt__Socket__write_str(void* task, TySocket* self, TyStr* s, TyResult_i32_i32* out);
+void __ty_rt__WriteSocket__write_str(void* task, TyWriteSocket* self, TyStr* s, TyResult_i32_i32* out);
 
 /* Blocking / non-blocking byte receive over a channel populated by
  * Socket__consume's background reader coroutine. Same TyResult_i32_i32

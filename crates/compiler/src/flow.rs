@@ -24,7 +24,7 @@ pub fn expr_diverges(expr: &Expression) -> bool {
     }
 }
 
-fn stmt_diverges(stmt: &Statement) -> bool {
+pub fn stmt_diverges(stmt: &Statement) -> bool {
     match &stmt.node {
         StatementKind::Return(_) | StatementKind::Break | StatementKind::Continue => true,
         StatementKind::Expression(expr) => expr_diverges(expr),
@@ -58,13 +58,29 @@ fn block_breaks(block: &Block) -> bool {
 }
 
 fn expr_breaks(expr: &Expression) -> bool {
+    let arms_break = |arms: &[MatchArm]| {
+        arms.iter().any(|arm| arm.node.guard.as_ref().is_some_and(expr_breaks) || expr_breaks(&arm.node.body))
+    };
     match &expr.node {
         ExpressionKind::Block(block) => block_breaks(block),
-        ExpressionKind::Match { arms, .. } => arms.iter().any(|arm| expr_breaks(&arm.node.body)),
-        ExpressionKind::IfLet { then, else_branch, .. } => {
-            block_breaks(then) || else_branch.as_deref().is_some_and(expr_breaks)
+        ExpressionKind::Match { expr, arms } => expr_breaks(expr) || arms_break(arms),
+        ExpressionKind::IfLet { expr, then, else_branch, .. } => {
+            expr_breaks(expr) || block_breaks(then) || else_branch.as_deref().is_some_and(expr_breaks)
         }
-        _ => false,
+        ExpressionKind::Literal(Literal { kind: LiteralKind::Array(items), .. }) => items.iter().any(expr_breaks),
+        ExpressionKind::Literal(_) | ExpressionKind::Identifier(_) | ExpressionKind::Placeholder(_) => false,
+        ExpressionKind::Cast { expr, .. }
+        | ExpressionKind::UnaryOp { expr, .. }
+        | ExpressionKind::TryOperator { expr }
+        | ExpressionKind::FieldAccess { base: expr, .. } => expr_breaks(expr),
+        ExpressionKind::BinaryOp { left, right, .. }
+        | ExpressionKind::Pipe { left, right }
+        | ExpressionKind::IndexAccess { base: left, index: right } => expr_breaks(left) || expr_breaks(right),
+        ExpressionKind::Call { func, args } => expr_breaks(func) || args.iter().any(expr_breaks),
+        ExpressionKind::StructInit { fields, .. } => fields.iter().any(|(_, e)| expr_breaks(e)),
+        ExpressionKind::MergeExpression { base, fields } => {
+            base.as_deref().is_some_and(expr_breaks) || fields.iter().any(|(_, e)| expr_breaks(e))
+        }
     }
 }
 
@@ -75,13 +91,22 @@ fn stmt_breaks(stmt: &Statement) -> bool {
         StatementKind::LetBinding { initializer, else_block, .. } => {
             expr_breaks(initializer) || else_block.as_ref().is_some_and(block_breaks)
         }
-        StatementKind::Match { arms, .. } => arms.iter().any(|arm| expr_breaks(&arm.node.body)),
-        StatementKind::If { then_branch, else_branch, .. } => {
-            block_breaks(then_branch)
+        StatementKind::Return(Some(expr)) | StatementKind::Const { initializer: expr, .. } => expr_breaks(expr),
+        StatementKind::Match { expr, arms } => {
+            expr_breaks(expr)
+                || arms.iter().any(|arm| arm.node.guard.as_ref().is_some_and(expr_breaks) || expr_breaks(&arm.node.body))
+        }
+        StatementKind::If { condition, then_branch, else_branch } => {
+            expr_breaks(condition)
+                || block_breaks(then_branch)
                 || else_branch.as_ref().is_some_and(|other| match &other.node {
                     ElseBranchKind::Block(block) => block_breaks(block),
                     ElseBranchKind::If(stmt) => stmt_breaks(stmt),
                 })
+        }
+        // What a `for` goes through is evaluated before its loop.
+        StatementKind::Loop { kind, .. } => {
+            matches!(&kind.node, LoopKindKind::For { iterator, .. } if expr_breaks(iterator))
         }
         _ => false,
     }

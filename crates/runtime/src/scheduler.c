@@ -1787,17 +1787,8 @@ int ty_chan_send_open(struct SlabArena* arena, struct TyChan* ch, void* elem) {
     }
 }
 
-/* Returns 1 if the value was taken, 0 if it was dropped. */
-static int chan_send(struct SlabArena* arena, struct TyChan* ch, void* elem) {
-    int sent = ty_chan_send_open(arena, ch, elem);
-    /* During shutdown every channel is closed and the value is dropped. */
-    if (sent == 0 && !atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire))
-        sched_abort("send on closed chan");
-    return sent == 1;
-}
-
-void ty_chan_send(struct SlabArena* arena, struct TyChan* ch, void* elem) {
-    (void)chan_send(arena, ch, elem);
+int ty_chan_send(struct SlabArena* arena, struct TyChan* ch, void* elem) {
+    return ty_chan_send_open(arena, ch, elem) == 1;
 }
 
 /* The return value is the only way to tell a real zero from a closed channel. */
@@ -1844,8 +1835,7 @@ int ty_chan_try_recv(struct SlabArena* arena, struct TyChan* ch, void* out) {
  * memory: each element is followed by a small arena that holds everything it
  * points to. The receiver copies the value out and frees that arena.
  *
- * chan<Buf> has no trailer. Its elements are malloc'd Bufs, as sent by
- * ReadSocket.into_chan(). */
+ * chan<Buf> has no trailer. Its elements are malloc'd Bufs. */
 
 typedef int (*ChanSendFn)(SlabArena*, struct TyChan*, void*);
 
@@ -1876,8 +1866,8 @@ static int chan_send_copy(SlabArena* arena, struct TyChan* ch, void* elem, TyCop
     return send_msg(arena, ch, msg, CHAN_HOLDS_ARENAS, send); /* the receiver may already have freed mem */
 }
 
-void ty_chan_send_copy(SlabArena* arena, struct TyChan* ch, void* elem, TyCopyFn copy) {
-    (void)chan_send_copy(arena, ch, elem, copy, chan_send);
+int ty_chan_send_copy(SlabArena* arena, struct TyChan* ch, void* elem, TyCopyFn copy) {
+    return chan_send_copy(arena, ch, elem, copy, ty_chan_send);
 }
 
 int ty_chan_try_send_copy(SlabArena* arena, struct TyChan* ch, void* elem, TyCopyFn copy) {

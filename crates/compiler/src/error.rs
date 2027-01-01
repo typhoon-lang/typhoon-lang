@@ -135,7 +135,7 @@ impl CompileError {
                 "E0425",
                 "cannot find value in this scope",
                 span,
-                &format!("not found in this scope: `{}`", name),
+                &format!("not found in this scope: `{}`", name.rsplit("__").next().unwrap_or_default()),
             ),
             TypeError::TypeMismatch {
                 expected,

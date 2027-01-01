@@ -40,6 +40,45 @@ fn plain_name(name: &str) -> &str {
     }
 }
 
+/// A struct or enum cannot hold itself, except in an array.
+fn check_types_end(module: &Module) -> Result<(), TypeError> {
+    fn names<'t>(ty: &'t Type, all: &mut Vec<&'t str>) {
+        if !matches!(ty.node.name.as_str(), "Array" | "Ref" | "ref" | "Chan" | "chan") {
+            all.push(&ty.node.name);
+            ty.node.generic_args.iter().for_each(|arg| names(arg, all));
+        }
+    }
+    let mut holds: HashMap<&str, Vec<&str>> = HashMap::new();
+    for decl in &module.declarations {
+        let (name, types): (_, Vec<&Type>) = match &decl.node {
+            DeclarationKind::Struct { name, fields, .. } => (name, fields.iter().map(|(_, ty)| ty).collect()),
+            DeclarationKind::Enum { name, variants, .. } => {
+                let types = variants.iter().flat_map(|v| match v.node.payload.as_ref().map(|p| &p.node) {
+                    Some(EnumVariantPayloadKind::Tuple(types)) => types.iter().collect(),
+                    Some(EnumVariantPayloadKind::Unit(ty)) => vec![ty],
+                    Some(EnumVariantPayloadKind::Struct(fields)) => fields.iter().map(|(_, ty)| ty).collect(),
+                    None => vec![],
+                });
+                (name, types.collect())
+            }
+            _ => continue,
+        };
+        types.into_iter().for_each(|ty| names(ty, holds.entry(&name.name).or_default()));
+    }
+    for decl in &module.declarations {
+        let (DeclarationKind::Struct { name, .. } | DeclarationKind::Enum { name, .. }) = &decl.node else { continue };
+        let (mut seen, mut next) = (HashSet::new(), vec![name.name.as_str()]);
+        while let Some(held) = next.pop().and_then(|ty| holds.get(ty)) {
+            if held.contains(&name.name.as_str()) {
+                let own = plain_name(&name.name);
+                return rule("Type without end", name.span, format!("`{own}` holds itself: use an array, `[{own}]`"));
+            }
+            next.extend(held.iter().filter(|ty| holds.contains_key(**ty) && seen.insert(**ty)));
+        }
+    }
+    Ok(())
+}
+
 impl TypeError {
     pub fn span(&self) -> Option<Span> {
         match self {
@@ -154,6 +193,15 @@ fn plain_number(expr: &Expression) -> Option<&LiteralKind> {
 }
 
 /// How many arrays are nested in an array literal.
+/// The name or field written first in an array: `row` in `[[row]]`.
+fn literal_inner(expr: &Expression) -> Option<&Expression> {
+    match &expr.node {
+        ExpressionKind::Literal(Literal { kind: LiteralKind::Array(items), .. }) => literal_inner(items.first()?),
+        ExpressionKind::Identifier(_) | ExpressionKind::FieldAccess { .. } => Some(expr),
+        _ => None,
+    }
+}
+
 fn literal_depth(expr: &Expression) -> usize {
     match &expr.node {
         ExpressionKind::Literal(Literal { kind: LiteralKind::Array(items), .. }) => {
@@ -630,6 +678,7 @@ impl TypeChecker {
     ) -> Result<(), TypeError> {
         self.reset();
         self.seed_from_imports(imports);
+        check_types_end(module)?;
         self.collect_type_info(module)?;
         self.predeclare_functions(module)?;
         self.seed_builtins();
@@ -1056,6 +1105,8 @@ impl TypeChecker {
                     pattern.span,
                     &bound_ty,
                 );
+                // For the ownership check, which copies numbers and moves the rest.
+                self.types.insert(pattern.id, bound_ty.clone());
                 self.insert_local(id.name.clone(), Scheme::mono(bound_ty));
                 Ok(())
             }
@@ -1236,8 +1287,12 @@ impl TypeChecker {
             }
             _ => {
                 let left_ty = self.infer(left, expected)?;
+                let mut depth = literal_depth(right);
+                if let (true, Some(inner)) = (depth > 0, literal_inner(right)) {
+                    depth += self.infer(inner, None).map_or(0, |ty| self.solver.apply(&ty).array_depth());
+                }
                 let right_ty = match self.array_elem_type(&left_ty) {
-                    Some(_) if literal_depth(right) >= left_ty.array_depth() => {
+                    Some(_) if depth >= left_ty.array_depth() => {
                         self.infer(right, Some(&left_ty))?
                     }
                     Some(elem) => self.infer(right, Some(&elem))?,
@@ -1758,6 +1813,9 @@ impl TypeChecker {
                 let Some(declared) = self.registry.struct_fields.get(&name.name) else {
                     return rule("unknown struct", name.span, format!("there is no struct `{shown}`"));
                 };
+                if matches!(shown, "File" | "Socket" | "Listener" | "ReadSocket" | "WriteSocket") && declared.is_empty() {
+                    return rule("not made with `{}`", expr.span, format!("a `{shown}` comes from the function that opens it"));
+                }
                 let mut missing: Vec<String> = declared
                     .keys()
                     .filter(|field| !fields.iter().any(|(given, _)| given.name == **field))
@@ -1886,7 +1944,8 @@ impl TypeChecker {
         let built_in = match &receiver {
             InferType::App(ty, _) if ty == "Array" && name == "len" => Some((vec![], con("Int32"))),
             InferType::App(ty, elem) if ty == "Chan" => match name {
-                "send" => Some((elem.clone(), con("Unit"))),
+                "send" => Some((elem.clone(), con("Bool"))),
+                "close" => Some((vec![], con("Unit"))),
                 "try_send" => Some((elem.clone(), self.make_enum_ty("Some", con("Unit")))),
                 "recv" | "try_recv" => Some((vec![], self.make_enum_ty("Some", elem[0].clone()))),
                 _ => None,

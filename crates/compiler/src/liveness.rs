@@ -1,1053 +1,1062 @@
+//! Who owns what. A `Buf`, socket, listener or file, and a value that holds one,
+//! has a single owner. Everything else is a plain value: copied, never moved.
 use crate::ast::*;
 use crate::free_names::free_names;
 use crate::span::Span;
-use std::collections::{HashMap, HashSet};
-
-#[derive(Clone, Debug)]
-struct LiveBinding {
-    consumed: bool,
-    ptr: bool,
-    copy: bool,
-    origin: String,
-    span: Span,
-}
-
-#[derive(Clone, Debug)]
-struct LiveSet {
-    bindings: HashMap<String, LiveBinding>,
-    mutables: HashSet<String>,
-    shared: HashSet<String>,
-}
-
-impl LiveSet {
-    fn new() -> Self {
-        Self {
-            bindings: HashMap::new(),
-            mutables: HashSet::new(),
-            shared: HashSet::new(),
-        }
-    }
-
-    fn insert(
-        &mut self,
-        name: &Identifier,
-        origin: &str,
-        mutable: bool,
-        shared: bool,
-        ptr: bool,
-        copy: bool,
-    ) -> Result<(), String> {
-        if self.bindings.contains_key(&name.name)
-            || self.mutables.contains(&name.name)
-            || self.shared.contains(&name.name)
-        {
-            Err(format!("Duplicate binding '{}' in this scope", name.name))
-        } else if shared {
-            self.shared.insert(name.name.clone());
-            Ok(())
-        } else if mutable {
-            self.mutables.insert(name.name.clone());
-            Ok(())
-        } else {
-            self.bindings.insert(
-                name.name.clone(),
-                LiveBinding {
-                    consumed: false,
-                    ptr,
-                    copy,
-                    origin: origin.to_string(),
-                    span: name.span,
-                },
-            );
-            Ok(())
-        }
-    }
-
-    fn knows(&self, name: &str) -> bool {
-        self.bindings.contains_key(name) || self.mutables.contains(name) || self.shared.contains(name)
-    }
-
-    fn consume(&mut self, name: &str, context: &str) -> Result<(), String> {
-        if self.mutables.contains(name) || self.shared.contains(name) {
-            return Ok(());
-        }
-        if let Some(binding) = self.bindings.get_mut(name) {
-            if binding.ptr || binding.copy {
-                return Ok(());
-            }
-            if binding.consumed {
-                Err(format!(
-                    "Binding '{}' already consumed ({}) [span {}]",
-                    name,
-                    context,
-                    format_span(binding.span)
-                ))
-            } else {
-                binding.consumed = true;
-                Ok(())
-            }
-        } else {
-            Err(format!("Binding '{}' not found for {}", name, context))
-        }
-    }
-
-    fn unconsumed(&self) -> Vec<(String, String, Span)> {
-        self.bindings
-            .iter()
-            .filter_map(|(name, binding)| {
-                if !binding.consumed {
-                    Some((name.clone(), binding.origin.clone(), binding.span))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-}
+use crate::type_inference::InferType;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct DropInfo {
     pub name: String,
-
-    pub is_heap: bool, // Track if it was allocated in a slab
+    pub is_heap: bool,
 }
 
-pub struct LiveAnalyzer {
-    stack: Vec<LiveSet>,
-    errors: Vec<String>,
-    structured_drops: HashMap<NodeId, Vec<DropInfo>>,
+type Checked = Result<(), String>;
+
+/// A variable, or a part of it: `h.read`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    var: u32,
+    part: String,
 }
 
-impl LiveAnalyzer {
+/// Where and how something went away.
+#[derive(Clone, Debug, PartialEq)]
+struct Gone {
+    at: Span,
+    /// "given away", or "finished by `close`".
+    how: String,
+    /// The function that did it, and the line in it.
+    inside: Option<(String, usize)>,
+}
+
+const RETURNED: &str = "returned";
+
+impl Gone {
+    fn given(at: Span) -> Self {
+        Self { at, how: "given away".to_string(), inside: None }
+    }
+
+    /// What a call of `func` at `at` does, when this is what its body does.
+    fn through(&self, func: &str, at: Span) -> Self {
+        // The line in `func` is a call of another function.
+        if let Some((other, _)) = &self.inside {
+            let verb = self.how.split(" by ").next().unwrap_or_default();
+            return Self { at, how: format!("{verb} by `{other}`"), inside: Some((plain(func).to_string(), self.at.line as usize)) };
+        }
+        // Only the library calls the functions that finish something.
+        if self.how == "finished" {
+            return Self { at, how: format!("finished by `{}`", plain(func)), inside: None };
+        }
+        Self { at, how: self.how.clone(), inside: Some((plain(func).to_string(), self.at.line as usize)) }
+    }
+
+    fn advice(&self) -> String {
+        match &self.inside {
+            Some((func, _)) if self.how == RETURNED => format!(": use what `{func}` returned"),
+            _ => String::new(),
+        }
+    }
+
+    /// The same without where it was called.
+    fn way(&self) -> String {
+        match &self.inside {
+            Some((func, _)) if self.how == RETURNED => format!("returned by `{func}`"),
+            Some((func, line)) => format!("{} in `{}` (line {})", self.how, func, line),
+            None => self.how.clone(),
+        }
+    }
+
+    fn show(&self) -> String {
+        match &self.inside {
+            Some((func, _)) if self.how == RETURNED => format!("returned by `{}` on line {}", func, self.at.line),
+            Some((func, line)) => format!("{} in `{}` (line {}), called on line {}", self.how, func, line, self.at.line),
+            None => format!("{} on line {}", self.how, self.at.line),
+        }
+    }
+}
+
+/// The parts of a value that go away, "" for the whole.
+type Parts = BTreeMap<String, Gone>;
+
+/// A name in an expression that is not evaluated to the end: what goes away then, and
+/// how often it had been assigned to.
+type Waiting = (Place, Parts, Option<u32>, Span);
+
+#[derive(Clone, Debug, Default)]
+struct Binding {
+    /// Two variables may have the same name, never the same id.
+    id: u32,
+    name: String,
+    mutable: bool,
+    owned: bool,
+    /// The parts that are gone; "" is the whole.
+    moved: Parts,
+    /// How often it was assigned to.
+    changes: u32,
+    /// A name a pattern gave to a part of another variable: taking it takes that part.
+    view: Option<Place>,
+    /// What it looked at was replaced here.
+    stale: Option<Span>,
+}
+
+/// What we know at one point of the program.
+#[derive(Clone, Debug, Default)]
+struct State {
+    scopes: Vec<Vec<Binding>>,
+    /// The program never gets here.
+    dead: bool,
+}
+
+pub struct LiveAnalyzer<'a> {
+    types: Option<&'a HashMap<NodeId, InferType>>,
+    state: State,
+    next_id: u32,
+    owned: HashSet<String>,
+    /// For each function and parameter: the parts it takes. It only uses the others.
+    takes: HashMap<String, Vec<Parts>>,
+    params: Vec<u32>,
+    param_takes: Vec<Parts>,
+    /// The fields of each struct, and whether they are owned.
+    fields: HashMap<String, Vec<(String, bool)>>,
+    breaks: Vec<State>,
+    continues: Vec<State>,
+    /// Arrays that a `for` is going through.
+    walked: Vec<Place>,
+    /// In a task: the parts of what it captured that its body names, and whether they are owned.
+    named: Vec<(Place, bool)>,
+    /// What would have taken one value out of an array.
+    from_array: Option<Gone>,
+    in_task: bool,
+    drops: HashMap<NodeId, Vec<DropInfo>>,
+}
+
+const OWNED: [&str; 6] = ["Buf", "Socket", "Listener", "ReadSocket", "WriteSocket", "File"];
+/// In the path of a place: one of the values in an array.
+const ELEMENT: &str = "[]";
+/// What a variant holds, whichever it is: `Ok(a) | Err(a)` names one thing.
+const PAYLOAD: &str = "()";
+
+impl<'a> LiveAnalyzer<'a> {
+    pub fn with_types(types: &'a HashMap<NodeId, InferType>) -> Self {
+        Self { types: Some(types), ..Self::new() }
+    }
+
     pub fn new() -> Self {
         Self {
-            stack: Vec::new(),
-            errors: Vec::new(),
-            structured_drops: HashMap::new(),
+            types: None,
+            state: State::default(),
+            next_id: 0,
+            owned: OWNED.iter().map(|n| n.to_string()).collect(),
+            takes: HashMap::new(),
+            params: vec![],
+            param_takes: vec![],
+            fields: HashMap::new(),
+            breaks: vec![],
+            continues: vec![],
+            walked: vec![],
+            named: vec![],
+            from_array: None,
+            in_task: false,
+            drops: HashMap::new(),
         }
     }
 
-    pub fn analyze_module(
-        &mut self,
-        module: &Module,
-    ) -> Result<&HashMap<NodeId, Vec<DropInfo>>, Vec<String>> {
+    pub fn drops(&self) -> Vec<String> {
+        self.drops.values().flatten().map(|d| d.name.clone()).collect()
+    }
+
+    pub fn analyze_module(&mut self, module: &Module) -> Result<&HashMap<NodeId, Vec<DropInfo>>, Vec<String>> {
+        self.find_owned_types(module);
         for decl in &module.declarations {
-            if let DeclarationKind::Function { params, body, .. } = &decl.node {
-                self.push();
-                for param in params {
-                    let shared = is_ref_type(&param.type_annotation);
-                    let ptr = is_ptr_type(&param.type_annotation);
-                    let copy = is_copy_type(&param.type_annotation);
-                    if let Err(err) =
-                        self.insert_binding(&param.name, "parameter", false, shared, ptr, copy)
-                    {
-                        self.errors.push(err);
-                        break;
+            match &decl.node {
+                DeclarationKind::Function { name, params, .. } => {
+                    self.takes.insert(name.name.clone(), vec![Parts::new(); params.len()]);
+                }
+                DeclarationKind::Struct { name, fields, .. } => {
+                    let fields = fields.iter().map(|(field, ty)| (field.name.clone(), self.owned_type(ty)));
+                    self.fields.insert(name.name.clone(), fields.collect());
+                }
+                _ => {}
+            }
+        }
+        // A function takes what its body takes, perhaps through another function.
+        loop {
+            let mut errors = vec![];
+            let before = self.takes.clone();
+            for decl in &module.declarations {
+                let DeclarationKind::Function { name, params, body, .. } = &decl.node else { continue };
+                self.in_task = false;
+                self.state = State { scopes: vec![vec![]], dead: false };
+                self.param_takes = vec![Parts::new(); params.len()];
+                self.params.clear();
+                for p in params {
+                    let owned = self.owned_type(&p.type_annotation);
+                    let id = self.add(&p.name.name, false, owned, None);
+                    self.params.push(id);
+                }
+                if let Err(e) = self.block(body, true) {
+                    errors.push(e);
+                    (self.breaks, self.continues, self.walked) = (vec![], vec![], vec![]);
+                }
+                let known = self.takes.get_mut(&name.name).expect("listed above");
+                for (known, found) in known.iter_mut().zip(&self.param_takes) {
+                    for (part, gone) in found {
+                        known.entry(part.clone()).or_insert_with(|| gone.clone());
                     }
                 }
-                // In analyze_module — remove the redundant record_drops call:
-                if let Err(err) = self.analyze_block(body) {
-                    self.errors.push(err);
+            }
+            if self.takes == before {
+                return if errors.is_empty() { Ok(&self.drops) } else { Err(errors) };
+            }
+        }
+    }
+
+    // ── types ────────────────────────────────────────────────────────────────
+
+    fn find_owned_types(&mut self, module: &Module) {
+        loop {
+            let before = self.owned.len();
+            for decl in &module.declarations {
+                let (name, held): (_, Vec<&Type>) = match &decl.node {
+                    DeclarationKind::Struct { name, fields, .. } => (name, fields.iter().map(|(_, t)| t).collect()),
+                    DeclarationKind::Enum { name, variants, .. } => {
+                        let held = variants.iter().flat_map(|v| match v.node.payload.as_ref().map(|p| &p.node) {
+                            Some(EnumVariantPayloadKind::Tuple(types)) => types.iter().collect(),
+                            Some(EnumVariantPayloadKind::Unit(ty)) => vec![ty],
+                            Some(EnumVariantPayloadKind::Struct(fields)) => fields.iter().map(|(_, t)| t).collect(),
+                            None => vec![],
+                        });
+                        (name, held.collect())
+                    }
+                    _ => continue,
+                };
+                if held.iter().any(|ty| self.owned_type(ty)) {
+                    self.owned.insert(name.name.clone());
                 }
-                let set = self.pop();
-                // record param-scope drops under a different id
-                self.record_drops(decl.id, &set);
+            }
+            if self.owned.len() == before {
+                return;
             }
         }
-        if self.errors.is_empty() {
-            Ok(&self.structured_drops)
-        } else {
-            Err(self.errors.clone())
-        }
     }
 
-    /// Flat list of all drop names across all scopes (used by tests).
-    pub fn drops(&self) -> Vec<String> {
-        self.structured_drops
-            .values()
-            .flat_map(|v| v.iter().map(|d| d.name.clone()))
-            .collect()
+    fn owned_type(&self, ty: &Type) -> bool {
+        !matches!(ty.node.name.as_str(), "Ref" | "ref" | "Chan" | "chan")
+            && (self.owned.contains(&ty.node.name) || ty.node.generic_args.iter().any(|a| self.owned_type(a)))
     }
 
-    fn push(&mut self) {
-        self.stack.push(LiveSet::new());
-    }
-
-    fn pop(&mut self) -> LiveSet {
-        self.stack.pop().expect("live set stack underflow")
-    }
-
-    fn current(&mut self) -> &mut LiveSet {
-        self.stack
-            .last_mut()
-            .expect("live analyzer must have an active set")
-    }
-
-    fn insert_binding(
-        &mut self,
-        name: &Identifier,
-        origin: &str,
-        mutable: bool,
-        shared: bool,
-        ptr: bool,
-        copy: bool,
-    ) -> Result<(), String> {
-        self.current()
-            .insert(name, origin, mutable, shared, ptr, copy)
-    }
-
-    fn consume_identifier(&mut self, name: &Identifier, context: &str) -> Result<(), String> {
-        // The buffer behind "Hi {name}": each part is added to the same one.
-        if name.name.starts_with("__ty_buf") {
-            return Ok(());
-        }
-        for set in self.stack.iter_mut().rev() {
-            if set.bindings.contains_key(&name.name)
-                || set.mutables.contains(&name.name)
-                || set.shared.contains(&name.name)
-            {
-                return set.consume(&name.name, context);
+    fn owned_infer(&self, ty: &InferType) -> bool {
+        match ty {
+            InferType::Con(name) => self.owned.contains(name),
+            InferType::App(name, args) => {
+                !matches!(name.as_str(), "Ref" | "Chan")
+                    && (self.owned.contains(name) || args.iter().any(|a| self.owned_infer(a)))
             }
+            _ => false,
         }
-        // A function or a variant without a value: the type checker knows the name.
+    }
+
+    fn type_of(&self, id: NodeId) -> Option<&InferType> {
+        self.types.and_then(|types| types.get(&id))
+    }
+
+    fn is_owned(&self, expr: &Expression) -> bool {
+        match &expr.node {
+            ExpressionKind::Identifier(id) => self.find(&id.name).is_some_and(|b| b.owned),
+            _ => self.type_of(expr.id).is_some_and(|ty| self.owned_infer(ty)),
+        }
+    }
+
+    // ── variables ────────────────────────────────────────────────────────────
+
+    fn add(&mut self, name: &str, mutable: bool, owned: bool, view: Option<Place>) -> u32 {
+        self.next_id += 1;
+        let binding = Binding { id: self.next_id, name: name.to_string(), mutable, owned, view, ..Default::default() };
+        self.state.scopes.last_mut().expect("a scope").push(binding);
+        self.next_id
+    }
+
+    fn find(&self, name: &str) -> Option<&Binding> {
+        self.state.scopes.iter().rev().flat_map(|s| s.iter().rev()).find(|b| b.name == name)
+    }
+
+    fn by_id(&self, id: u32) -> Option<&Binding> {
+        self.state.scopes.iter().flatten().find(|b| b.id == id)
+    }
+
+    fn by_id_mut(&mut self, id: u32) -> Option<&mut Binding> {
+        self.state.scopes.iter_mut().flatten().find(|b| b.id == id)
+    }
+
+    /// The variable and part that `expr` names, if it names one.
+    fn place(&self, expr: &Expression) -> Option<Place> {
+        let (base, part) = match &expr.node {
+            ExpressionKind::Identifier(id) => {
+                let b = self.find(&id.name)?;
+                return Some(b.view.clone().unwrap_or(Place { var: b.id, part: String::new() }));
+            }
+            ExpressionKind::FieldAccess { base, field } => (base, field.name.as_str()),
+            ExpressionKind::IndexAccess { base, .. } => (base, ELEMENT),
+            _ => return None,
+        };
+        let base = self.place(base)?;
+        Some(Place { part: join_path(&base.part, part), ..base })
+    }
+
+    /// The place as the program would write it.
+    fn show(&self, place: &Place) -> String {
+        let name = self.by_id(place.var).map_or("", |b| b.name.as_str());
+        let fields = place.part.split('.').map(plain).take_while(|p| p.starts_with(|c: char| c.is_lowercase() || c == '_'));
+        fields.fold(plain(name).to_string(), |all, field| format!("{all}.{field}"))
+    }
+
+    /// `place` must still be here, whole.
+    fn check_here(&self, place: &Place, at: Span) -> Checked {
+        let Some(binding) = self.by_id(place.var) else { return Ok(()) };
+        if let Some(line) = binding.stale.map(|s| s.line) {
+            return Err(format!(
+                "what `{}` looked at was replaced on line {} [span {}]",
+                self.show(place), line, format_span(at)
+            ));
+        }
+        match binding.moved.iter().find(|(gone, _)| overlap(gone, &place.part)) {
+            Some((part, gone)) => {
+                Err(format!(
+                    "`{}` was {} and cannot be used again{} [span {}]",
+                    self.show(&Place { var: place.var, part: part.clone() }), gone.show(), gone.advice(), format_span(at)
+                ))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Like `check_here`, with the name that the program uses for it.
+    fn check_named(&self, expr: &Expression, place: &Place) -> Checked {
+        self.check_here(place, expr.span).map_err(|error| {
+            let ExpressionKind::Identifier(id) = &expr.node else { return error };
+            let looks = self.find(&id.name).is_some_and(|b| b.view.is_some());
+            match error.strip_prefix('`').and_then(|e| e.split_once('`')) {
+                Some((_, rest)) if looks => format!("`{}`{}", plain(&id.name), rest),
+                _ => error,
+            }
+        })
+    }
+
+    fn take(&mut self, place: &Place, at: Span) -> Checked {
+        self.take_as(place, Gone::given(at))
+    }
+
+    fn take_as(&mut self, place: &Place, gone: Gone) -> Checked {
+        let at = gone.at;
+        self.check_here(place, at)?;
+        if place.part.split('.').any(|part| part == ELEMENT) {
+            self.from_array = Some(gone);
+            return Err(format!(
+                "one value cannot leave the array `{}`: take them all with `for` [span {}]",
+                self.show(place), format_span(at)
+            ));
+        }
+        if let Some(i) = self.params.iter().position(|id| *id == place.var) {
+            self.param_takes[i].entry(place.part.clone()).or_insert_with(|| gone.clone());
+        }
+        if let Some(binding) = self.by_id_mut(place.var) {
+            binding.moved.insert(place.part.clone(), gone);
+        }
         Ok(())
     }
 
-    fn check_not_moved(&self, name: &Identifier) -> Result<(), String> {
-        let set = self.stack.iter().rev().find(|set| set.knows(&name.name));
-        match set.and_then(|set| set.bindings.get(&name.name)) {
-            Some(binding) if binding.consumed => Err(format!(
-                "Binding '{}' is used after it was moved [span {}]",
-                name.name,
-                format_span(name.span)
+    /// Scope 0 of a task holds what it captured.
+    fn note(&mut self, place: &Place, owned: bool) {
+        if self.state.scopes[0].iter().any(|b| b.id == place.var) {
+            self.named.push((place.clone(), owned));
+        }
+    }
+
+    // ── expressions ──────────────────────────────────────────────────────────
+
+    /// `take`: whether what is around `expr` keeps the value.
+    fn expr(&mut self, expr: &Expression, take: bool) -> Checked {
+        if let Some(place) = self.place(expr) {
+            self.indexes(expr)?;
+            let owned = self.is_owned(expr);
+            self.note(&place, owned);
+            if !owned {
+                return self.check_here(&place, expr.span);
+            }
+            self.check_named(expr, &place)?;
+            return if take { self.take(&place, expr.span) } else { Ok(()) };
+        }
+        match &expr.node {
+            ExpressionKind::Identifier(_) | ExpressionKind::Placeholder(_) => Ok(()),
+            ExpressionKind::Literal(lit) => match &lit.kind {
+                LiteralKind::Array(items) => self.keep(vec![], items.iter().collect()),
+                _ => Ok(()),
+            },
+            ExpressionKind::Block(block) => self.block(block, take),
+            ExpressionKind::StructInit { fields, .. } => self.keep(vec![], fields.iter().map(|(_, e)| e).collect()),
+            ExpressionKind::MergeExpression { base, fields } => {
+                let first = self.merge_base(base.as_deref(), fields)?;
+                self.keep(first, fields.iter().map(|(_, e)| e).collect())
+            }
+            ExpressionKind::Call { func, args } => self.call(func, &args.iter().collect::<Vec<_>>(), expr.span),
+            ExpressionKind::BinaryOp { op: Operator::Assign, left, right } => self.assign(left, right),
+            ExpressionKind::BinaryOp { op: Operator::And | Operator::Or, left, right } => {
+                self.expr(left, false)?;
+                self.may_not_run(right, "the right side of `&&` or `||`")
+            }
+            ExpressionKind::BinaryOp { op, left, right } => {
+                if *op == Operator::Add {
+                    return self.keep(vec![], vec![left, right]);
+                }
+                self.expr(left, false)?;
+                self.expr(right, false)
+            }
+            ExpressionKind::Cast { expr: inner, target_type } => {
+                self.expr(inner, true)?;
+                if expr.node.chan_constructor_type().is_some() {
+                    return Ok(());
+                }
+                self.check_cast(inner, &target_type.node.name, expr.span)
+            }
+            ExpressionKind::UnaryOp { expr, .. } => self.expr(expr, false),
+            ExpressionKind::TryOperator { expr } => self.expr(expr, true),
+            // The rest of a value nobody named goes away here.
+            ExpressionKind::FieldAccess { base, .. } => self.expr(base, true),
+            ExpressionKind::IndexAccess { base, index } => {
+                self.expr(base, true)?;
+                self.expr(index, false)
+            }
+            ExpressionKind::Pipe { left, right } => match &right.node {
+                ExpressionKind::Call { func, args } => {
+                    let args: Vec<_> = std::iter::once(&**left).chain(args).collect();
+                    self.call(func, &args, expr.span)
+                }
+                _ => self.call(right, &[&**left], expr.span),
+            },
+            ExpressionKind::Match { expr, arms } => self.match_arms(expr, arms, take),
+            ExpressionKind::IfLet { pattern, expr, then, else_branch } => {
+                let from = self.look(expr)?;
+                let then_end = self.branch(|s| {
+                    s.state.scopes.push(vec![]);
+                    s.bind(pattern, false, &from)?;
+                    s.block(then, take)
+                })?;
+                let other = match else_branch {
+                    Some(e) => self.branch(|s| s.expr(e, take))?,
+                    None => self.state.clone(),
+                };
+                self.go_on_after(vec![then_end, other]);
+                Ok(())
+            }
+        }
+    }
+
+    fn check_cast(&self, from: &Expression, to: &str, at: Span) -> Checked {
+        let number = |name: &str| {
+            name.starts_with("Int") || name.starts_with("Float") || matches!(name, "Byte" | "Bool" | "Char")
+        };
+        match self.type_of(from.id) {
+            Some(InferType::Con(from)) if from != to && !(number(from) && number(to)) => Err(format!(
+                "`{}` cannot become `{}`: `as` is for numbers [span {}]",
+                plain(from), plain(to), format_span(at)
             )),
             _ => Ok(()),
         }
     }
 
-    fn analyze_block(&mut self, block: &Block) -> Result<(), String> {
-        self.push();
-        let result = (|| {
-            for stmt in &block.statements {
-                self.analyze_statement(stmt)?;
-            }
-            if let Some(expr) = &block.trailing_expression {
-                self.analyze_expression(expr)?;
-            }
-            Ok(())
-        })();
-        let set = self.pop();
-        self.record_drops(block.block_id, &set); // block.id from Spanned wrapper
-        result
-    }
-
-    fn analyze_block_no_drops(&mut self, block: &Block) -> Result<(), String> {
-        self.push();
-        let result = (|| {
-            for stmt in &block.statements {
-                self.analyze_statement(stmt)?;
-            }
-            if let Some(expr) = &block.trailing_expression {
-                self.analyze_expression(expr)?;
-            }
-            Ok(())
-        })();
-        let _ = self.pop();
-        result
-    }
-
-    fn analyze_statement_no_drops(&mut self, stmt: &Statement) -> Result<(), String> {
-        self.analyze_statement(stmt)
-    }
-
-    fn analyze_statement(&mut self, stmt: &Statement) -> Result<(), String> {
-        match &stmt.node {
-            StatementKind::LetBinding {
-                pattern,
-                initializer,
-                mutable,
-                type_annotation,
-                else_block,
-            } => {
-                // Initializer expressions consume any bindings they reference (move semantics for let-initializers)
-                self.consume_identifiers_in_expression(initializer)?;
-                let shared = type_annotation
-                    .as_ref()
-                    .map(|ty| is_ref_type(ty))
-                    .unwrap_or(false);
-                let ptr = if let Some(ty) = type_annotation.as_ref() {
-                    is_ptr_type(ty)
-                } else {
-                    expr_is_ptr(initializer)
-                };
-                let copy = if type_annotation
-                    .as_ref()
-                    .map_or(false, |ty| is_copy_type(ty))
-                {
-                    true
-                } else if !type_annotation.is_some() {
-                    expr_is_copy(initializer)
-                } else {
-                    false
-                };
-                match pattern.get_identifier() {
-                    Some(name) if *mutable || shared => {
-                        self.insert_binding(name, "let binding", *mutable, shared, ptr, copy)?
-                    }
-                    _ => {
-                        self.insert_pattern_bindings(pattern, "let binding", *mutable, ptr, copy)?
-                    }
+    /// The `i` in a place like `xs[i].f`.
+    fn indexes(&mut self, place: &Expression) -> Checked {
+        match &place.node {
+            ExpressionKind::FieldAccess { base, .. } => self.indexes(base),
+            ExpressionKind::IndexAccess { base, index } => {
+                self.indexes(base)?;
+                // The array is read before its index is computed.
+                let place = self.place(base).filter(|_| self.is_owned(base));
+                let changes = |s: &Self| place.as_ref().and_then(|p| s.by_id(p.var)).map(|b| b.changes);
+                let before = changes(self);
+                self.expr(index, false)?;
+                match &place {
+                    Some(place) if changes(self) != before => Err(format!(
+                        "`{}` cannot be replaced while it is being used here [span {}]",
+                        self.show(place), format_span(base.span)
+                    )),
+                    _ => Ok(()),
                 }
-                // The else block runs when the pattern doesn't match — analyze it in a
-                // fresh scope so it can't see the bindings introduced by the pattern.
-                if let Some(else_blk) = else_block {
-                    self.analyze_block(else_blk)?;
-                }
-                Ok(())
             }
-            StatementKind::Const { name, initializer, .. } => {
-                self.consume_identifiers_in_expression(initializer)?;
-                let (ptr, copy) = (expr_is_ptr(initializer), expr_is_copy(initializer));
-                self.insert_binding(name, "constant", false, false, ptr, copy)
-            }
-            StatementKind::Expression(expr) => self.consume_identifiers_in_expression(expr),
-            StatementKind::Return(Some(expr)) => self.consume_identifiers_in_expression(expr),
-            StatementKind::Return(None) => Ok(()),
-            StatementKind::Break | StatementKind::Continue => Ok(()),
-            StatementKind::If {
-                condition,
-                then_branch,
-                else_branch,
-            } => {
-                self.analyze_expression(condition)?;
-                let base = self.stack.clone();
-                let then_stack = self.run_branch_block(then_branch, base.clone())?;
-                let else_stack = if let Some(eb) = else_branch {
-                    match &eb.node {
-                        ElseBranchKind::Block(block) => {
-                            self.run_branch_block(block, base.clone())?
-                        }
-                        ElseBranchKind::If(stmt) => self.run_branch_stmt(stmt, base.clone())?,
-                    }
-                } else {
-                    base.clone()
-                };
-                self.ensure_branch_consistency(&base, &then_stack, &else_stack, "if")?;
-                self.merge_branch_result(&then_stack);
-                Ok(())
-            }
-            StatementKind::Conc { body } => {
-                // Phase 1: find which outer bindings the conc body captures and consume them.
-                let captures = self.collect_free_identifiers(body);
-                let mut capture_set = LiveSet::new();
-                for name in &captures {
-                    // Isolation Guard (spec §11): `mut` bindings cannot cross the conc boundary.
-                    // The programmer must freeze a mut into an immutable let before moving it in.
-                    let is_mutable = self.stack.iter().any(|s| s.mutables.contains(name));
-                    if is_mutable {
-                        return Err(format!(
-                            "Cannot capture `mut` binding '{}' into a `conc` block; \
-                             re-bind it as an immutable `let` first to freeze it",
-                            name
-                        ));
-                    }
-
-                    let set = self.stack.iter_mut().rev().find(|set| set.knows(name));
-                    if let Some(set) = set {
-                        set.consume(name, "conc capture")?;
-                        match set.bindings.get(name) {
-                            // The task owns it now, under the same rules.
-                            Some(b) => {
-                                let owned = LiveBinding { consumed: false, ..b.clone() };
-                                capture_set.bindings.insert(name.clone(), owned);
-                            }
-                            None => {
-                                capture_set.shared.insert(name.clone());
-                            }
-                        }
-                    }
-                }
-
-                // Phase 2: check the body in isolation with only the captured bindings in scope.
-                let isolated_stack = vec![capture_set];
-                let mut body_analyzer = LiveAnalyzer {
-                    stack: isolated_stack,
-                    errors: Vec::new(),
-                    structured_drops: HashMap::new(),
-                };
-                body_analyzer.analyze_block_no_drops(body)?;
-                Ok(())
-            }
-            StatementKind::Loop { kind, body } => {
-                let base = self.stack.clone();
-                match &kind.node {
-                    LoopKindKind::For {
-                        pattern, iterator, ..
-                    } => {
-                        self.analyze_expression(iterator)?;
-
-                        // Pass 1: validate body with loop var in scope (unchanged)
-                        self.push();
-                        if let PatternKind::Identifier(id) = &pattern.node {
-                            // Skip duplicate-binding errors from clone bookkeeping; insert normally.
-                            let _ = self.insert_binding(id, "for loop", false, false, true, true);
-                        }
-                        self.analyze_block_no_drops(body)?;
-                        self.pop();
-
-                        // Pass 2 (branch-consistency): seed the stack with `x` so the body can resolve it
-                        let mut for_base = base.clone();
-                        let mut for_scope = LiveSet::new();
-                        if let PatternKind::Identifier(id) = &pattern.node {
-                            // ignore duplicate-binding error; this is a fresh scope
-                            let _ = for_scope.insert(id, "for loop", false, false, true, true);
-                        }
-                        for_base.push(for_scope);
-
-                        let mut loop_stack = self.run_branch_block(body, for_base)?;
-
-                        // Strip the for-scope level we added — it isn't part of `base`
-                        loop_stack.pop();
-
-                        self.ensure_loop_body_consistency(&base, &loop_stack, "loop")?;
-                        self.merge_branch_result(&loop_stack);
-                        return Ok(()); // skip the fallthrough pass on lines 281-283
-                    }
-                    LoopKindKind::While { condition, .. } => {
-                        self.analyze_expression(condition)?;
-                    }
-                    _ => {}
-                }
-                let loop_stack = self.run_branch_block(body, base.clone())?;
-                self.ensure_loop_body_consistency(&base, &loop_stack, "loop")?;
-                self.merge_branch_result(&loop_stack);
-                Ok(())
-            }
-            StatementKind::Match { expr, arms } => {
-                self.consume_identifiers_in_expression(expr)?;
-                let base = self.stack.clone();
-                let mut branch_results = Vec::new();
-                for arm in arms {
-                    let stack = self.run_branch_match_arm(arm, base.clone())?;
-                    branch_results.push(stack);
-                }
-                if let Some(first) = branch_results.first() {
-                    for (idx, branch) in branch_results.iter().enumerate().skip(1) {
-                        self.ensure_branch_consistency(
-                            &base,
-                            first,
-                            branch,
-                            &format!("match arm {}", idx),
-                        )?;
-                    }
-                    self.merge_branch_result(first);
-                }
-                Ok(())
-            }
-            // StatementKind::Select { arms } => {
-            //     // select waits on multiple channels; exactly one arm fires.
-            //     // Liveness rule (spec §18): all arms must consume the same set of external
-            //     // live bindings — same as match.
-            //     let base = self.stack.clone();
-            //     let mut branch_results = Vec::new();
-            //     for arm in arms {
-            //         let mut branch = LiveAnalyzer {
-            //             stack: base.clone(),
-            //             errors: Vec::new(),
-            //             structured_drops: HashMap::new(),
-            //         };
-            //         // The channel expression in the recv/send arm is consumed.
-            //         if let Some(chan_expr) = &arm.node.channel {
-            //             branch.consume_identifiers_in_expression(chan_expr)?;
-            //         }
-            //         // The receive binding, if any, is introduced for the arm body.
-            //         branch.push();
-            //         if let Some(binding) = &arm.node.binding {
-            //             // Received value is a fresh linear binding inside the arm.
-            //             let _ = branch.insert_binding(
-            //                 binding,
-            //                 "select arm",
-            //                 false,
-            //                 false,
-            //                 false,
-            //                 false,
-            //             );
-            //         }
-            //         branch.analyze_block_no_drops(&arm.node.body)?;
-            //         branch.pop();
-            //         if !branch.errors.is_empty() {
-            //             return Err(branch.errors.join("; "));
-            //         }
-            //         branch_results.push(branch.stack);
-            //     }
-            //     if let Some(first) = branch_results.first() {
-            //         for (idx, branch) in branch_results.iter().enumerate().skip(1) {
-            //             self.ensure_branch_consistency(
-            //                 &base,
-            //                 first,
-            //                 branch,
-            //                 &format!("select arm {}", idx),
-            //             )?;
-            //         }
-            //         self.merge_branch_result(first);
-            //     }
-            //     Ok(())
-            // }
-            _ => Err("Unsupported statement type".to_string()),
+            _ => Ok(()),
         }
     }
 
-    /// Assignment needs a `let mut` variable on the left.
-    fn check_assignable(&self, op: &Operator, target: &Expression) -> Result<(), String> {
-        if *op != Operator::Assign {
-            return Ok(());
+    /// A method is a function whose first argument is what stands before the dot.
+    fn call(&mut self, func: &Expression, args: &[&Expression], at: Span) -> Checked {
+        let mut all = vec![];
+        let (name, method) = match &func.node {
+            ExpressionKind::FieldAccess { base, field } => {
+                all.push(&**base);
+                let ty = match self.type_of(base.id) {
+                    Some(InferType::Con(name)) | Some(InferType::App(name, _)) => name.as_str(),
+                    _ => "",
+                };
+                (format!("__ty_method__{}__{}", ty, field.name), true)
+            }
+            ExpressionKind::Identifier(id) => (id.name.clone(), false),
+            _ => {
+                self.expr(func, false)?;
+                (String::new(), false)
+            }
+        };
+        all.extend(args);
+        let known = self.takes.get(&name).cloned();
+        let of_runtime = !method && (name.starts_with("__ty_") || name.starts_with("ty_"));
+        let ends = ["__close", "__split", "_buf_into_str"].iter().any(|end| name.ends_with(end));
+        let whole = |how: String| Parts::from([(String::new(), Gone { at, how, inside: None })]);
+        let used = all.into_iter().enumerate().map(|(i, arg)| {
+            let takes = match &known {
+                Some(known) => known.get(i).into_iter().flatten()
+                    .map(|(part, gone)| (part.clone(), gone.through(&name, at))).collect(),
+                None if of_runtime && ends && i == 0 => whole("finished".to_string()),
+                None if of_runtime || (method && i == 0) => Parts::new(),
+                None => whole("given away".to_string()),
+            };
+            (arg, takes)
+        });
+        self.together(vec![], used.collect())
+    }
+
+    /// The values of an array or a struct.
+    fn keep(&mut self, first: Vec<(Place, Span)>, values: Vec<&Expression>) -> Checked {
+        let used = values.into_iter().map(|e| (e, Parts::from([(String::new(), Gone::given(e.span))])));
+        self.together(first, used.collect())
+    }
+
+    /// `{ ...base, field: value }` takes from `base` only what it does not replace.
+    fn merge_base(&mut self, base: Option<&Expression>, fields: &[(Identifier, Expression)]) -> Result<Vec<(Place, Span)>, String> {
+        let mut first = vec![];
+        if let Some(base) = base {
+            let known = match self.type_of(base.id) {
+                Some(InferType::Con(name)) => self.fields.get(name).cloned(),
+                _ => None,
+            };
+            match (self.place(base).filter(|_| self.is_owned(base)), known) {
+                (Some(place), Some(all)) => {
+                    self.indexes(base)?;
+                    let gone = |b: &Binding| b.stale.is_some() || b.moved.keys().any(|gone| within(&place.part, gone));
+                    if self.by_id(place.var).is_some_and(gone) {
+                        return self.check_here(&place, base.span).map(|_| vec![]);
+                    }
+                    let replaced = |field: &String| fields.iter().any(|(name, _)| name.name == *field);
+                    for (field, owned) in all.into_iter().filter(|(field, _)| !replaced(field)) {
+                        let part = Place { var: place.var, part: join_path(&place.part, &field) };
+                        if owned {
+                            first.push((part, base.span));
+                        } else {
+                            self.note(&part, false);
+                        }
+                    }
+                }
+                _ => self.expr(base, true)?,
+            }
         }
+        Ok(first)
+    }
+
+    /// Everything in one call, struct or array is evaluated from left to right. What
+    /// is only named goes away once all of it is evaluated.
+    fn together(&mut self, first: Vec<(Place, Span)>, values: Vec<(&Expression, Parts)>) -> Checked {
+        let mut waiting = vec![];
+        for (place, span) in first {
+            self.wait_for(&mut waiting, place, Parts::from([(String::new(), Gone::given(span))]), span)?;
+        }
+        for (value, takes) in values {
+            self.evaluate(&mut waiting, value, takes)?;
+        }
+        for (place, _, changes, span) in &waiting {
+            self.check_here(place, *span)?;
+            if self.by_id(place.var).map(|b| b.changes) != *changes {
+                return Err(format!(
+                    "`{}` cannot be replaced while it is being used here [span {}]",
+                    self.show(place), format_span(*span)
+                ));
+            }
+        }
+        for (i, (place, _, _, span)) in waiting.iter().enumerate() {
+            for (j, (other, takes, _, _)) in waiting.iter().enumerate() {
+                let gone = |part: &String| other.var == place.var && overlap(&join_path(&other.part, part), &place.part);
+                // `take` has a better message for a value of an array.
+                let element = |part: &String| join_path(&other.part, part).split('.').any(|p| p == ELEMENT);
+                if let Some((_, gone)) = takes.iter().find(|(part, _)| i != j && gone(part) && !element(part)) {
+                    return Err(format!(
+                        "`{}` cannot be used twice here, because it is {} [span {}]",
+                        self.show(place), gone.way(), format_span(*span)
+                    ));
+                }
+            }
+        }
+        for (place, takes, _, span) in waiting {
+            self.check_here(&place, span)?;
+            for (part, gone) in &takes {
+                // One path may take a part, another one all of it.
+                if takes.keys().any(|other| other != part && within(part, other)) {
+                    continue;
+                }
+                self.take_as(&Place { var: place.var, part: join_path(&place.part, part) }, gone.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `Some`, `Ok` and other variants of enums.
+    fn is_variant(&self, func: &Expression) -> bool {
+        matches!(&func.node, ExpressionKind::Identifier(id)
+            if plain(&id.name).starts_with(|c: char| c.is_uppercase()) && !self.takes.contains_key(&id.name))
+    }
+
+    /// The values in a struct, array or variant that is written here wait with the others.
+    fn evaluate(&mut self, waiting: &mut Vec<Waiting>, value: &Expression, takes: Parts) -> Checked {
+        if let Some(place) = self.place(value).filter(|_| self.is_owned(value)) {
+            self.indexes(value)?;
+            self.check_named(value, &place)?;
+            return self.wait_for(waiting, place, takes, value.span);
+        }
+        let held: Vec<&Expression> = match &value.node {
+            ExpressionKind::Literal(Literal { kind: LiteralKind::Array(items), .. }) => items.iter().collect(),
+            ExpressionKind::StructInit { fields, .. } => fields.iter().map(|(_, e)| e).collect(),
+            ExpressionKind::Call { func, args } if self.is_variant(func) => args.iter().collect(),
+            ExpressionKind::MergeExpression { base, fields } => {
+                for (place, span) in self.merge_base(base.as_deref(), fields)? {
+                    self.wait_for(waiting, place, Parts::from([(String::new(), Gone::given(span))]), span)?;
+                }
+                fields.iter().map(|(_, e)| e).collect()
+            }
+            _ => return self.expr(value, true),
+        };
+        held.into_iter().try_for_each(|e| self.evaluate(waiting, e, Parts::from([(String::new(), Gone::given(e.span))])))
+    }
+
+    fn wait_for(&mut self, waiting: &mut Vec<Waiting>, place: Place, takes: Parts, span: Span) -> Checked {
+        self.note(&place, true);
+        self.check_here(&place, span)?;
+        let changes = self.by_id(place.var).map(|b| b.changes);
+        waiting.push((place, takes, changes, span));
+        Ok(())
+    }
+
+    fn assign(&mut self, target: &Expression, value: &Expression) -> Checked {
         let mut root = target;
-        while let ExpressionKind::FieldAccess { base, .. } = &root.node {
-            root = base;
-        }
-        if let ExpressionKind::IndexAccess { base, .. } = &target.node {
+        while let ExpressionKind::FieldAccess { base, .. } | ExpressionKind::IndexAccess { base, .. } = &root.node {
             root = base;
         }
         let ExpressionKind::Identifier(id) = &root.node else {
-            return Err(format!(
-                "Only a `let mut` variable can be assigned to (span {})",
-                format_span(target.span)
-            ));
+            return Err(format!("Only a `let mut` variable can be assigned to [span {}]", format_span(target.span)));
         };
-        // The innermost scope that knows the name decides.
-        let owner = self.stack.iter().rev().find(|set| {
-            set.bindings.contains_key(&id.name)
-                || set.mutables.contains(&id.name)
-                || set.shared.contains(&id.name)
-        });
-        match owner {
-            Some(set) if !set.mutables.contains(&id.name) => Err(format!(
-                "Cannot assign to '{}': it is not declared with `let mut` (span {})",
-                id.name,
-                format_span(target.span)
-            )),
+        if self.find(&id.name).is_some_and(|b| self.params.contains(&b.id)) {
+            return Err(format!(
+                "Cannot assign to '{}': what a function gets does not change, return the changed value [span {}]",
+                id.name, format_span(target.span)
+            ));
+        }
+        if self.in_task && self.state.scopes[0].iter().any(|b| Some(b.id) == self.find(&id.name).map(|b| b.id)) {
+            return Err(format!(
+                "Cannot assign to '{}': the task has its own, send the result on a channel [span {}]",
+                id.name, format_span(target.span)
+            ));
+        }
+        if self.find(&id.name).is_some_and(|b| !b.mutable) {
+            return Err(format!(
+                "Cannot assign to '{}': it is not declared with `let mut` [span {}]",
+                id.name, format_span(target.span)
+            ));
+        }
+        self.indexes(target)?;
+        self.expr(value, true)?;
+        let Some(place) = self.place(target) else { return Ok(()) };
+        if self.walked.iter().any(|w| w.var == place.var && overlap(&w.part, &place.part)) {
+            return Err(format!(
+                "`{}` cannot change while `for` goes through it [span {}]",
+                self.show(&place), format_span(target.span)
+            ));
+        }
+        // Part of something that is gone cannot be filled in again.
+        let whole = |gone: &&String| **gone != place.part && within(&place.part, gone);
+        if let Some(gone) = self.by_id(place.var).and_then(|b| b.moved.keys().find(whole)).cloned() {
+            return self.check_here(&Place { var: place.var, part: gone }, target.span);
+        }
+        if let Some(binding) = self.by_id_mut(place.var) {
+            binding.moved.retain(|gone, _| !within(gone, &place.part));
+            binding.changes += 1;
+        }
+        // `xs += x` leaves the values that were there.
+        let grows = matches!(&value.node, ExpressionKind::BinaryOp { op: Operator::Add, left, .. }
+            if self.place(left).as_ref() == Some(&place));
+        let elements = join_path(&place.part, ELEMENT);
+        // Names that look at the old value are of no use now.
+        for binding in self.state.scopes.iter_mut().flatten() {
+            if grows && binding.view.as_ref().is_some_and(|v| v.var == place.var && within(&v.part, &elements)) {
+                continue;
+            }
+            if binding.view.as_ref().is_some_and(|v| v.var == place.var && overlap(&v.part, &place.part)) {
+                binding.view = None;
+                binding.stale = Some(target.span);
+            }
+        }
+        Ok(())
+    }
+
+    /// `expr` may not run, so it cannot take or replace anything.
+    fn may_not_run(&mut self, expr: &Expression, what: &str) -> Checked {
+        let before = self.state.clone();
+        self.expr(expr, false)?;
+        for old in before.scopes.iter().flatten() {
+            let Some(new) = self.by_id(old.id) else { continue };
+            if new.changes != old.changes && new.owned {
+                return Err(format!("`{}` cannot be replaced in {} [span {}]", plain(&old.name), what, format_span(expr.span)));
+            }
+            if let Some((_, gone)) = new.moved.iter().find(|(part, _)| !old.moved.contains_key(*part)) {
+                return Err(format!(
+                    "`{}` cannot be {} in {}, which may not run [span {}]",
+                    plain(&old.name), gone.way(), what, format_span(gone.at)
+                ));
+            }
+        }
+        let after = std::mem::take(&mut self.state);
+        self.state = before.clone();
+        self.go_on_after(vec![before, after]);
+        Ok(())
+    }
+
+    // ── patterns ─────────────────────────────────────────────────────────────
+
+    /// The names in a pattern look at a variable, and own their part of a new value.
+    fn look(&mut self, expr: &Expression) -> Result<Option<Place>, String> {
+        let place = self.place(expr);
+        self.expr(expr, place.is_none())?;
+        Ok(place)
+    }
+
+    fn bind(&mut self, pattern: &Pattern, mutable: bool, from: &Option<Place>) -> Checked {
+        let part = |name: &str| from.as_ref().map(|p| Place { var: p.var, part: join_path(&p.part, name) });
+        match &pattern.node {
+            PatternKind::Identifier(id) => {
+                let owned = self.type_of(pattern.id).is_some_and(|ty| self.owned_infer(ty));
+                let view = from.clone().filter(|_| owned);
+                // What may be replaced must be its own.
+                if let (true, Some(place)) = (mutable, &view) {
+                    self.take(place, id.span)?;
+                }
+                self.add(&id.name, mutable, owned, view.filter(|_| !mutable));
+                Ok(())
+            }
+            PatternKind::EnumVariant { payload: Some(inner), .. } => {
+                let part = part(PAYLOAD);
+                self.bind(inner, mutable, &part)
+            }
+            PatternKind::Struct { fields, .. } => fields.iter().try_for_each(|(field, inner)| {
+                let part = part(&field.name);
+                self.bind(inner, mutable, &part)
+            }),
+            PatternKind::Or(either, _) => self.bind(either, mutable, from),
+            PatternKind::Guard { pattern, .. } => self.bind(pattern, mutable, from),
             _ => Ok(()),
         }
     }
 
-    fn analyze_expression(&mut self, expr: &Expression) -> Result<(), String> {
-        match &expr.node {
-            ExpressionKind::Identifier(_id) => Ok(()),
-            ExpressionKind::Block(block) => self.analyze_block(block),
-            ExpressionKind::StructInit { fields, .. } => {
-                for (_, expr) in fields {
-                    self.analyze_expression(expr)?;
+    fn match_arms(&mut self, expr: &Expression, arms: &[MatchArm], take: bool) -> Checked {
+        let from = self.look(expr)?;
+        let mut ends = vec![];
+        for arm in arms {
+            ends.push(self.branch(|s| {
+                s.state.scopes.push(vec![]);
+                s.bind(&arm.node.pattern, false, &from)?;
+                if let PatternKind::Guard { guard, .. } = &arm.node.pattern.node {
+                    s.may_not_run(guard, "a guard")?;
                 }
+                if let Some(guard) = &arm.node.guard {
+                    s.may_not_run(guard, "a guard")?;
+                }
+                s.expr(&arm.node.body, take)
+            })?);
+        }
+        self.go_on_after(ends);
+        Ok(())
+    }
+
+    // ── statements ───────────────────────────────────────────────────────────
+
+    fn block(&mut self, block: &Block, take: bool) -> Checked {
+        self.state.scopes.push(vec![]);
+        block.statements.iter().try_for_each(|s| self.statement(s))?;
+        block.trailing_expression.iter().try_for_each(|e| self.expr(e, take))?;
+        let scope = self.state.scopes.pop().unwrap_or_default();
+        // Memory goes with the task: nothing to free here.
+        let live = scope.into_iter().filter(|b| b.moved.is_empty() && !b.mutable);
+        self.drops.insert(block.block_id, live.map(|b| DropInfo { name: b.name, is_heap: false }).collect());
+        Ok(())
+    }
+
+    fn statement(&mut self, stmt: &Statement) -> Checked {
+        match &stmt.node {
+            StatementKind::LetBinding { mutable, pattern, initializer, else_block, .. } => {
+                if let Some(id) = pattern.get_identifier() {
+                    let owned = self.is_owned(initializer)
+                        || self.type_of(pattern.id).is_some_and(|ty| self.owned_infer(ty));
+                    self.expr(initializer, true)?;
+                    self.add(&id.name, *mutable, owned, None);
+                    return Ok(());
+                }
+                let from = self.look(initializer)?;
+                if let Some(block) = else_block {
+                    let other = self.branch(|s| s.block(block, false))?;
+                    self.go_on_after(vec![self.state.clone(), other]);
+                }
+                self.bind(pattern, *mutable, &from)
+            }
+            StatementKind::Const { name, initializer, .. } => {
+                let owned = self.is_owned(initializer);
+                self.expr(initializer, true)?;
+                self.add(&name.name, false, owned, None);
                 Ok(())
             }
-            ExpressionKind::Call { func, args } => {
-                // If the callee is a plain identifier, only consume it as a live binding
-                // if it actually exists in the live set (i.e. it's a closure / callable
-                // stored in a local variable). Top-level function names are never inserted
-                // into the live set, so we skip them silently rather than erroring.
-                if let ExpressionKind::Identifier(id) = &func.node {
-                    let is_live_binding = self.stack.iter().any(|set| {
-                        set.bindings.contains_key(&id.name)
-                            || set.mutables.contains(&id.name)
-                            || set.shared.contains(&id.name)
-                    });
-                    if is_live_binding {
-                        self.consume_identifier(id, "call")?;
+            StatementKind::Expression(expr) => self.expr(expr, self.place(expr).is_none()),
+            StatementKind::Return(value) => {
+                match value.as_ref().and_then(|e| Some((e, self.place(e).filter(|_| self.is_owned(e))?))) {
+                    Some((e, place)) => {
+                        self.indexes(e)?;
+                        self.note(&place, true);
+                        self.check_named(e, &place)?;
+                        self.take_as(&place, Gone { how: RETURNED.to_string(), ..Gone::given(e.span) })?;
                     }
-                    // else: top-level function name — nothing to consume
-                } else {
-                    // Complex callee (e.g. field access, closure expression) — recurse normally.
-                    self.analyze_expression(func)?;
+                    None => value.iter().try_for_each(|e| self.expr(e, true))?,
                 }
-                for arg in args {
-                    self.analyze_expression(arg)?;
-                }
+                self.state.dead = true;
                 Ok(())
             }
-            ExpressionKind::BinaryOp { op, left, right } => {
-                self.check_assignable(op, left)?;
-                self.analyze_expression(left)?;
-                self.analyze_expression(right)?;
+            StatementKind::Break => {
+                self.breaks.push(self.state.clone());
+                self.state.dead = true;
                 Ok(())
             }
-            ExpressionKind::Cast { expr, .. } => self.analyze_expression(expr),
-            ExpressionKind::UnaryOp { expr, .. } => self.analyze_expression(expr),
-            ExpressionKind::FieldAccess { base, .. } => {
-                // Accessing a field or calling a method on a binding is a borrow, not a move.
-                // Only recurse if the base itself is a complex expression that might contain
-                // sub-expressions that need consuming (e.g. a call result).
-                // A bare identifier as receiver must NOT be consumed.
-                match &base.node {
-                    ExpressionKind::Identifier(id) => self.check_not_moved(id),
-                    _ => self.analyze_expression(base),
-                }
-            }
-            ExpressionKind::IndexAccess { base, index } => {
-                self.analyze_expression(base)?;
-                self.analyze_expression(index)?;
+            StatementKind::Continue => {
+                self.continues.push(self.state.clone());
+                self.state.dead = true;
                 Ok(())
             }
-            ExpressionKind::MergeExpression { base, fields } => {
-                if let Some(base_expr) = base {
-                    self.analyze_expression(base_expr)?;
-                }
-                for (_, expr) in fields {
-                    self.analyze_expression(expr)?;
-                }
-                Ok(())
-            }
-            ExpressionKind::Match { expr, arms } => {
-                // Consume the scrutinee — it is moved into the match (spec §10).
-                self.consume_identifiers_in_expression(expr)?;
-                // Each arm runs in its own scope with pattern bindings introduced.
-                let base = self.stack.clone();
-                let mut branch_results = Vec::new();
-                for arm in arms {
-                    let mut branch = LiveAnalyzer {
-                        stack: base.clone(),
-                        errors: Vec::new(),
-                        structured_drops: HashMap::new(),
-                    };
-                    branch.push();
-                    if let Err(err) = branch.insert_pattern_bindings(
-                        &arm.node.pattern,
-                        "match binding",
-                        false,
-                        false,
-                        false,
-                    ) {
-                        return Err(err);
-                    }
-                    if let Some(guard) = &arm.node.guard {
-                        branch.analyze_expression(guard)?;
-                    }
-                    branch.consume_identifiers_in_expression(&arm.node.body)?;
-                    branch.pop();
-                    if !branch.errors.is_empty() {
-                        return Err(branch.errors.join("; "));
-                    }
-                    branch_results.push(branch.stack);
-                }
-                // Enforce branch consistency across all arms (spec §10).
-                if let Some(first) = branch_results.first() {
-                    for (idx, branch) in branch_results.iter().enumerate().skip(1) {
-                        self.ensure_branch_consistency(
-                            &base,
-                            first,
-                            branch,
-                            &format!("match arm {}", idx),
-                        )?;
-                    }
-                    self.merge_branch_result(first);
-                }
-                Ok(())
-            }
-            ExpressionKind::Pipe { left, right } => {
-                self.analyze_expression(left)?;
-                self.analyze_expression(right)?;
-                Ok(())
-            }
-            ExpressionKind::TryOperator { expr } => self.analyze_expression(expr),
-            ExpressionKind::IfLet {
-                pattern,
-                expr,
-                then,
-                else_branch,
-            } => {
-                self.analyze_expression(expr)?;
-                let base = self.stack.clone();
-                let then_stack = self.run_if_let_branch(pattern, then)?;
-                let else_stack = if let Some(else_expr) = else_branch {
-                    self.run_branch_expr(else_expr, base.clone())?
-                } else {
-                    base.clone()
+            StatementKind::Empty | StatementKind::UseDeclaration(_) => Ok(()),
+            StatementKind::If { condition, then_branch, else_branch } => {
+                self.expr(condition, false)?;
+                let then_end = self.branch(|s| s.block(then_branch, false))?;
+                let other = match else_branch.as_ref().map(|e| &e.node) {
+                    Some(ElseBranchKind::Block(b)) => self.branch(|s| s.block(b, false))?,
+                    Some(ElseBranchKind::If(stmt)) => self.branch(|s| s.statement(stmt))?,
+                    None => self.state.clone(),
                 };
-                self.ensure_branch_consistency(&base, &then_stack, &else_stack, "if let")?;
-                self.merge_branch_result(&then_stack);
+                self.go_on_after(vec![then_end, other]);
                 Ok(())
             }
-            ExpressionKind::Literal(_) => Ok(()),
-            ExpressionKind::Placeholder(_) => Ok(()),
+            StatementKind::Match { expr, arms } => self.match_arms(expr, arms, false),
+            StatementKind::Conc { body } => self.conc(body),
+            StatementKind::Loop { kind, body } => self.loop_(kind, body),
         }
     }
 
-    fn consume_identifiers_in_expression(&mut self, expr: &Expression) -> Result<(), String> {
-        match &expr.node {
-            ExpressionKind::Identifier(id) => self.consume_identifier(id, "initializer"),
-            ExpressionKind::Block(block) => self.analyze_block_no_drops(block),
-            ExpressionKind::StructInit { fields, .. } => {
-                for (_, expr) in fields {
-                    self.consume_identifiers_in_expression(expr)?;
-                }
-                Ok(())
+    fn conc(&mut self, body: &Block) -> Checked {
+        let outside = std::mem::replace(&mut self.state, State { scopes: vec![vec![]], dead: false });
+        let find = |name: &str| outside.scopes.iter().rev().flat_map(|s| s.iter().rev()).find(|b| b.name == *name);
+        let mut captured = HashMap::new();
+        for name in free_names(body) {
+            let Some(binding) = find(&name) else { continue };
+            let place = binding.view.clone().unwrap_or(Place { var: binding.id, part: String::new() });
+            captured.insert(self.add(&name, false, binding.owned, None), place);
+        }
+        let outer = (std::mem::take(&mut self.named), std::mem::take(&mut self.breaks), std::mem::take(&mut self.continues), std::mem::take(&mut self.walked));
+        let around = std::mem::replace(&mut self.in_task, true);
+        let checked = self.block(body, false);
+        self.in_task = around;
+        let (named, read): (BTreeSet<_>, BTreeSet<_>) = std::mem::take(&mut self.named).into_iter().partition(|(_, owned)| *owned);
+        let named: BTreeSet<Place> = named.into_iter().map(|(place, _)| place).collect();
+        (self.named, self.breaks, self.continues, self.walked) = outer;
+        self.state = outside;
+        checked?;
+        let outside = |place: &Place| {
+            let from = &captured[&place.var];
+            Place { var: from.var, part: join_path(&from.part, &place.part) }
+        };
+        for (place, _) in &read {
+            self.note(&outside(place), false);
+            self.check_here(&outside(place), body.span)?;
+        }
+        // The task takes the parts it names, not the variables they are in.
+        for place in &named {
+            if named.iter().any(|p| p.var == place.var && p.part != place.part && within(&place.part, &p.part)) {
+                continue;
             }
-            ExpressionKind::Call { func, args } => {
-                if let ExpressionKind::Identifier(id) = &func.node {
-                    if id.name == "__ty_buf_push_str" {
-                        // "{name}" copies the text and leaves the variable alone.
-                        return args.iter().try_for_each(|arg| match &arg.node {
-                            ExpressionKind::Identifier(id) => self.check_not_moved(id),
-                            _ => self.consume_identifiers_in_expression(arg),
-                        });
-                    }
-                    let is_live_binding = self.stack.iter().any(|set| {
-                        set.bindings.contains_key(&id.name)
-                            || set.mutables.contains(&id.name)
-                            || set.shared.contains(&id.name)
-                    });
-                    if is_live_binding {
-                        self.consume_identifier(id, "call")?;
-                    }
-                } else {
-                    self.consume_identifiers_in_expression(func)?;
-                }
-                for arg in args {
-                    self.consume_identifiers_in_expression(arg)?;
-                }
-                Ok(())
-            }
-            ExpressionKind::BinaryOp { op, left, right } => {
-                self.check_assignable(op, left)?;
-                self.consume_identifiers_in_expression(left)?;
-                self.consume_identifiers_in_expression(right)?;
-                Ok(())
-            }
-            ExpressionKind::Cast { expr, .. } => self.consume_identifiers_in_expression(expr),
-            ExpressionKind::UnaryOp { expr, .. } => self.consume_identifiers_in_expression(expr),
-            ExpressionKind::FieldAccess { base, .. } => {
-                // Accessing a field or calling a method on a binding is a borrow, not a move.
-                // Only recurse if the base itself is a complex expression that might contain
-                // sub-expressions that need consuming (e.g. a call result).
-                // A bare identifier as receiver must NOT be consumed.
-                match &base.node {
-                    ExpressionKind::Identifier(id) => self.check_not_moved(id),
-                    _ => self.consume_identifiers_in_expression(base),
-                }
-            }
-            ExpressionKind::IndexAccess { base, index } => {
-                self.consume_identifiers_in_expression(base)?;
-                self.consume_identifiers_in_expression(index)?;
-                Ok(())
-            }
-            ExpressionKind::MergeExpression { base, fields } => {
-                if let Some(base_expr) = base {
-                    self.consume_identifiers_in_expression(base_expr)?;
-                }
-                for (_, expr) in fields {
-                    self.consume_identifiers_in_expression(expr)?;
-                }
-                Ok(())
-            }
-            ExpressionKind::Match { .. } => self.analyze_expression(expr),
-            ExpressionKind::Pipe { left, right } => {
-                self.consume_identifiers_in_expression(left)?;
-                self.consume_identifiers_in_expression(right)?;
-                Ok(())
-            }
-            ExpressionKind::TryOperator { expr } => self.consume_identifiers_in_expression(expr),
-            ExpressionKind::IfLet {
-                pattern,
-                expr,
-                then,
-                else_branch,
-            } => {
-                self.consume_identifiers_in_expression(expr)?;
-                let base = self.stack.clone();
-                let then_stack = self.run_if_let_branch(pattern, then)?;
-                let else_stack = if let Some(else_expr) = else_branch {
-                    self.run_branch_expr(else_expr, base.clone())?
-                } else {
-                    base.clone()
+            let place = outside(place);
+            self.note(&place, true);
+            self.take_as(&place, Gone { how: "given to a task".to_string(), ..Gone::given(body.span) })?;
+        }
+        Ok(())
+    }
+
+    fn loop_(&mut self, kind: &LoopKind, body: &Block) -> Checked {
+        match &kind.node {
+            LoopKindKind::For { pattern, iterator, .. } => {
+                let place = self.place(iterator).filter(|_| self.is_owned(iterator));
+                self.expr(iterator, place.is_none())?;
+                let Some(place) = place else {
+                    return self.rounds(None, Some(pattern), &None, body);
                 };
-                self.ensure_branch_consistency(&base, &then_stack, &else_stack, "if let")?;
-                self.merge_branch_result(&then_stack);
-                Ok(())
+                // The loop takes the array only if its body takes what is in it.
+                let element = Some(Place { var: place.var, part: join_path(&place.part, ELEMENT) });
+                let before = (self.state.clone(), self.breaks.clone(), self.continues.clone(), self.param_takes.clone(), self.named.clone());
+                self.walked.push(place.clone());
+                self.from_array = None;
+                let looked = self.rounds(None, Some(pattern), &element, body);
+                let Err(why) = looked else {
+                    self.walked.pop();
+                    return Ok(());
+                };
+                (self.state, self.breaks, self.continues, self.param_takes, self.named) = before;
+                let taken = match self.from_array.take() {
+                    Some(gone) => self.take_as(&place, gone).and_then(|_| self.rounds(None, Some(pattern), &None, body)),
+                    None => Err(why),
+                };
+                self.walked.pop();
+                taken
             }
-            ExpressionKind::Literal(_) => Ok(()),
-            ExpressionKind::Placeholder(_) => Ok(()),
+            LoopKindKind::While { condition, .. } => self.rounds(Some(condition), None, &None, body),
+            LoopKindKind::Block(_) => self.rounds(None, None, &None, body),
         }
     }
 
-    fn run_branch_block(&self, block: &Block, stack: Vec<LiveSet>) -> Result<Vec<LiveSet>, String> {
-        let mut branch = LiveAnalyzer {
-            stack,
-            errors: Vec::new(),
-            structured_drops: HashMap::new(),
+    fn rounds(&mut self, condition: Option<&Expression>, pattern: Option<&Pattern>, from: &Option<Place>, body: &Block) -> Checked {
+        let always = |c: &Expression| {
+            matches!(&c.node, ExpressionKind::Literal(Literal { kind: LiteralKind::Bool(true), .. }))
         };
-        branch.analyze_block_no_drops(block)?;
-        if branch.errors.is_empty() {
-            Ok(branch.stack)
-        } else {
-            Err(branch.errors.join("; "))
-        }
-    }
-
-    fn run_branch_stmt(
-        &self,
-        stmt: &Statement,
-        stack: Vec<LiveSet>,
-    ) -> Result<Vec<LiveSet>, String> {
-        let mut branch = LiveAnalyzer {
-            stack,
-            errors: Vec::new(),
-            structured_drops: HashMap::new(),
-        };
-        branch.analyze_statement_no_drops(stmt)?;
-        if branch.errors.is_empty() {
-            Ok(branch.stack)
-        } else {
-            Err(branch.errors.join("; "))
-        }
-    }
-
-    fn run_branch_expr(
-        &self,
-        expr: &Expression,
-        stack: Vec<LiveSet>,
-    ) -> Result<Vec<LiveSet>, String> {
-        let mut branch = LiveAnalyzer {
-            stack,
-            errors: Vec::new(),
-            structured_drops: HashMap::new(),
-        };
-        branch.analyze_expression(expr)?;
-        if branch.errors.is_empty() {
-            Ok(branch.stack)
-        } else {
-            Err(branch.errors.join("; "))
-        }
-    }
-
-    fn collect_free_identifiers(&self, block: &Block) -> Vec<String> {
-        let mut free = free_names(block);
-        free.retain(|name| {
-            self.stack.iter().any(|set| {
-                set.bindings.contains_key(name)
-                    || set.mutables.contains(name)
-                    || set.shared.contains(name)
-            })
-        });
-        free
-    }
-
-    fn ensure_branch_consistency(
-        &self,
-        base: &[LiveSet],
-        then_stack: &[LiveSet],
-        else_stack: &[LiveSet],
-        context: &str,
-    ) -> Result<(), String> {
-        if base.len() != then_stack.len() || base.len() != else_stack.len() {
-            return Err(format!("Live-set depth mismatch in {}", context));
-        }
-        for (depth, base_set) in base.iter().enumerate() {
-            for (name, base_binding) in &base_set.bindings {
-                let then_binding = then_stack[depth].bindings.get(name).unwrap_or(base_binding);
-                let else_binding = else_stack[depth].bindings.get(name).unwrap_or(base_binding);
-                if then_binding.consumed != else_binding.consumed {
-                    return Err(format!(
-                        "Binding '{}' consumed inconsistently across branches in {}",
-                        name, context
-                    ));
+        let endless = pattern.is_none() && condition.is_none_or(always);
+        let outer = (std::mem::take(&mut self.breaks), std::mem::take(&mut self.continues));
+        let first = self.state.clone();
+        let mut head = first.clone();
+        loop {
+            self.state = head.clone();
+            let mut round = || -> Result<State, String> {
+                condition.iter().try_for_each(|c| self.expr(c, false))?;
+                let exit = self.state.clone();
+                self.state.scopes.push(vec![]);
+                pattern.iter().try_for_each(|p| self.bind(p, false, from))?;
+                self.block(body, false)?;
+                Ok(exit)
+            };
+            let result = round();
+            let breaks = std::mem::take(&mut self.breaks);
+            let mut again = std::mem::take(&mut self.continues);
+            let exit = match result {
+                Ok(exit) => exit,
+                Err(error) => {
+                    (self.breaks, self.continues) = outer;
+                    // The first round went well: a later one misses what an earlier one took.
+                    let gone = head.scopes.iter().flatten().zip(first.scopes.iter().flatten()).find_map(|(now, then)| {
+                        if !error.starts_with(&format!("`{}", plain(&now.name))) {
+                            return None;
+                        }
+                        let (part, gone) = now.moved.iter().find(|(part, _)| !then.moved.contains_key(*part))?;
+                        Some((part.clone(), gone.clone(), now.id))
+                    });
+                    return Err(match gone {
+                        Some((part, gone, var)) => format!(
+                            "`{}` is {} here each time round the loop, but that can happen only once{} [span {}]",
+                            self.show(&Place { var, part }), gone.way(), gone.advice(), format_span(gone.at)
+                        ),
+                        None => error,
+                    });
                 }
-            }
-        }
-        Ok(())
-    }
-
-    fn ensure_loop_body_consistency(
-        &self,
-        base: &[LiveSet],
-        loop_stack: &[LiveSet],
-        context: &str,
-    ) -> Result<(), String> {
-        if base.len() != loop_stack.len() {
-            return Err(format!("Live-set depth mismatch in {}", context));
-        }
-        for (depth, base_set) in base.iter().enumerate() {
-            for (name, base_binding) in &base_set.bindings {
-                let after = loop_stack[depth].bindings.get(name).unwrap_or(base_binding);
-
-                if !base_binding.consumed && after.consumed {
-                    if base.iter().any(|s| s.shared.contains(name)) {
-                        continue;
-                    }
-                    return Err(format!(
-                        "Binding '{}' cannot be consumed inside a loop body in {}",
-                        name, context
-                    ));
+            };
+            again.push(std::mem::take(&mut self.state));
+            again.insert(0, head.clone());
+            let next = merge(again, head.scopes.len());
+            if same_moves(&next, &head) {
+                (self.breaks, self.continues) = outer;
+                let mut ends = breaks;
+                if !endless {
+                    ends.push(exit);
                 }
-            }
-        }
-        Ok(())
-    }
-
-    fn merge_branch_result(&mut self, merged: &[LiveSet]) {
-        if merged.len() != self.stack.len() {
-            return;
-        }
-        for (depth, set) in merged.iter().enumerate() {
-            for (name, binding) in &set.bindings {
-                if let Some(current) = self.stack[depth].bindings.get_mut(name) {
-                    current.consumed = binding.consumed;
+                if ends.is_empty() {
+                    ends.push(State { dead: true, ..head.clone() });
                 }
+                self.state = merge(ends, head.scopes.len());
+                for (mine, round) in self.state.scopes.iter_mut().flatten().zip(next.scopes.iter().flatten()) {
+                    mine.changes = mine.changes.max(round.changes);
+                }
+                return Ok(());
+            }
+            head = next;
+        }
+    }
+
+    /// Runs `check` from here, and returns to here.
+    fn branch(&mut self, check: impl FnOnce(&mut Self) -> Checked) -> Result<State, String> {
+        let here = self.state.clone();
+        check(self)?;
+        Ok(std::mem::replace(&mut self.state, here))
+    }
+
+    fn go_on_after(&mut self, ends: Vec<State>) {
+        self.state = merge(ends, self.state.scopes.len());
+    }
+}
+
+/// What holds after any of `ends`: what is gone in one is gone. Those the program
+/// never reaches do not count.
+fn merge(mut ends: Vec<State>, depth: usize) -> State {
+    if ends.iter().any(|e| !e.dead) {
+        ends.retain(|e| !e.dead);
+    }
+    let mut ends = ends.into_iter();
+    let mut all = ends.next().unwrap_or_default();
+    all.scopes.truncate(depth);
+    for end in ends {
+        for (mine, theirs) in all.scopes.iter_mut().flatten().zip(end.scopes.iter().take(depth).flatten()) {
+            for (part, gone) in &theirs.moved {
+                mine.moved.entry(part.clone()).or_insert_with(|| gone.clone());
+            }
+            mine.changes = mine.changes.max(theirs.changes);
+            if theirs.stale.is_some() {
+                (mine.stale, mine.view) = (theirs.stale, None);
             }
         }
     }
+    all
+}
 
-    fn record_drops(&mut self, block_id: NodeId, set: &LiveSet) {
-        let mut drops = Vec::new();
-        for (name, _origin, _span) in set.unconsumed() {
-            // We check if this binding was a 'let' or 'mut' that
-            // the codegen would have placed on the slab.
-            let is_heap = set.mutables.contains(&name);
-            drops.push(DropInfo { name, is_heap });
-        }
-        self.structured_drops.insert(block_id, drops);
+fn same_moves(a: &State, b: &State) -> bool {
+    a.scopes.iter().flatten().zip(b.scopes.iter().flatten())
+        .all(|(a, b)| a.moved.keys().eq(b.moved.keys()) && a.stale.is_some() == b.stale.is_some())
+}
+
+fn join_path(base: &str, part: &str) -> String {
+    match (base, part) {
+        (base, "") => base.to_string(),
+        ("", part) => part.to_string(),
+        _ => format!("{base}.{part}"),
     }
+}
 
-    fn run_branch_match_arm(
-        &self,
-        arm: &MatchArm,
-        stack: Vec<LiveSet>,
-    ) -> Result<Vec<LiveSet>, String> {
-        let mut branch = LiveAnalyzer {
-            stack,
-            errors: Vec::new(),
-            structured_drops: HashMap::new(),
-        };
+/// Whether `part` is `whole` or in it.
+fn within(part: &str, whole: &str) -> bool {
+    whole.is_empty() || part == whole || part.strip_prefix(whole).is_some_and(|rest| rest.starts_with('.'))
+}
 
-        branch.push();
-        if let Err(err) =
-            branch.insert_pattern_bindings(
-                &arm.node.pattern,
-                "match binding",
-                false,
-                false,
-                false,
-            )
-        {
-            branch.errors.push(err);
-        }
-        if let Some(guard) = &arm.node.guard {
-            if let Err(err) = branch.analyze_expression(guard) {
-                branch.errors.push(err);
-            }
-        }
-        if let Err(err) = branch.analyze_expression(&arm.node.body) {
-            branch.errors.push(err);
-        }
-        branch.pop();
+fn overlap(a: &str, b: &str) -> bool {
+    within(a, b) || within(b, a)
+}
 
-        if branch.errors.is_empty() {
-            Ok(branch.stack)
-        } else {
-            Err(branch.errors.join("; "))
-        }
-    }
-
-    fn run_if_let_branch(
-        &mut self,
-        pattern: &Pattern,
-        then: &Block,
-    ) -> Result<Vec<LiveSet>, String> {
-        self.push();
-        let result = self
-            .insert_pattern_bindings(pattern, "if let binding", false, false, false)
-            .and_then(|_| self.run_branch_block(then, self.stack.clone()));
-        self.pop();
-        let mut stack = result?;
-        stack.pop();
-        Ok(stack)
-    }
-
-    fn insert_pattern_bindings(
-        &mut self,
-        pattern: &Pattern,
-        origin: &str,
-        mutable: bool,
-        ptr: bool,
-        copy: bool,
-    ) -> Result<(), String> {
-        let mut binders: HashMap<String, Identifier> = HashMap::new();
-        pattern.collect_binders(&mut binders);
-        for id in binders.values() {
-            self.insert_binding(id, origin, mutable, false, ptr, copy)?;
-        }
-        Ok(())
-    }
+/// The name as the program has it, without the namespace.
+fn plain(name: &str) -> &str {
+    name.rsplit("__").next().unwrap_or(name)
 }
 
 fn format_span(span: Span) -> String {
     format!("{}:{} ({}..{})", span.line, span.col, span.start, span.end)
-}
-
-fn is_ref_type(ty: &Type) -> bool {
-    matches!(ty.node.name.as_str(), "Ref" | "ref")
-}
-
-fn is_copy_type(ty: &Type) -> bool {
-    matches!(
-        ty.node.name.as_str(),
-        "Int8"
-            | "Int16"
-            | "Int32"
-            | "Int64"
-            | "Byte"
-            | "Float16"
-            | "Float32"
-            | "Float64"
-            | "Bool"
-            | "Char"
-            | "Unit"
-    )
-}
-
-// Opaque runtime handles that are NOT owned resources: views/fat-pointers only.
-// Socket and Listener are intentionally excluded — they are linear resources
-// whose single-owner semantics are enforced by the liveness checker (spec §16).
-fn is_ptr_type(ty: &Type) -> bool {
-    matches!(
-        ty.node.name.as_str(),
-        "Str" | "Stdout" | "Stdin" | "Network" | "Buf"
-    )
-}
-
-fn expr_is_copy(expr: &Expression) -> bool {
-    match &expr.node {
-        ExpressionKind::Literal(lit) => match &lit.kind {
-            LiteralKind::Int(_, _) => true,
-            LiteralKind::Float(_, _) => true,
-            LiteralKind::Bool(_) => true,
-            LiteralKind::Str(_) => false,
-            LiteralKind::Array(_) => false,
-        },
-        ExpressionKind::Cast { target_type, .. } => is_copy_type(target_type),
-        ExpressionKind::BinaryOp { .. } => true,
-        ExpressionKind::UnaryOp { .. } => true,
-        _ => false,
-    }
-}
-
-fn expr_is_ptr(expr: &Expression) -> bool {
-    match &expr.node {
-        ExpressionKind::StructInit { name, .. } => {
-            // Socket and Listener are linear resources — they must NOT be ptr-exempt.
-            matches!(name.name.as_str(), "Stdout" | "Stdin" | "Network" | "Buf")
-        }
-        ExpressionKind::Call { func, .. } => {
-            if let ExpressionKind::Identifier(id) = &func.node {
-                matches!(
-                    id.name.as_str(),
-                    "ty_stdout_getbuf" | "ty_buf_new" | "ty_stdout_new" | "ty_stdin_new"
-                )
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -1055,559 +1064,81 @@ mod tests {
     use super::*;
     use crate::lexer::Lexer;
     use crate::parser::Parser;
-    use crate::span::Span;
+    use crate::type_inference::TypeChecker;
 
-    fn dummy_span() -> Span {
-        Span::new(0, 0, 0, 0)
+    // Methods are functions by now, see desugar.rs.
+    const HEAD: &str = "namespace main\nstruct File { id: Int32 }\nstruct H { f: File, n: Int32 }\nextern \"C\" { fn __ty_rt__File__close(self: File) }\nfn __ty_method__File__close(self: File) { __ty_rt__File__close(self); }\nfn end(f: File) -> Int32 { f.close(); return 1; }\nfn look(f: File) -> Int32 { return f.id; }\n";
+
+    fn check(params: &str, body: &str) -> (Vec<String>, Vec<String>) {
+        let source = format!("{HEAD}fn t({params}) -> Int32 {{ {body} return 0; }}");
+        let module = Parser::new(Lexer::new(source).tokenize()).parse_module().unwrap();
+        let mut checker = TypeChecker::new();
+        checker.check_module(&module, &HashMap::new()).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        let mut analyzer = LiveAnalyzer::with_types(checker.types());
+        let errors = analyzer.analyze_module(&module).err().unwrap_or_default();
+        (errors, analyzer.drops())
+    }
+
+    fn errors(params: &str, body: &str) -> Vec<String> {
+        check(params, body).0
     }
 
     #[test]
     fn only_let_mut_variables_can_be_assigned() {
-        let errors = |src: &str| {
-            let src = format!("namespace main\n{}", src);
-            let module = Parser::new(Lexer::new(src).tokenize()).parse_module().unwrap();
-            LiveAnalyzer::new().analyze_module(&module).err().unwrap_or_default()
-        };
-        for body in ["xs[0] = 2", "xs += 2", "xs = xs + 2"] {
-            let mutable = format!("fn f() -> Int32 {{ let mut xs = [1]; {body}; return 0; }}");
-            assert!(errors(&mutable).is_empty(), "{mutable}");
-            for rejected in [
-                format!("fn f() -> Int32 {{ let xs = [1]; {body}; return 0; }}"),
-                format!("fn f(xs: [Int32]) -> Int32 {{ {body}; return 0; }}"),
-            ] {
-                assert!(errors(&rejected)[0].contains("let mut"), "{rejected}");
-            }
+        for body in ["xs[0] = 2;", "xs += 2;", "xs = xs + 2;"] {
+            assert_eq!(errors("", &format!("let mut xs = [1]; {body}")), Vec::<String>::new(), "{body}");
+            assert!(errors("", &format!("let xs = [1]; {body}"))[0].contains("let mut"), "{body}");
+            assert!(!errors("xs: [Int32]", body).is_empty(), "a parameter: {body}");
+            assert!(!errors("", &format!("let mut xs = [1]; conc {{ {body} }}")).is_empty(), "a task: {body}");
         }
-        let pattern = |kw: &str| {
-            format!("fn f(o: Option<Int32>) -> Int32 {{ {kw} Some(x) = o else {{ return 1; }}; x = 2; return x; }}")
-        };
-        assert!(errors(&pattern("let mut")).is_empty());
-        assert!(errors(&pattern("let"))[0].contains("let mut"));
     }
 
     #[test]
-    fn a_task_cannot_capture_let_mut_variables_anywhere_in_its_body() {
-        let errors = |body: &str| {
-            let src = format!("namespace main\nfn f(o: Option<Int32>) -> Int32 {{ let mut n = 1; conc {{ {body} }} return 0; }}");
-            let module = Parser::new(Lexer::new(src).tokenize()).parse_module().unwrap();
-            LiveAnalyzer::new().analyze_module(&module).err().unwrap_or_default()
-        };
-        for body in [
-            "let a = [n, 2];",
-            "for x in [n] { g(x); }",
-            "while n < 3 { g(1); }",
-            "if n == 1 { g(1); }",
-            "if true { g(1); } else { g(n); }",
-            "if let Some(v) = h(n) { g(v); }",
-            "let Some(v) = o else { return n; };",
-            "match 1 { 1 => { g(n); } _ => {} }",
-            "g(P { x: n });",
-            "{ let n = 2; g(n); } g(n);",
-        ] {
-            assert!(errors(body).iter().any(|e| e.contains("Cannot capture `mut`")), "{body}");
-        }
-        assert!(errors("let n = 2; g(n);").is_empty(), "its own n");
-    }
-
-    #[test]
-    fn a_value_cannot_be_used_after_it_moved_into_a_task() {
-        let errors = |body: &str| {
-            let src = format!("namespace main\nfn f(l: Listener, c: ref chan<Int32>, n: Int32) -> Int32 {{ {body} return 0; }}");
-            let module = Parser::new(Lexer::new(src).tokenize()).parse_module().unwrap();
-            LiveAnalyzer::new().analyze_module(&module).err().unwrap_or_default()
-        };
-        for body in [
-            "conc { take(l); } conc { take(l); }",
-            "conc { take(l); } l.close();",
-            "conc { take(l); } let port = l.port;",
-            "conc { take(l); } take(l);",
-            "take(l); l.close();",
-            "conc { conc { take(l); } l.close(); }",
-            "conc { take(l); take(l); }",
-            "while n < 3 { conc { take(l); } }",
-        ] {
-            assert!(!errors(body).is_empty(), "{body}");
+    fn values_are_shared_and_owned_things_have_one_owner() {
+        for body in ["let a = n; let b = n;", "conc { let a = n; } let b = n;", "let a = look(f); look(f); end(f);"] {
+            assert_eq!(errors("f: File, n: Int32", body), Vec::<String>::new(), "{body}");
         }
         for body in [
-            "conc { l.accept(); l.close(); }",
-            "l.accept(); conc { take(l); }",
-            "conc { c.send(n); } conc { c.send(n); } c.close();",
-            "while n < 3 { conc { c.send(n); } }",
-            "conc { conc { c.send(n); } c.send(n); }",
+            "let a = f; look(f);",
+            "end(f); look(f);",
+            "conc { look(f); } look(f);",
+            "let h = H { f: f, n: 1 }; look(f);",
+            "let g = [f]; look(f);",
+            "look(f) + { f.close(); 1 }; f.close();",
         ] {
-            assert_eq!(errors(body), Vec::<String>::new(), "{body}");
-        }
-    }
-
-    fn mk_ident(name: &str) -> Identifier {
-        Identifier {
-            name: name.into(),
-            span: dummy_span(),
-        }
-    }
-
-    fn mk_stmt(kind: StatementKind) -> Statement {
-        Spanned::new_dummy(kind, dummy_span())
-    }
-
-    fn mk_expr(kind: ExpressionKind) -> Expression {
-        Spanned::new_dummy(kind, dummy_span())
-    }
-
-    fn mk_type(name: &str) -> Type {
-        Spanned::new_dummy(
-            TypeKind {
-                name: name.into(),
-                generic_args: vec![],
-            },
-            dummy_span(),
-        )
-    }
-
-    fn mk_param(name: &str, ty: &str) -> Parameter {
-        Parameter {
-            name: mk_ident(name),
-            type_annotation: mk_type(ty),
-            span: dummy_span(),
-        }
-    }
-
-    fn mk_decl(kind: DeclarationKind) -> Declaration {
-        Spanned::new_dummy(kind, dummy_span())
-    }
-
-    fn mk_else(kind: ElseBranchKind) -> ElseBranch {
-        Spanned::new_dummy(kind, dummy_span())
-    }
-
-    fn mk_block(statements: Vec<Statement>) -> Block {
-        Block {
-            statements,
-            trailing_expression: None,
-            span: dummy_span(),
-            block_id: NodeId(1),
-        }
-    }
-
-    fn normalize_source(source: &str) -> String {
-        let mut body = source.trim().to_string();
-        if !body.starts_with("namespace main") {
-            body = format!("namespace main\n{}", body);
-        }
-        if !body.contains("fn main") {
-            body.push_str("\nfn main() -> Int32 { return 0; }");
-        }
-        body
-    }
-
-    fn parse(source: &str) -> Module {
-        let tokens = Lexer::new(normalize_source(source)).tokenize();
-        Parser::new(tokens).parse_module().unwrap()
-    }
-
-    fn analyze(source: &str) -> Result<Vec<String>, Vec<String>> {
-        let module = parse(source);
-        let mut analyzer = LiveAnalyzer::new();
-        match analyzer.analyze_module(&module) {
-            Ok(_drop_map) => Ok(analyzer.drops()),
-            Err(err) => Err(err),
+            assert!(!errors("f: File, n: Int32", body).is_empty(), "{body}");
         }
     }
 
     #[test]
-    fn drop_unused_parameter() {
-        let drops =
-            analyze("fn unused(count: Int32) -> Int32 { let zero: Int32 = 0; return zero; }")
-                .unwrap();
-        println!("{:?}", drops);
-        assert!(drops.iter().any(|msg| msg.contains("count")));
+    fn what_a_branch_gives_away_is_gone_unless_it_leaves() {
+        for body in [
+            "if b { end(f); } look(f);",
+            "match 1 { 1 => { end(f); } _ => {} } look(f);",
+            "while b { end(f); }",
+            "while b { if b { end(f); continue; } }",
+            "while b { if b { end(f); break; } } look(f);",
+        ] {
+            assert!(!errors("f: File, b: Bool", body).is_empty(), "{body}");
+        }
+        for body in [
+            "if b { end(f); return 1; } end(f);",
+            "if b { end(f); } else { end(f); }",
+            "while b { end(f); break; }",
+            "while b { if b { end(f); return 1; } } end(f);",
+        ] {
+            assert_eq!(errors("f: File, b: Bool", body), Vec::<String>::new(), "{body}");
+        }
     }
 
     #[test]
-    fn double_consumption_error() {
-        let errors =
-            analyze("fn twice() -> Token { let b = Token{}; let c = b; return b; }").unwrap_err();
-        assert!(errors.iter().any(|msg| msg.contains("already consumed")));
+    fn a_message_names_the_function_and_the_way() {
+        assert!(errors("f: File", "end(f); look(f);")[0].contains("finished by `close` in `end`"));
+        assert!(errors("f: File", "conc { look(f); } look(f);")[0].contains("given to a task"));
     }
 
     #[test]
-    fn drop_records_unconsumed_let() {
-        let drops =
-            analyze("fn leftover() -> Int32 { let temporary: Int32 = 42; return 0; }").unwrap();
-        println!("{:?}", drops);
-        assert!(drops.iter().any(|msg| msg.contains("temporary")));
-    }
-
-    #[test]
-    fn conditional_consumption_mismatch() {
-        let module = Module {
-            name: None,
-            declarations: vec![mk_decl(DeclarationKind::Function {
-                name: mk_ident("cond"),
-                generics: vec![],
-                params: vec![mk_param("flag", "Bool")],
-                return_type: Some(mk_type("Token")),
-                body: mk_block(vec![
-                    mk_stmt(StatementKind::LetBinding {
-                        mutable: false,
-                        pattern: Spanned::new_dummy(
-                            PatternKind::Identifier(mk_ident("value")),
-                            dummy_span(),
-                        ),
-                        type_annotation: Some(mk_type("Token")),
-                        initializer: mk_expr(ExpressionKind::StructInit {
-                            name: mk_ident("Token"),
-                            fields: vec![],
-                        }),
-                        else_block: None,
-                    }),
-                    mk_stmt(StatementKind::If {
-                        condition: mk_expr(ExpressionKind::Identifier(mk_ident("flag"))),
-                        then_branch: mk_block(vec![mk_stmt(StatementKind::Return(Some(mk_expr(
-                            ExpressionKind::Identifier(mk_ident("value")),
-                        ))))]),
-                        else_branch: Some(mk_else(ElseBranchKind::Block(mk_block(vec![mk_stmt(
-                            StatementKind::Return(Some(mk_expr(ExpressionKind::StructInit {
-                                name: mk_ident("Token"),
-                                fields: vec![],
-                            }))),
-                        )])))),
-                    }),
-                ]),
-            })],
-            span: dummy_span(),
-        };
-
-        let mut analyzer = LiveAnalyzer::new();
-        let err = analyzer.analyze_module(&module).unwrap_err();
-        assert!(err
-            .iter()
-            .any(|msg| msg.contains("consumed inconsistently")));
-    }
-
-    #[test]
-    fn loop_consumption_rejected() {
-        let loop_body = mk_block(vec![mk_stmt(StatementKind::Return(Some(mk_expr(
-            ExpressionKind::Identifier(mk_ident("token")),
-        ))))]);
-        let module = Module {
-            name: None,
-            declarations: vec![mk_decl(DeclarationKind::Function {
-                name: mk_ident("looping"),
-                generics: vec![],
-                params: vec![],
-                return_type: Some(mk_type("Token")),
-                body: mk_block(vec![
-                    mk_stmt(StatementKind::LetBinding {
-                        mutable: false,
-                        pattern: Spanned::new_dummy(
-                            PatternKind::Identifier(mk_ident("token")),
-                            dummy_span(),
-                        ),
-                        type_annotation: Some(mk_type("Token")),
-                        initializer: mk_expr(ExpressionKind::StructInit {
-                            name: mk_ident("Token"),
-                            fields: vec![],
-                        }),
-                        else_block: None,
-                    }),
-                    mk_stmt(StatementKind::Loop {
-                        kind: Spanned::new_dummy(
-                            LoopKindKind::Block(loop_body.clone()),
-                            dummy_span(),
-                        ),
-                        body: loop_body,
-                    }),
-                ]),
-            })],
-            span: dummy_span(),
-        };
-
-        let mut analyzer = LiveAnalyzer::new();
-        let err = analyzer.analyze_module(&module).unwrap_err();
-        assert!(err.iter().any(|msg| msg.contains("Binding")));
-    }
-
-    #[test]
-    fn conc_consumes_captured_bindings() {
-        let tok_init = || {
-            mk_expr(ExpressionKind::StructInit {
-                name: mk_ident("Token"),
-                fields: vec![],
-            })
-        };
-        let module = Module {
-            name: None,
-            declarations: vec![mk_decl(DeclarationKind::Function {
-                name: mk_ident("conc"),
-                generics: vec![],
-                params: vec![],
-                return_type: Some(mk_type("Token")),
-                body: mk_block(vec![
-                    mk_stmt(StatementKind::LetBinding {
-                        mutable: false,
-                        pattern: Spanned::new_dummy(
-                            PatternKind::Identifier(mk_ident("value")),
-                            dummy_span(),
-                        ),
-                        type_annotation: Some(mk_type("Token")),
-                        initializer: tok_init(),
-                        else_block: None,
-                    }),
-                    mk_stmt(StatementKind::Conc {
-                        body: mk_block(vec![mk_stmt(StatementKind::Expression(mk_expr(
-                            ExpressionKind::Identifier(mk_ident("value")),
-                        )))]),
-                    }),
-                    mk_stmt(StatementKind::Return(Some(mk_expr(
-                        ExpressionKind::Identifier(mk_ident("value")),
-                    )))),
-                ]),
-            })],
-            span: dummy_span(),
-        };
-
-        let mut analyzer = LiveAnalyzer::new();
-        let err = analyzer.analyze_module(&module).unwrap_err();
-        assert!(err.iter().any(|msg| msg.contains("already consumed")));
-    }
-
-    #[test]
-    fn conc_mut_capture_rejected() {
-        // Isolation Guard: capturing a `let mut` binding into a conc block must be
-        // a compile error (spec §11). The programmer must freeze it into an
-        // immutable `let` first.
-        let module = Module {
-            name: None,
-            declarations: vec![mk_decl(DeclarationKind::Function {
-                name: mk_ident("bad_conc"),
-                generics: vec![],
-                params: vec![],
-                return_type: None,
-                body: mk_block(vec![
-                    mk_stmt(StatementKind::LetBinding {
-                        mutable: true,
-                        pattern: Spanned::new_dummy(
-                            PatternKind::Identifier(mk_ident("data")),
-                            dummy_span(),
-                        ),
-                        type_annotation: Some(mk_type("Token")),
-                        initializer: mk_expr(ExpressionKind::StructInit {
-                            name: mk_ident("Token"),
-                            fields: vec![],
-                        }),
-                        else_block: None,
-                    }),
-                    mk_stmt(StatementKind::Conc {
-                        body: mk_block(vec![mk_stmt(StatementKind::Expression(mk_expr(
-                            ExpressionKind::Identifier(mk_ident("data")),
-                        )))]),
-                    }),
-                ]),
-            })],
-            span: dummy_span(),
-        };
-
-        let mut analyzer = LiveAnalyzer::new();
-        let err = analyzer.analyze_module(&module).unwrap_err();
-        assert!(
-            err.iter()
-                .any(|msg| msg.contains("mut") && msg.contains("conc")),
-            "expected isolation guard error, got: {:?}",
-            err
-        );
-    }
-
-    #[test]
-    fn conc_frozen_mut_accepted() {
-        // Freezing a mut into an immutable let before the conc block is the
-        // spec-correct pattern (spec §11 Isolation Guard workflow).
-        let module = Module {
-            name: None,
-            declarations: vec![mk_decl(DeclarationKind::Function {
-                name: mk_ident("good_conc"),
-                generics: vec![],
-                params: vec![],
-                return_type: None,
-                body: mk_block(vec![
-                    mk_stmt(StatementKind::LetBinding {
-                        mutable: true,
-                        pattern: Spanned::new_dummy(
-                            PatternKind::Identifier(mk_ident("data")),
-                            dummy_span(),
-                        ),
-                        type_annotation: Some(mk_type("Token")),
-                        initializer: mk_expr(ExpressionKind::StructInit {
-                            name: mk_ident("Token"),
-                            fields: vec![],
-                        }),
-                        else_block: None,
-                    }),
-                    // Freeze: re-bind as immutable let.
-                    mk_stmt(StatementKind::LetBinding {
-                        mutable: false,
-                        pattern: Spanned::new_dummy(
-                            PatternKind::Identifier(mk_ident("frozen")),
-                            dummy_span(),
-                        ),
-                        type_annotation: Some(mk_type("Token")),
-                        initializer: mk_expr(ExpressionKind::Identifier(mk_ident("data"))),
-                        else_block: None,
-                    }),
-                    mk_stmt(StatementKind::Conc {
-                        body: mk_block(vec![mk_stmt(StatementKind::Expression(mk_expr(
-                            ExpressionKind::Identifier(mk_ident("frozen")),
-                        )))]),
-                    }),
-                ]),
-            })],
-            span: dummy_span(),
-        };
-
-        let mut analyzer = LiveAnalyzer::new();
-        assert!(
-            analyzer.analyze_module(&module).is_ok(),
-            "frozen-mut pattern should be accepted by the isolation guard"
-        );
-    }
-
-    #[test]
-    fn let_mut_not_tracked() {
-        let lit_int = |n: i64| {
-            mk_expr(ExpressionKind::Literal(Literal {
-                kind: LiteralKind::Int(n, None),
-                span: dummy_span(),
-            }))
-        };
-        let module = Module {
-            name: None,
-            declarations: vec![mk_decl(DeclarationKind::Function {
-                name: mk_ident("mut_ok"),
-                generics: vec![],
-                params: vec![],
-                return_type: Some(mk_type("Int32")),
-                body: mk_block(vec![
-                    mk_stmt(StatementKind::LetBinding {
-                        mutable: true,
-                        pattern: Spanned::new_dummy(
-                            PatternKind::Identifier(mk_ident("counter")),
-                            dummy_span(),
-                        ),
-                        type_annotation: Some(mk_type("Int32")),
-                        initializer: lit_int(1),
-                        else_block: None,
-                    }),
-                    mk_stmt(StatementKind::Expression(mk_expr(
-                        ExpressionKind::Identifier(mk_ident("counter")),
-                    ))),
-                    mk_stmt(StatementKind::Return(Some(mk_expr(
-                        ExpressionKind::Identifier(mk_ident("counter")),
-                    )))),
-                ]),
-            })],
-            span: dummy_span(),
-        };
-
-        let mut analyzer = LiveAnalyzer::new();
-        assert!(analyzer.analyze_module(&module).is_ok());
-    }
-
-    #[test]
-    fn ref_binding_not_consumed() {
-        // ref<Int32> parameter — needs a generic type arg
-        let ref_type = Spanned::new_dummy(
-            TypeKind {
-                name: "Ref".into(),
-                generic_args: vec![mk_type("Int32")],
-            },
-            dummy_span(),
-        );
-        let param = Parameter {
-            name: mk_ident("data"),
-            type_annotation: ref_type,
-            span: dummy_span(),
-        };
-        let module = Module {
-            name: None,
-            declarations: vec![mk_decl(DeclarationKind::Function {
-                name: mk_ident("shared"),
-                generics: vec![],
-                params: vec![param],
-                return_type: Some(mk_type("Int32")),
-                body: mk_block(vec![
-                    mk_stmt(StatementKind::Expression(mk_expr(
-                        ExpressionKind::Identifier(mk_ident("data")),
-                    ))),
-                    mk_stmt(StatementKind::Return(Some(mk_expr(
-                        ExpressionKind::Identifier(mk_ident("data")),
-                    )))),
-                ]),
-            })],
-            span: dummy_span(),
-        };
-
-        let mut analyzer = LiveAnalyzer::new();
-        assert!(analyzer.analyze_module(&module).is_ok());
-    }
-
-    #[test]
-    fn merge_on_ref_is_shared() {
-        let lit_int = |n: i64| {
-            mk_expr(ExpressionKind::Literal(Literal {
-                kind: LiteralKind::Int(n, None),
-                span: dummy_span(),
-            }))
-        };
-        let ref_node_type = Spanned::new_dummy(
-            TypeKind {
-                name: "Ref".into(),
-                generic_args: vec![mk_type("Node")],
-            },
-            dummy_span(),
-        );
-        let module = Module {
-            name: None,
-            declarations: vec![mk_decl(DeclarationKind::Function {
-                name: mk_ident("merge_ref"),
-                generics: vec![],
-                params: vec![],
-                return_type: Some(mk_type("Int32")),
-                body: mk_block(vec![
-                    mk_stmt(StatementKind::LetBinding {
-                        mutable: false,
-                        pattern: Spanned::new_dummy(
-                            PatternKind::Identifier(mk_ident("node")),
-                            dummy_span(),
-                        ),
-                        type_annotation: Some(ref_node_type),
-                        initializer: mk_expr(ExpressionKind::Placeholder("node".into())),
-                        else_block: None,
-                    }),
-                    mk_stmt(StatementKind::LetBinding {
-                        mutable: false,
-                        pattern: Spanned::new_dummy(
-                            PatternKind::Identifier(mk_ident("updated")),
-                            dummy_span(),
-                        ),
-                        type_annotation: None,
-                        initializer: mk_expr(ExpressionKind::MergeExpression {
-                            base: Some(Box::new(mk_expr(ExpressionKind::Identifier(mk_ident(
-                                "node",
-                            ))))),
-                            fields: vec![(
-                                mk_ident("child"),
-                                mk_expr(ExpressionKind::Identifier(mk_ident("node"))),
-                            )],
-                        }),
-                        else_block: None,
-                    }),
-                    mk_stmt(StatementKind::Return(Some(lit_int(0)))),
-                ]),
-            })],
-            span: dummy_span(),
-        };
-
-        let mut analyzer = LiveAnalyzer::new();
-        assert!(analyzer.analyze_module(&module).is_ok());
+    fn what_nobody_uses_is_dropped() {
+        assert!(check("count: Int32", "let spare = 1;").1.iter().any(|m| m.contains("spare")));
     }
 }

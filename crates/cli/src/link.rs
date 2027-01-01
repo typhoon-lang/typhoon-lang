@@ -50,6 +50,13 @@ fn merge_ir_text(ir_file: &str, stdlib_ll: &PathBuf, merged_path: &str) -> std::
         }
     }
 
+    let stdlib_defines = |define_line: &str| {
+        let name = define_line.split_once('@').and_then(|(_, rest)| rest.split('(').next());
+        name.is_some_and(|name| {
+            stdlib_ir_preview.lines().any(|l| l.starts_with("define ") && l.contains(&format!("@{}(", name.trim())))
+        })
+    };
+
     let (user_ir_filtered, user_struct_types, user_concrete_types, user_define_names, user_declare_names) = {
         let lines: Vec<&str> = user_ir.lines().collect();
         let mut struct_types = std::collections::HashSet::new();
@@ -119,7 +126,7 @@ fn merge_ir_text(ir_file: &str, stdlib_ll: &PathBuf, merged_path: &str) -> std::
                 }
             }
             // Drop codegen-emitted define bodies for net method wrappers.
-            if trimmed.starts_with("define ") && is_net_method_wrapper(trimmed) {
+            if trimmed.starts_with("define ") && is_net_method_wrapper(trimmed) && stdlib_defines(trimmed) {
                 // Skip the entire function body by counting braces.
                 let mut depth = 0i32;
                 let mut entered = false;

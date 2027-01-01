@@ -125,7 +125,7 @@ impl<'a> IrBuilder<'a> {
                 let ret_ty = self.current_fn_ret_ty.clone();
                 self.in_scope(|s| {
                     if s.emit_block_stmts(block, &ret_ty) {
-                        return "0".to_string();
+                        return "undef".to_string();
                     }
                     block
                         .trailing_expression
@@ -655,9 +655,9 @@ impl<'a> IrBuilder<'a> {
     // ── Index access ──────────────────────────────────────────────────────────
 
     fn emit_index(&mut self, expr: &Expression, base: &Expression, index: &Expression) -> String {
-        let base_val = self.emit_borrowed(base);
+        let base_val = self.emit_borrowed_before(base, std::slice::from_ref(index));
         let base_ty = self.expr_llvm_type(base);
-        let idx_val = self.emit_expr(index);
+        let idx_val = self.emit_as(index, "i32");
 
         let Some((opt_ty, elem_ty)) = self.option_type_for_index(expr) else {
             return "0".to_string();
@@ -757,13 +757,19 @@ impl<'a> IrBuilder<'a> {
         field: &Identifier,
         args: &[Expression],
     ) -> String {
-        let base_val = self.emit_borrowed(base);
+        let base_val = self.emit_borrowed_before(base, args);
         let base_ty = self.expr_llvm_type(base);
 
         if base_ty == CHAN_TY {
             match field.name.as_str() {
                 "send" => {
-                    self.emit_chan_call("void", "ty_chan_send", base, &base_val, args);
+                    let status = self.emit_chan_call("ty_chan_send", base, &base_val, args);
+                    let taken = self.tmp();
+                    self.emit(format!("  {} = icmp eq i32 {}, 1", taken, status));
+                    return taken;
+                }
+                "close" => {
+                    self.emit(format!("  call void @ty_chan_close({} {})", CHAN_TY, base_val));
                     return "0".to_string();
                 }
                 "try_send" => return self.emit_chan_try_send(base, &base_val, args),
@@ -788,7 +794,7 @@ impl<'a> IrBuilder<'a> {
             }
         }
 
-        if let Some(method_sym) = self.reg.method_symbol_for_call(&base_ty, &field.name) {
+        if let Some(method_sym) = self.method_symbol(base, &base_ty, &field.name) {
             return self.emit_user_method_call(call_expr, &method_sym, &base_val, &base_ty, args);
         }
 
@@ -857,7 +863,6 @@ impl<'a> IrBuilder<'a> {
     /// into task memory. Returns the status, if there is one.
     fn emit_chan_call(
         &mut self,
-        ret: &str,
         send: &str,
         chan: &Expression,
         chan_val: &str,
@@ -873,13 +878,9 @@ impl<'a> IrBuilder<'a> {
         let task = self.emit_task_load();
         let args = format!("i8* {}, {} {}, i8* {}", task, CHAN_TY, chan_val, raw);
         let call = match self.copy_fn(&val_ty) {
-            Some(copy) => format!("call {} @{}_copy({}, {})", ret, send, args, copy_arg(Some(&copy))),
-            None => format!("call {} @{}({})", ret, send, args),
+            Some(copy) => format!("call i32 @{}_copy({}, {})", send, args, copy_arg(Some(&copy))),
+            None => format!("call i32 @{}({})", send, args),
         };
-        if ret == "void" {
-            self.emit(format!("  {}", call));
-            return String::new();
-        }
         let status = self.tmp();
         self.emit(format!("  {} = {}", status, call));
         status
@@ -887,7 +888,7 @@ impl<'a> IrBuilder<'a> {
 
     /// `Some` if the channel took the value, `None` if it is full or closed.
     fn emit_chan_try_send(&mut self, chan: &Expression, chan_val: &str, args: &[Expression]) -> String {
-        let status = self.emit_chan_call("i32", "ty_chan_try_send", chan, chan_val, args);
+        let status = self.emit_chan_call("ty_chan_try_send", chan, chan_val, args);
         let option = InferType::App(
             self.enum_name_for_variant("Some"),
             vec![InferType::Con("Unit".to_string())],

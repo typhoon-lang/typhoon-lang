@@ -17,7 +17,6 @@ feature: generic function, two types => rejected: Rule { title: "generic functio
 feature: generic struct => rejected: TypeMismatch { expected: App("main__Box", [Con("Int32")]), actual: Con("main__Box")
 feature: global const => rejected: Unresolved identifier 'LIMIT'
 feature: interface => 19: Expected identifier, got BitwiseAnd
-feature: nested merge => rejected: Binding 'q' is used after it was moved
 feature: newtype => rejected: UnknownIdentifier { name: "main__Id", span: Some(Span { start: 760, end: 762, line: 21, col: 12 }) }
 feature: select => 21: Expected expression, got Select
 feature: shadowing by merge => rejected: Duplicate declaration of 'p'
@@ -85,7 +84,7 @@ match | pattern struct { or } => 21: Expected '=>' in match arm: Expected MatchA
 match | pattern struct { or, no match } => 21: Expected '=>' in match arm: Expected MatchArm, got LBrace
 match | pattern struct { other number } => 21: Expected '=>' in match arm: Expected MatchArm, got LBrace
 match | pattern struct { parentheses } => 21: Expected '=>' in match arm: Expected MatchArm, got LBrace
-place: generic argument => rejected: Rule { title: "generic function", message: "generic functions do not work yet: write `h0` for one type", span: Span { start: 716, end: 717, line: 19,
+place: generic argument => rejected: Rule { title: "generic function", message: "generic functions do not work yet: write `h0` for one type", span: Span { start: 716, end: 717, line: 19, 
 type: Option<Tuple<Int32, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
 type: Option<Tuple<P, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
 type: Option<Tuple<Str, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin

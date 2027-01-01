@@ -164,6 +164,7 @@ typedef struct SlabArena {
     FreeNode*     free_lists[NUM_SIZE_CLASSES];
     uint64_t      generation;
     size_t        page_size;
+    Buf*          out; /* what this task is printing */
 } SlabArena;
 
 /* ── forward declarations ─────────────────────────────────────────────────────
@@ -197,6 +198,7 @@ static SlabArena* arena_init(BumpPage* pg, size_t page_size) {
     arena->oversized = NULL;
     arena->generation = (uint64_t)atomic_fetch_add_explicit(&last_generation, 1, memory_order_relaxed) + 1;
     arena->page_size = page_size;
+    arena->out = NULL;
     for (int i = 0; i < NUM_SIZE_CLASSES; i++)
         arena->free_lists[i] = NULL;
     return arena;
@@ -470,11 +472,7 @@ Buf* ty_buf_new(SlabArena* arena) {
  * ty_buf_new_sized — like ty_buf_new, but pre-allocates `cap` bytes
  * instead of the fixed 64-byte default and growing from there.
  *
- * Added for socket read-into-chan: reading a chunk_size chunk via
- * ty_buf_new + repeated pushes means doubling through 64→128→...→4096+
- * (several reallocs + copies) for a single read. This lets the caller
- * size the buffer once and read the syscall result directly into
- * b->data — one allocation, one copy (kernel into buffer), nothing else.
+ * For who knows the size: one allocation instead of doubling up to it.
  * Caller is responsible for setting b->len (and the trailing '\0', at
  * b->data[b->len]) after filling b->data directly.
  *
@@ -503,7 +501,7 @@ Buf* ty_buf_new_sized(SlabArena* arena, int64_t cap) {
  * worker threads concurrently. malloc/free are thread-safe on every
  * platform this runtime targets, at the cost of losing the arena's bump
  * allocation speed — an acceptable trade specifically for data crossing
- * a coroutine boundary (e.g. ReadSocket.into_chan's chan<Buf>), which
+ * a coroutine boundary, which
  * doesn't benefit from arena locality anyway since the two ends don't
  * share an arena.
  */
@@ -550,7 +548,8 @@ char ty_buf_byte(SlabArena* arena, Buf* b, int64_t idx) {
 /*
  * ty_buf_into_str — wraps the Buf's data in a TyStr fat pointer instead
  * of handing back a bare char*. Data pointer transfers as before (no
- * copy); the Buf header slot is recycled. Class 1 (16 bytes) for the
+ * copy); the Buf stays behind empty until the task ends, because a struct
+ * that holds it can still be copied for `conc`. Class 1 (16 bytes) for the
  * TyStr wrapper itself, matching codegen's own literal-Str allocation
  * (see emit_string in codegen.rs) so both sides agree on layout AND
  * allocation size class.
@@ -570,15 +569,28 @@ TyStr* ty_buf_into_str(SlabArena* arena, Buf* b) {
         if (!s) return NULL;
         s->ptr = b->data; /* ownership of the data buffer transfers to s */
         s->len = (int32_t)b->len;
-        free(b); /* just the header — data lives on via s->ptr */
+        slab_arena_on_free(arena, free, b);
+        b->data = NULL;
+        b->len = b->cap = 0;
         return s;
     }
 
     TyStr* s = (TyStr*)slab_alloc(arena, 1);
     s->ptr = b->data;
     s->len = (int32_t)b->len;
-    arena_free_slot(arena, b, sizeof(Buf));
+    b->data = NULL;
+    b->len = b->cap = 0;
     return s;
+}
+
+extern void ty_out_write(void* buf);
+
+Buf* slab_arena_out(SlabArena* arena) {
+    if (!arena->out) {
+        arena->out = ty_buf_new(arena);
+        slab_arena_on_free(arena, ty_out_write, arena->out);
+    }
+    return arena->out;
 }
 
 /* See ty_mem.h — only ever call this on a TyStr that came from

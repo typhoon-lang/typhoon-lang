@@ -151,7 +151,7 @@ fn compile(file: &Path) -> Result<(), String> {
             .map_err(|e| e.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; "))?;
         let mut checker = TypeChecker::new();
         checker.check_module(&module, &imports).map_err(|e| format!("{e:?}"))?;
-        let mut live = LiveAnalyzer::new();
+        let mut live = LiveAnalyzer::with_types(checker.types());
         let drops = live.analyze_module(&module).map_err(|e| e.join("; "))?;
         Codegen::lower_module(&module, checker.types(), &checker.specializations, drops, &names, &checker.registry.enum_variants).to_llvm_ir();
         Ok(())

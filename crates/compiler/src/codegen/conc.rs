@@ -6,21 +6,20 @@
 use crate::ast::*;
 use crate::codegen::copy::copy_arg;
 use crate::codegen::typeregistry::IrFunction;
-use crate::codegen::ir_builder::IrBuilder;
 use crate::codegen::get_size_class;
+use crate::codegen::ir_builder::IrBuilder;
 
 impl<'a> IrBuilder<'a> {
     // ── Conc (concurrent block) emission ──────────────────────────────────────
 
     pub fn emit_conc(&mut self, body: &Block) {
         let captured_names = self.collect_captured_vars(body);
-        let captured: Vec<(String, String, String, bool)> = captured_names
+        let captured: Vec<(String, String, String)> = captured_names
             .iter()
             .filter_map(|name| {
                 if let Some(slot) = self.locals.get(name) {
                     let ty = self.locals_type.get(name).cloned().unwrap_or("i32".into());
-                    let is_mutable = self.mutable_vars.contains(name);
-                    Some((name.clone(), slot.clone(), ty, is_mutable))
+                    Some((name.clone(), slot.clone(), ty))
                 } else {
                     self.emit(format!(
                         "  ; BUG: capture '{}' not found in locals — missing let binding?",
@@ -102,23 +101,13 @@ impl<'a> IrBuilder<'a> {
         &mut self,
         body: &Block,
         tramp_name: &str,
-        captured: &[(String, String, String, bool)],
+        captured: &[(String, String, String)],
     ) -> (IrFunction, Option<(String, i64, Option<String>)>) {
         let closure_ty = format!("%closure.{}", tramp_name);
-        let closure_field_tys: Vec<String> = captured
-            .iter()
-            .map(|(_, _, ty, is_mut)| {
-                if *is_mut && !ty.ends_with('*') {
-                    format!("{}*", ty)
-                } else {
-                    ty.clone()
-                }
-            })
-            .collect();
+        let closure_field_tys: Vec<String> = captured.iter().map(|(_, _, ty)| ty.clone()).collect();
         let (closure_size, _) = self
             .reg
             .fields_size_align(closure_field_tys.iter().map(String::as_str));
-        let class_id = get_size_class(closure_size);
 
         self.reg.type_decls.push(format!(
             "{} = type {{ {} }}",
@@ -131,8 +120,8 @@ impl<'a> IrBuilder<'a> {
         let task_slot = self.emit_task_load();
         let raw_ptr = self.tmp();
         self.emit(format!(
-            "  {} = call i8* @slab_alloc(i8* {}, i32 {})",
-            raw_ptr, task_slot, class_id
+            "  {} = call i8* @slab_alloc_sized(i8* {}, i64 {})",
+            raw_ptr, task_slot, closure_size
         ));
         // Bitcast the raw heap pointer to the typed closure struct pointer
         let closure_slot = self.tmp();
@@ -141,23 +130,15 @@ impl<'a> IrBuilder<'a> {
             closure_slot, raw_ptr, closure_ty
         ));
 
-        for (idx, (_, slot, ty, is_mut)) in captured.iter().enumerate() {
+        for (idx, (_, slot, ty)) in captured.iter().enumerate() {
             let gep = self.tmp();
             self.emit(format!(
                 "  {} = getelementptr inbounds {}, {}* {}, i32 0, i32 {}",
                 gep, closure_ty, closure_ty, closure_slot, idx
             ));
-            if *is_mut && !ty.ends_with('*') {
-                self.emit(format!("  store {}* {}, {}** {}", ty, slot, ty, gep));
-            } else if !ty.ends_with('*') {
-                let loaded = self.tmp();
-                self.emit(format!("  {} = load {}, {}* {}", loaded, ty, ty, slot));
-                self.emit(format!("  store {} {}, {}* {}", ty, loaded, ty, gep));
-            } else {
-                let loaded = self.tmp();
-                self.emit(format!("  {} = load {}, {}* {}", loaded, ty, ty, slot));
-                self.emit(format!("  store {} {}, {}* {}", ty, loaded, ty, gep));
-            }
+            let loaded = self.tmp();
+            self.emit(format!("  {} = load {}, {}* {}", loaded, ty, ty, slot));
+            self.emit(format!("  store {} {}, {}* {}", ty, loaded, ty, gep));
         }
 
         let parts = closure_field_tys
@@ -188,12 +169,7 @@ impl<'a> IrBuilder<'a> {
             cl, arg_i8, closure_ty
         ));
 
-        for (idx, (name, _, ty, is_mut)) in captured.iter().enumerate() {
-            let field_ty = if *is_mut && !ty.ends_with('*') {
-                format!("{}*", ty)
-            } else {
-                ty.clone()
-            };
+        for (idx, (name, _, ty)) in captured.iter().enumerate() {
             let gep = self.tmp();
             self.emit(format!(
                 "  {} = getelementptr inbounds {}, {}* {}, i32 0, i32 {}",
@@ -202,34 +178,17 @@ impl<'a> IrBuilder<'a> {
             let loaded = self.tmp();
             self.emit(format!(
                 "  {} = load {}, {}* {}",
-                loaded, field_ty, field_ty, gep
+                loaded, ty, ty, gep
             ));
-            if *is_mut && !ty.ends_with('*') {
-                self.locals.insert(name.clone(), loaded.clone());
-                self.locals_type.insert(name.clone(), ty.clone());
-            } else {
-                let slot = self.tmp();
-                self.emit_alloca(&slot, ty);
-                self.emit(format!("  store {} {}, {}* {}", ty, loaded, ty, slot));
-                self.locals.insert(name.clone(), slot);
-                self.locals_type.insert(name.clone(), ty.clone());
-            }
+            let slot = self.tmp();
+            self.emit_alloca(&slot, ty);
+            self.emit(format!("  store {} {}, {}* {}", ty, loaded, ty, slot));
+            self.locals.insert(name.clone(), slot);
+            self.locals_type.insert(name.clone(), ty.clone());
         }
 
         self.emit_block_stmts(body, "void");
-        // Free the heap-allocated closure after the body completes.
-        let task_in_tramp = self.emit_task_load();
-        let arg_for_free = if let Some(slot) = self.locals.get("%arg").cloned() {
-            let t = self.tmp();
-            self.emit(format!("  {} = load i8*, i8** {}", t, slot));
-            t
-        } else {
-            "%arg".to_string()
-        };
-        self.emit(format!(
-            "  call void @slab_free(i8* {}, i8* {}, i32 {})",
-            task_in_tramp, arg_for_free, class_id
-        ));
+        // The closure goes with the task's memory.
         self.emit("  ret void".to_string());
         let saved_tmp = self.next_tmp;
         let ir = IrFunction {

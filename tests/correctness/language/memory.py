@@ -113,13 +113,13 @@ STAYS = {
     'array that grows while it is read': ('let mut xs = [long(0), long(1)]; let mut n = 0; for x in xs { if !ends(x, n) { return 1; } let mut j = 0; while j < 300 { xs += long(j); j += 1; } xs = [""]; n += 1; } return n - 2;',),
 }
 
-# A system allows a program about 250 open files and connections, or some thousands.
+# A program may have 256 open files on a Mac, and 8,192 on Windows, where opening one is slow.
 TCP = ' let net = Network {}; let Ok(l) = net.listen("127.0.0.1:%d") else { return 90; }; '
 ECHO = 'fn hear(s: Socket) -> Str { let Ok(b) = s.read(99) else { return ""; }; return b.toStr(); } fn say(s: Socket, t: Str) -> Bool { let Ok(n) = s.write(t) else { return false; }; return true; } '
 CLOSES = {
-    'files in a loop': ('let mut i = 0; while i < 20000 { @F i += 1; } return 0;',),
-    'files replaced': ('@F let mut keep = f; let mut i = 0; while i < 20000 { @F keep = f; i += 1; } let Ok(n) = keep.write("x") else { return 1; }; return 0;',),
-    'files in recursion': ('go(20000); return 0;', 'fn go(n: Int32) { if n == 0 { return; } let Ok(f) = open("@P", 4) else { ty_fail(); return; }; go(n - 1); } fn ty_fail() { let c = chan<Int32>(); c.recv(); }'),
+    'files in a loop': ('let mut i = 0; while i < 9000 { @F i += 1; } return 0;',),
+    'files replaced': ('@F let mut keep = f; let mut i = 0; while i < 9000 { @F keep = f; i += 1; } let Ok(n) = keep.write("x") else { return 1; }; return 0;',),
+    'files in recursion': ('go(9000); return 0;', 'fn go(n: Int32) { if n == 0 { return; } let Ok(f) = open("@P", 4) else { ty_fail(); return; }; go(n - 1); } fn ty_fail() { let c = chan<Int32>(); c.recv(); }'),
     'files in many tasks': ('let done = chan<Int32>(); let mut i = 0; while i < 5000 { conc { let Ok(f) = open("@P", 4) else { return; }; done.send(1); } let Some(n) = done.recv() else { return 1; }; i += n; } return 0;', ' '),
     'connections that a task forgets': (TCP % 27421 + 'conc { while true { let Ok(s) = l.accept() else { return; }; conc { hear(s); } } } let mut i = 0; while i < 1000 { let Ok(c) = net.dial("127.0.0.1:27421") else { return 1; }; say(c, "x"); if hear(c) != "" { return 2; } i += 1; } return 0;', ECHO),
     'halves that a task forgets': (TCP % 27422 + 'conc { while true { let Ok(s) = l.accept() else { return; }; let h = s.split(); conc { h.read.read(9); } conc { h.write.write("y"); } } } let mut i = 0; while i < 300 { let Ok(c) = net.dial("127.0.0.1:27422") else { return 1; }; say(c, "x"); if hear(c) != "y" { return 2; } if hear(c) != "" { return 3; } i += 1; } return 0;', ECHO),

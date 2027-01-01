@@ -4,6 +4,7 @@
  * shortcut: no IPv6 literals ("[::1]:80") in addresses, parse them when somebody asks. */
 
 #include "ty_net.h"
+#include "ty_io.h"
 #include "scheduler.h"
 #include "platform.h"
 #include "ty_io_backend.h"
@@ -240,25 +241,9 @@ void __ty_rt__Socket__write(void* task, TySocket* self, char* buf, int32_t len, 
     io_done(sent, out);
 }
 
-/* `Err(0)` means that the other side closed. Only what arrived takes memory in
- * the task, not `max`, and a task that waits holds no more than MAX_READ. */
-#define MAX_READ (1 << 20)
 void __ty_rt__Socket__read_buf(void* task, TySocket* self, int64_t max, TyResult_Buf_i32* out) {
-    out->tag = 1;
-    out->value = NULL;
-    out->err = -3;
-    int32_t room = max < 1 ? 1 : max > MAX_READ ? MAX_READ : (int32_t)max;
-    char* bytes = (char*)malloc((size_t)room);
-    if (!bytes) return;
-    TyResult_i32_i32 got;
-    __ty_rt__Socket__read(task, self, bytes, room, &got);
-    if (got.tag || got.value == 0) {
-        out->err = got.err;
-    } else {
-        out->tag = 0;
-        out->value = ty_buf_from((SlabArena*)task, bytes, got.value);
-    }
-    free(bytes);
+    TyIoOp op = { .type = TY_IO_OP_READ, .fd = self->sock };
+    ty_io_read_buf(task, op, max, out);
 }
 
 void __ty_rt__ReadSocket__read_buf(void* task, TyReadSocket* self, int64_t max, TyResult_Buf_i32* out) {

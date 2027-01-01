@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "atomic.h"
 #include "platform.h"
+#include "ty_io.h"
 #include "ty_mem.h"
 
 #ifdef __cplusplus
@@ -44,12 +45,6 @@ typedef struct TyResult_Socket_i32 {
 	TySocket* value;
 	int32_t err;
 } TyResult_Socket_i32;
-
-typedef struct TyResult_Buf_i32 {
-	int32_t tag;
-	struct Buf* value;
-	int32_t err; /* 0 when the other side closed */
-} TyResult_Buf_i32;
 
 typedef struct TyResult_i32_i32 {
 	int32_t tag;

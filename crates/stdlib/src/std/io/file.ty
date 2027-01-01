@@ -44,6 +44,11 @@ fn open(path: Str, mode: Int32) -> Result<File, Int32> {
 }
 
 impl File {
+  // Gives what comes next, at most `max` bytes. `Err(0)` at the end of the file.
+  fn read(self: File, max: Int64) -> Result<Buf, Int32> {
+    return __ty_rt__File__read_buf(self, max);
+  }
+
   fn write(self: File, buf: Str) -> Result<Int32, Int32> {
     return __ty_rt__File__write(self, buf);
   }
@@ -64,30 +69,12 @@ impl File {
   fn close(self: File) {
     __ty_rt__File__close(self);
   }
-
-  /*
-   * read is NOT included here - see the note below extern "C". The C
-   * signature (__ty_rt__File__read(self, buf: char*, cap: int32) -> ...)
-   * wants a pre-allocated raw buffer to fill in place. Every buffer-like
-   * type Typhoon actually exposes (Buf, via buf.ty) only supports
-   * sequential append (push_byte/push_str) - there's no "reserve N
-   * bytes and hand me a fillable region" operation, and no raw
-   * pointer/MutBuf type shows up anywhere in io.ty, buf.ty, or net.ty to
-   * model one on. Bridging this needs either a new Buf-reserving C
-   * entry point or a different Typhoon-side shape entirely, and I'd
-   * rather flag that as an open design question than invent an ABI
-   * nobody's confirmed.
-   */
 }
 
 extern "C" {
   fn __ty_rt__fs__open(path: Str, mode: Int32) -> Result<File, Int32>
   fn __ty_rt__File__write(self: File, buf: Str) -> Result<Int32, Int32>
+  fn __ty_rt__File__read_buf(self: File, max: Int64) -> Result<Buf, Int32>
   fn __ty_rt__File__seek(self: File, offset: Int64, whence: Int32) -> Result<Int64, Int32>
   fn __ty_rt__File__close(self: File)
-  // __ty_rt__File__read intentionally not declared here - see the note
-  // in `impl File` above. Its real C signature is:
-  //   void __ty_rt__File__read(void* task, TyFile* self, char* buf,
-  //       int32_t cap, TyResult_i64_i32* out)
-  // which has no corresponding Typhoon-level buffer type to bind to yet.
 }

@@ -1,10 +1,12 @@
 namespace main
 
+use std::buf::Buf;
 use std::io::File;
 use std::io::open;
 use std::result::Ok;
+use std::result::Err;
 
-// Writes a file in two parts and asks for its size. Exits with the number of the first
+// Writes a file in two parts, asks for its size and reads it back. Exits with the number of the first
 // failing check, 0 on success.
 
 fn main() -> Int32 {
@@ -15,6 +17,15 @@ fn main() -> Int32 {
   if b != 6 { return 5; }
   let Ok(size) = file.seek(0, 2) else { return 6; };
   if size != 11 { return 7; }
+  let Ok(start) = file.seek(0, 0) else { return 9; };
+  let Ok(first) = file.read(5) else { return 10; };
+  if first.toStr() != "hello" { return 11; }
+  let Ok(rest) = file.read(100) else { return 12; };
+  if rest.toStr() != ", file" { return 13; }
+  match file.read(100) {
+    Ok(more) => { return 14; }
+    Err(code) => { if code != 0 { return 15; } }
+  }
   file.close()
   let Ok(gone) = open("no/such/file", 0) else { return 0; };
   gone.close()

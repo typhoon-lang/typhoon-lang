@@ -107,6 +107,30 @@ void __ty_rt__File__read(void* task, TyFile* self, char* buf, int32_t cap, TyRes
     file_run(self, TY_IO_OP_READ, buf, cap, out);
 }
 
+/* Only what arrived takes memory in the task, not `max`, and a task that waits holds
+ * no more than MAX_READ. */
+#define MAX_READ (1 << 20)
+void ty_io_read_buf(void* task, TyIoOp op, int64_t max, TyResult_Buf_i32* out) {
+    out->tag = 1;
+    out->value = NULL;
+    out->err = -3;
+    op.len = max < 1 ? 1 : max > MAX_READ ? MAX_READ : (size_t)max;
+    op.buf = malloc(op.len);
+    if (!op.buf) return;
+    int64_t n = ty_io_run(&op);
+    if (n > 0) {
+        out->tag = 0;
+        out->value = ty_buf_from((SlabArena*)task, (const char*)op.buf, n);
+    }
+    out->err = n < 0 ? (int32_t)-n : 0;
+    free(op.buf);
+}
+
+void __ty_rt__File__read_buf(void* task, TyFile* self, int64_t max, TyResult_Buf_i32* out) {
+    TyIoOp op = { .type = TY_IO_OP_READ, .fd = self->fd, .file = self };
+    ty_io_read_buf(task, op, max, out);
+}
+
 void __ty_rt__File__write(void* task, TyFile* self, TyStr* content, TyResult_i32* out) {
     (void)task;
     file_run(self, TY_IO_OP_WRITE, content->ptr, content->len, out);

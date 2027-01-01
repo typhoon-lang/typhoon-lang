@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "ty_io_backend.h"
 #include "ty_mem.h"
 
 #ifdef __cplusplus
@@ -51,10 +52,16 @@ typedef enum {
 typedef struct { int32_t tag; TyFile* ok; int32_t err; } TyResult_File_i32;
 typedef struct { int32_t tag; int32_t ok; int32_t err; } TyResult_i32;
 typedef struct { int32_t tag; int64_t value; int32_t err; } TyResult_i64_i32;
+typedef struct { int32_t tag; struct Buf* value; int32_t err; } TyResult_Buf_i32;
+
+/* Reads at most `max` bytes with `op`, a READ of a file or socket. Err(0) at the end:
+ * of the file, or because the other side closed. */
+void ty_io_read_buf(void* task, TyIoOp op, int64_t max, TyResult_Buf_i32* out);
 
 void __ty_rt__fs__open(void* task, TyStr* path, TyMode mode, TyResult_File_i32* out);
 void __ty_rt__File__close(void* task, TyFile* self);
 void __ty_rt__File__read(void* task, TyFile* self, char* buf, int32_t cap, TyResult_i32* out);
+void __ty_rt__File__read_buf(void* task, TyFile* self, int64_t max, TyResult_Buf_i32* out);
 void __ty_rt__File__write(void* task, TyFile* self, TyStr* content, TyResult_i32* out);
 void __ty_rt__File__seek(void* task, TyFile* self, int64_t offset, int32_t whence, TyResult_i64_i32* out);
 

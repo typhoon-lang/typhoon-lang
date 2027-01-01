@@ -1398,7 +1398,7 @@ enum SeekPos {
 fn fs::open(path: Str, mode: Mode) -> Result<File, IoError>
 
 impl File {
-  fn read(self, buf: Buf) -> (File, Buf, Result<Int32, IoError>)
+  fn read(self, max: Int64) -> Result<Buf, Int32>
   fn write(self, buf: Buf) -> (File, Buf, Result<Int32, IoError>)
   fn read_vectored(self, bufs: [Buf]) -> (File, [Buf], Result<Int32, IoError>)
   fn write_vectored(self, bufs: [Buf]) -> (File, [Buf], Result<Int32, IoError>)
@@ -1406,6 +1406,8 @@ impl File {
   fn close(self) -> ()
 }
 ```
+
+`read` gives what comes next, at most `max` bytes and never more than 1 MB at once, and `Err(0)` at the end of the file.
 
 **`Network` / `Listener` / `Socket`**
 ```typhoon

@@ -15,6 +15,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -55,8 +56,13 @@ def build(job: tuple[str, str], out: Path) -> None:
 
 def run_once(exe: str) -> float:
     start = time.perf_counter()
-    code = subprocess.run([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode
+    proc = subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Not wait(timeout=60): that only looks every 50 ms whether the program has ended.
+    limit = threading.Timer(60, proc.kill)
+    limit.start()
+    code = proc.wait()
     took = time.perf_counter() - start
+    limit.cancel()
     if code:
         sys.exit(f"{exe} gave a wrong answer (exit {code})")
     return took

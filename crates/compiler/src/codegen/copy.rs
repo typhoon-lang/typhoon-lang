@@ -53,7 +53,7 @@ impl<'a> IrBuilder<'a> {
             "entry:".to_string(),
             format!("  %v = bitcast i8* %slot to {}*", ty),
         ];
-        for (i, part_ty, tag) in parts {
+        for (i, (field, part_ty, tag)) in parts.into_iter().enumerate() {
             let Some(copy) = self.copy_fn(&part_ty) else {
                 continue;
             };
@@ -67,7 +67,7 @@ impl<'a> IrBuilder<'a> {
                 body.push(format!("copy{i}:"));
             }
             body.push(format!(
-                "  %f{i} = getelementptr inbounds {ty}, {ty}* %v, i32 0, i32 {i}"
+                "  %f{i} = getelementptr inbounds {ty}, {ty}* %v, i32 0, i32 {field}"
             ));
             body.push(format!("  %p{i} = bitcast {part_ty}* %f{i} to i8*"));
             body.push(format!("  call void @{copy}(i8* %task, i8* %p{i})"));

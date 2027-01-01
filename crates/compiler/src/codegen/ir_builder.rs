@@ -4,7 +4,7 @@
 //! and low-level line emission.
 
 use crate::ast::*;
-use crate::codegen::typeregistry::CHAN_TY;
+use crate::codegen::typeregistry::{held, CHAN_TY};
 use crate::codegen::{IrFunction, IrModule, TypeRegistry, is_main, build_fn_annotations, annotation_ns_for_symbol, link_symbol_name};
 use crate::free_names::free_names;
 use crate::liveness::Ownership;
@@ -512,7 +512,7 @@ impl<'a> IrBuilder<'a> {
     pub fn array_elem_type_from_infertype(&mut self, ty: &InferType) -> Option<String> {
         if let InferType::App(name, args) = ty {
             if name == "Array" && args.len() == 1 {
-                return Some(self.lower_infer_type(&args[0]));
+                return Some(held(self.lower_infer_type(&args[0])));
             }
         }
         None
@@ -557,6 +557,9 @@ impl<'a> IrBuilder<'a> {
     pub fn emit_widen(&mut self, val: &str, actual_ty: &str, expected_ty: &str) -> String {
         if actual_ty == expected_ty {
             return val.to_string();
+        }
+        if actual_ty == "void" {
+            return "0".to_string(); // nobody reads it: see `held`
         }
         if expected_ty.ends_with('*') && matches!(actual_ty, "i1" | "i8" | "i16" | "i32" | "i64") {
             if val == "0" {
@@ -685,7 +688,7 @@ impl<'a> IrBuilder<'a> {
                 let body_ir = b.emit_function(name, params, &ret_ty, body);
                 let mut param_list: Vec<(String, String)> = params
                     .iter()
-                    .map(|p| (format!("p.{}", p.name.name), b.lower_type(&p.type_annotation)))
+                    .map(|p| (format!("p.{}", p.name.name), held(b.lower_type(&p.type_annotation))))
                     .collect();
                 param_list.insert(0, ("task".to_string(), "i8*".to_string()));
                 let annotations = build_fn_annotations(
@@ -720,7 +723,7 @@ impl<'a> IrBuilder<'a> {
                     .unwrap_or_else(|| "void".to_string());
                 let body_ir = b.emit_function(name, params, &ret_ty, body);
                 let mut param_list: Vec<(String, String)> = params.iter()
-                    .map(|p| (format!("p.{}", p.name.name), b.lower_type(&p.type_annotation,)))
+                    .map(|p| (format!("p.{}", p.name.name), held(b.lower_type(&p.type_annotation))))
                     .collect();
                 param_list.insert(0, ("task".to_string(), "i8*".to_string()));
                 let annotations = build_fn_annotations(
@@ -775,7 +778,7 @@ impl<'a> IrBuilder<'a> {
 
         // User params (main normally has none, but handle them anyway).
         for param in params {
-            let ty = self.lower_type(&param.type_annotation);
+            let ty = held(self.lower_type(&param.type_annotation));
             let slot = self.tmp();
             self.emit_alloca(&slot, &ty);
             if let Some(factory) = self.reg.default_factories.get(&ty).cloned() {

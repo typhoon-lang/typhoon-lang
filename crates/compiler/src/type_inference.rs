@@ -1,5 +1,7 @@
 use crate::ast::*;
+use crate::expand::symbol;
 use crate::flow::{block_diverges, expr_diverges};
+use crate::free_names::free_names_in;
 use crate::span::Span;
 use std::collections::{HashMap, HashSet};
 
@@ -32,18 +34,47 @@ fn rule<T>(title: &'static str, span: Span, message: String) -> Result<T, TypeEr
     Err(TypeError::Rule { title, message, span })
 }
 
-/// The name as written in the source: `P` for `main__P`.
-fn plain_name(name: &str) -> &str {
+/// The name as written in the source: `P` for `main__P`, also for one of the versions
+/// of something generic, see `symbol`.
+pub fn plain_name(name: &str) -> &str {
+    let name = name.split_once('$').map_or(name, |(name, _)| name);
     match name.rsplit_once("__") {
         Some((namespace, plain)) if !namespace.is_empty() && !plain.is_empty() => plain,
         _ => name,
     }
 }
 
+/// A type as written in the source, from its name: `(Int32, [Str])`.
+pub fn shown(name: &str) -> String {
+    fn next<'n>(words: &mut std::iter::Peekable<impl Iterator<Item = &'n str>>) -> String {
+        let head = plain_name(words.next().unwrap_or_default());
+        let count = words.peek().and_then(|word| word.parse::<usize>().ok());
+        let Some(count) = count else { return head.to_string() };
+        words.next();
+        show_type(head, (0..count).map(|_| next(words)).collect())
+    }
+    next(&mut name.split('$').peekable())
+}
+
+fn show_type(name: &str, mut args: Vec<String>) -> String {
+    match name {
+        "Array" => format!("[{}]", args.join(", ")),
+        "Tuple" => format!("({})", args.join(", ")),
+        "Fn" => {
+            let ret = args.pop().unwrap_or_default();
+            format!("({}) -> {ret}", args.join(", "))
+        }
+        "Ref" if args.len() == 1 && args[0].starts_with("chan<") => args.remove(0),
+        "Ref" => format!("ref {}", args.join(", ")),
+        "Chan" => format!("chan<{}>", args.join(", ")),
+        _ => format!("{}<{}>", plain_name(name), args.join(", ")),
+    }
+}
+
 /// A struct or enum cannot hold itself, except in an array.
 fn check_types_end(module: &Module) -> Result<(), TypeError> {
     fn names<'t>(ty: &'t Type, all: &mut Vec<&'t str>) {
-        if !matches!(ty.node.name.as_str(), "Array" | "Ref" | "ref" | "Chan" | "chan") {
+        if !matches!(ty.node.name.as_str(), "Array" | "Ref" | "ref" | "Chan" | "chan" | "Fn") {
             all.push(&ty.node.name);
             ty.node.generic_args.iter().for_each(|arg| names(arg, all));
         }
@@ -128,10 +159,55 @@ impl Scheme {
     }
 }
 
+/// How `?` leaves the function.
+#[derive(Debug, Clone)]
+pub struct Try {
+    /// On `None`, and not on `Err`.
+    pub option: bool,
+    /// What turns the error into the one that the function returns.
+    pub convert: Option<(String, Vec<InferType>)>,
+    /// The interface and the type of the error, if the function returns any error of that interface.
+    pub interface: Option<(String, InferType)>,
+}
+
+/// What the checker found out about the function it checked last, besides the types.
+/// expand.rs rewrites the function with it.
+#[derive(Debug, Default)]
+pub struct Facts {
+    /// By the name of a function, or by a call of a method: the function that is meant, and
+    /// its type arguments.
+    pub functions: HashMap<NodeId, (String, Vec<InferType>)>,
+    /// Calls of a value: `f(x)` where `f` is a variable.
+    pub value_calls: HashSet<NodeId>,
+    /// Names of functions that are used as a value.
+    pub function_values: HashSet<NodeId>,
+    /// The variables from outside that a closure uses.
+    pub captures: HashMap<NodeId, Vec<(String, InferType)>>,
+    /// Values that go where any value of an interface can be: the interface, and their own type.
+    pub into_interface: HashMap<NodeId, (String, InferType)>,
+    pub tries: HashMap<NodeId, Try>,
+}
+
+/// The first part of a type: `Array` of `[Int32]`.
+pub fn head(ty: &InferType) -> Option<&str> {
+    match ty {
+        InferType::Con(name) | InferType::App(name, _) => Some(name),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Registry {
     pub struct_fields: HashMap<String, HashMap<String, InferType>>,
-    pub newtype_alias: HashMap<String, InferType>,
+    /// The type parameters of structs and functions that have some, in order.
+    pub struct_vars: HashMap<String, Vec<TypeVarId>>,
+    pub generic_fns: HashMap<String, Vec<TypeVarId>>,
+    /// How many type parameters each type of the program has.
+    arity: HashMap<String, usize>,
+    /// The type parameters of each interface.
+    pub interfaces: HashMap<String, usize>,
+    /// Interface, type, and type parameters of each `impl`.
+    impls: Vec<(Type, Type, Vec<GenericParam>)>,
     pub enum_variants: HashMap<String, (String, Vec<TypeVarId>, Option<InferType>)>,
     pub extern_fns: HashSet<String>,
 }
@@ -354,17 +430,12 @@ impl InferType {
         let ty = solver.apply(self);
         match &ty {
             InferType::Var(_) => "<unknown>".to_string(),
-            InferType::Con(name) => plain_name(name).to_string(),
+            InferType::Con(name) => shown(name),
             InferType::App(name, args) => {
-                let names: Vec<String> = args.iter().map(|a| a.display(solver)).collect();
-                if name == "Array" {
-                    return format!("[{}]", names.join(", "));
-                }
-                format!("{}<{}>", plain_name(name), names.join(", "))
+                show_type(name, args.iter().map(|a| a.display(solver)).collect())
             }
             InferType::Fn(params, ret) => {
-                let p: Vec<String> = params.iter().map(|p| p.display(solver)).collect();
-                format!("fn({}) -> {}", p.join(", "), ret.display(solver))
+                show_type("Fn", params.iter().chain([&**ret]).map(|t| t.display(solver)).collect())
             }
         }
     }
@@ -379,6 +450,7 @@ pub struct TypeChecker {
     pub specializations: HashMap<(String, Vec<InferType>), String>,
     pub current_return: Option<InferType>,
     in_loop: bool,
+    pub facts: Facts,
 }
 
 impl TypeChecker {
@@ -391,6 +463,7 @@ impl TypeChecker {
             specializations: HashMap::new(),
             current_return: None,
             in_loop: false,
+            facts: Facts::default(),
         }
     }
 
@@ -438,7 +511,110 @@ impl TypeChecker {
     /// Checks that `expr` can be used where a value of type `expected` belongs.
     fn check(&mut self, expr: &Expression, expected: &InferType) -> Result<(), TypeError> {
         let actual = self.infer(expr, Some(expected))?;
-        self.fits(&actual, expected, expr.span)
+        self.fits_at(expr, &actual, expected)
+    }
+
+    /// Like `fits` for the value of `expr`, which may also go where its interface is wanted.
+    fn fits_at(&mut self, expr: &Expression, actual: &InferType, expected: &InferType) -> Result<(), TypeError> {
+        let (actual, expected) = (self.solver.apply(actual), self.solver.apply(expected));
+        let Some(interface) = self.interface_of(&expected) else { return self.fits(&actual, &expected, expr.span) };
+        if actual == expected || matches!(actual, InferType::Var(_)) {
+            return self.fits(&actual, &expected, expr.span);
+        }
+        if !self.implements(&actual, &interface, &[], 0) {
+            return self.lacks_interface(&actual, &interface, expr.span);
+        }
+        self.facts.into_interface.insert(expr.id, (interface, actual));
+        Ok(())
+    }
+
+    fn lacks_interface(&self, ty: &InferType, interface: &str, span: Span) -> Result<(), TypeError> {
+        let (ty, interface) = (ty.display(&self.solver), plain_name(interface));
+        rule(
+            "interface not implemented",
+            span,
+            format!("`{ty}` is not a `{interface}`: write `impl {interface} for {ty} {{ ... }}`"),
+        )
+    }
+
+    fn interface_of(&self, ty: &InferType) -> Option<String> {
+        match ty {
+            InferType::Con(name) if self.registry.interfaces.contains_key(name) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// Runs `attempt`, and forgets what it found out about types unless it succeeds.
+    fn attempt<T, E>(&mut self, attempt: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E> {
+        let before = self.solver.subst.clone();
+        let result = attempt(self);
+        if result.is_err() {
+            self.solver.subst = before;
+        }
+        result
+    }
+
+    /// Whether `ty` has the interface, with these type arguments.
+    pub fn implements(&mut self, ty: &InferType, interface: &str, args: &[InferType], depth: usize) -> bool {
+        let ty = self.solver.apply(ty);
+        if depth > 20 || ty == InferType::Con(interface.to_string()) {
+            return depth <= 20;
+        }
+        let impls: Vec<_> = self.registry.impls.iter()
+            .filter(|(of, own, _)| of.node.name == interface && Some(own.node.name.as_str()) == head(&ty))
+            .cloned()
+            .collect();
+        impls.into_iter().any(|(of, own, generics)| {
+            self.attempt(|s| {
+                let (vars, _) = s.type_params(&generics);
+                let own = s.lower_type(&own, &vars)?;
+                s.solver.unify(&own, &ty, None)?;
+                for (of, wanted) in of.node.generic_args.iter().zip(args) {
+                    let of = s.lower_type(of, &vars)?;
+                    s.solver.unify(&of, wanted, None)?;
+                }
+                match s.missing_bound(&generics, &vars, depth + 1)? {
+                    Some(_) => rule("", Span::default(), String::new()),
+                    None => Ok(()),
+                }
+            })
+            .is_ok()
+        })
+    }
+
+    /// The first type parameter, by name, with a type that lacks an interface it needs.
+    pub fn missing_bound(
+        &mut self,
+        generics: &[GenericParam],
+        vars: &HashMap<String, TypeVarId>,
+        depth: usize,
+    ) -> Result<Option<(String, String)>, TypeError> {
+        for generic in generics {
+            let name = &generic.node.name.name;
+            let ty = self.solver.apply(&InferType::Var(vars[name]));
+            for bound in &generic.node.bounds {
+                let bound = &bound.node.type_name;
+                if !self.registry.interfaces.contains_key(&bound.node.name) {
+                    return rule("not an interface", bound.span, format!("`{}` is not an interface", plain_name(&bound.node.name)));
+                }
+                let args = bound.node.generic_args.iter().map(|arg| self.lower_type(arg, vars)).collect::<Result<Vec<_>, _>>()?;
+                if !self.implements(&ty, &bound.node.name, &args, depth) {
+                    return Ok(Some((name.clone(), plain_name(&bound.node.name).to_string())));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// New type variables for the parameters, by name and in order.
+    fn type_params(&mut self, generics: &[GenericParam]) -> (HashMap<String, TypeVarId>, Vec<TypeVarId>) {
+        let mut ordered = vec![];
+        for _ in generics {
+            let InferType::Var(id) = self.solver.fresh_var() else { unreachable!() };
+            ordered.push(id);
+        }
+        let names = generics.iter().map(|g| g.node.name.name.clone());
+        (names.zip(ordered.iter().copied()).collect(), ordered)
     }
 
     /// Like unify, but a number may also go to a wider type of its family.
@@ -491,7 +667,7 @@ impl TypeChecker {
             }
             result = Some(match (result, expected.map(|t| self.solver.apply(t))) {
                 (_, Some(place)) if !matches!(place, InferType::Var(_)) => {
-                    self.fits(&ty, &place, arm.node.body.span)?;
+                    self.fits_at(&arm.node.body, &ty, &place)?;
                     place
                 }
                 (Some(so_far), _) => self.join(&so_far, &ty, arm.node.body.span)?,
@@ -524,64 +700,151 @@ impl TypeChecker {
         }
     }
 
-    /// A value of type `ty` that no pattern matches, written as a pattern. A
-    /// variant holds at most one value, so looking at one level at a time is exact.
+    /// A value of type `ty` that no pattern matches, written as a pattern.
     fn not_covered(&self, patterns: &[&Pattern], ty: &InferType) -> Option<String> {
-        let mut flat = Vec::new();
-        let mut rest = patterns.to_vec();
-        while let Some(pattern) = rest.pop() {
-            match &pattern.node {
-                PatternKind::Wildcard | PatternKind::Identifier(_) => return None,
-                PatternKind::Or(a, b) => rest.extend([&**a, &**b]),
-                other => flat.push(other),
+        let rows = patterns.iter().map(|p| vec![*p]).collect();
+        self.missing(rows, &[self.solver.apply(ty)]).map(|mut missing| missing.remove(0))
+    }
+
+    /// Values of these types, one for each column, that no row matches. Looks at the kinds
+    /// of values in the first column one after another: "Warnings for pattern matching"
+    /// (Maranget, 2007).
+    fn missing(&self, rows: Vec<Vec<&Pattern>>, types: &[InferType]) -> Option<Vec<String>> {
+        let Some((ty, other_types)) = types.split_first() else {
+            return rows.is_empty().then(Vec::new);
+        };
+        // `a | b` is two rows, and a name matches everything.
+        let mut flat: Vec<(Option<&PatternKind>, Vec<&Pattern>)> = vec![];
+        for row in rows {
+            let (first, rest) = row.split_first().expect("as many as there are types");
+            let mut either = vec![*first];
+            while let Some(pattern) = either.pop() {
+                match &pattern.node {
+                    PatternKind::Or(a, b) => either.extend([&**b, &**a]),
+                    PatternKind::Wildcard | PatternKind::Identifier(_) | PatternKind::Rest(_) => flat.push((None, rest.to_vec())),
+                    PatternKind::Guard { .. } => {}
+                    other => flat.push((Some(other), rest.to_vec())),
+                }
             }
         }
-        let ty = self.solver.apply(ty);
-        if ty == InferType::Con("Bool".into()) {
-            return [true, false]
-                .into_iter()
-                .find(|value| {
-                    !flat.iter().any(|p| {
-                        matches!(p, PatternKind::Literal(Literal { kind: LiteralKind::Bool(b), .. }) if b == value)
-                    })
-                })
-                .map(|value| value.to_string());
-        }
-        let (InferType::Con(enum_name) | InferType::App(enum_name, _)) = &ty else {
-            return Some("_".into());
+        let any = Spanned::new_dummy(PatternKind::Wildcard, Span::default());
+        // What is missing if the first value is of one kind, which holds values of types `held`.
+        // `parts` tells what a pattern of that kind says about them.
+        let of_kind = |held: &[InferType], parts: &dyn Fn(&PatternKind) -> Option<Vec<Option<Pattern>>>| {
+            let owned: Vec<(Vec<Option<Pattern>>, &Vec<&Pattern>)> = flat.iter()
+                .filter_map(|(first, rest)| Some((first.map_or_else(|| Some(vec![None; held.len()]), |p| parts(p))?, rest)))
+                .collect();
+            let rows = owned.iter().map(|(held, rest)| {
+                held.iter().map(|p| p.as_ref().unwrap_or(&any)).chain(rest.iter().copied()).collect()
+            });
+            let types: Vec<_> = held.iter().chain(other_types).map(|ty| self.solver.apply(ty)).collect();
+            let mut missing = self.missing(rows.collect(), &types)?;
+            let rest = missing.split_off(held.len());
+            Some((missing, rest))
         };
+        let joined = |first: String, rest: Vec<String>| std::iter::once(first).chain(rest).collect::<Vec<_>>();
+
+        if flat.iter().all(|(first, _)| first.is_none()) {
+            return of_kind(&[], &|_| None).map(|(_, rest)| joined("_".into(), rest));
+        }
+        if *ty == InferType::Con("Bool".into()) {
+            return [true, false].into_iter().find_map(|value| {
+                let same = |p: &PatternKind| {
+                    matches!(p, PatternKind::Literal(Literal { kind: LiteralKind::Bool(b), .. }) if *b == value).then(Vec::new)
+                };
+                of_kind(&[], &same).map(|(_, rest)| joined(value.to_string(), rest))
+            });
+        }
+        if let Some(elem) = self.array_elem_type(ty) {
+            let split = |p: &PatternKind| match p {
+                PatternKind::Array(items) => {
+                    let rest = items.iter().position(|p| matches!(p.node, PatternKind::Rest(_)));
+                    Some((items.clone(), rest))
+                }
+                _ => None,
+            };
+            // Arrays longer than every pattern are all alike.
+            let longest = flat.iter().filter_map(|(first, _)| split((*first)?)).map(|(items, _)| items.len()).max();
+            return (0..=longest.unwrap_or(0) + 1).find_map(|len| {
+                let parts = |p: &PatternKind| {
+                    let (mut items, rest) = split(p)?;
+                    match rest {
+                        Some(at) if items.len() <= len + 1 => {
+                            items.splice(at..=at, std::iter::repeat_n(any.clone(), len + 1 - items.len()));
+                        }
+                        _ if items.len() == len => {}
+                        _ => return None,
+                    }
+                    Some(items.into_iter().map(Some).collect())
+                };
+                let (held, rest) = of_kind(&vec![elem.clone(); len], &parts)?;
+                Some(joined(format!("[{}]", held.join(", ")), rest))
+            });
+        }
+        if let Some(fields) = self.fields_of(ty) {
+            let types: Vec<_> = fields.iter().map(|(_, ty)| ty.clone()).collect();
+            let parts = |p: &PatternKind| match p {
+                PatternKind::Struct { fields: given, .. } => Some(
+                    fields.iter().map(|(name, _)| given.iter().find(|(f, _)| f.name == *name).map(|(_, p)| p.clone())).collect(),
+                ),
+                _ => None,
+            };
+            let (held, rest) = of_kind(&types, &parts)?;
+            let name = ty.display(&self.solver);
+            if name.starts_with('(') {
+                return Some(joined(format!("({})", held.join(", ")), rest));
+            }
+            let named = fields.iter().zip(&held).filter(|(_, held)| *held != "_");
+            let named: Vec<String> = named.map(|((name, _), held)| format!("{name}: {held}, ")).collect();
+            return Some(joined(format!("{} {{ {}.. }}", name.split('<').next().unwrap_or_default(), named.concat()), rest));
+        }
         let mut variants: Vec<_> = self
             .registry
             .enum_variants
             .iter()
-            .filter(|(_, (name, _, _))| name == enum_name)
+            .filter(|(_, (owner, _, _))| Some(owner.as_str()) == head(ty))
             .collect();
         if variants.is_empty() {
-            return Some("_".into());
+            // Numbers and texts: there is always another one.
+            return of_kind(&[], &|_| None).map(|(_, rest)| joined("_".into(), rest));
         }
         variants.sort_by_key(|(name, _)| name.as_str());
         variants.into_iter().find_map(|(name, (_, _, payload))| {
-            let mut seen = false;
-            let mut inner = Vec::new();
-            for pattern in &flat {
-                if let PatternKind::EnumVariant { variant_name, payload, .. } = pattern {
-                    if variant_name.name == *name {
-                        seen = true;
-                        inner.extend(payload.as_deref());
-                    }
+            let held: Vec<_> = payload.iter().map(|payload| self.enum_payload(ty, payload)).collect();
+            let parts = |p: &PatternKind| match p {
+                PatternKind::EnumVariant { variant_name, payload, .. } if variant_name.name == *name => {
+                    Some(held.iter().map(|_| payload.as_deref().cloned()).collect())
                 }
-            }
+                _ => None,
+            };
+            let (held, rest) = of_kind(&held, &parts)?;
             let name = plain_name(name);
-            match payload {
-                None if seen => None,
-                None => Some(name.to_string()),
-                Some(_) if !seen => Some(format!("{name}(_)")),
-                Some(payload) => {
-                    let payload = self.enum_payload(&ty, payload);
-                    self.not_covered(&inner, &payload).map(|missing| format!("{name}({missing})"))
-                }
-            }
+            Some(joined(match held.first() {
+                // `Move { x: 1, .. }` and `Two(1, _)`, as they are written.
+                Some(held) if held.starts_with('(') => format!("{name}{held}"),
+                Some(held) if held.starts_with("fields {") => held.replacen("fields", name, 1),
+                Some(held) => format!("{name}({held})"),
+                None => name.to_string(),
+            }, rest))
         })
+    }
+
+    /// The fields of a struct or tuple, in the order of their names.
+    fn fields_of(&self, ty: &InferType) -> Option<Vec<(String, InferType)>> {
+        let mut fields: Vec<_> = match self.solver.apply(ty) {
+            InferType::App(name, args) if name == "Tuple" => {
+                return Some(args.into_iter().enumerate().map(|(i, ty)| (i.to_string(), ty)).collect());
+            }
+            InferType::App(name, args) => {
+                let vars = self.registry.struct_vars.get(&name)?.iter().copied().zip(args).collect();
+                let fields = self.registry.struct_fields.get(&name)?.iter();
+                fields.map(|(field, ty)| (field.clone(), Self::substitute_ty(ty, &vars))).collect()
+            }
+            InferType::Con(name) => self.registry.struct_fields.get(&name)?.clone().into_iter().collect(),
+            _ => return None,
+        };
+        fields.sort_by_key(|(name, _)| (name.parse::<usize>().unwrap_or(0), name.clone()));
+        Some(fields)
     }
 
     /// The type a variant holds, for this use of a generic enum.
@@ -596,35 +859,38 @@ impl TypeChecker {
 
     fn check_fields(
         &mut self,
-        struct_name: &str,
+        owner: &InferType,
         given: &[(Identifier, Expression)],
     ) -> Result<(), TypeError> {
         for (i, (field, value)) in given.iter().enumerate() {
             if given[..i].iter().any(|(other, _)| other.name == field.name) {
                 return rule("field given twice", field.span, format!("`{}` already has a value", field.name));
             }
-            let ty = self.field_type(struct_name, field)?;
+            let ty = self.field_type(owner, field)?;
             self.check(value, &ty)?;
         }
         Ok(())
     }
 
-    fn field_type(&self, struct_name: &str, field: &Identifier) -> Result<InferType, TypeError> {
-        let fields = self.registry.struct_fields.get(struct_name);
-        if let Some(ty) = fields.and_then(|fields| fields.get(&field.name)) {
+    fn field_type(&self, owner: &InferType, field: &Identifier) -> Result<InferType, TypeError> {
+        let owner = self.solver.apply(owner);
+        if let InferType::Var(_) = owner {
+            return self.unknown_type(field.span);
+        }
+        let fields = self.fields_of(&owner).unwrap_or_default();
+        if let Some((_, ty)) = fields.iter().find(|(name, _)| *name == field.name) {
             return Ok(ty.clone());
         }
-        let mut names: Vec<&str> = fields.iter().flat_map(|f| f.keys()).map(String::as_str).collect();
-        names.sort_unstable();
+        let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
         let has = match names.as_slice() {
             [] => "it has no fields".to_string(),
             _ => format!("it has `{}`", names.join("`, `")),
         };
-        rule(
-            "no such field",
-            field.span,
-            format!("`{}` has no field `{}`: {has}", plain_name(struct_name), field.name),
-        )
+        rule("no such field", field.span, format!("`{}` has no field `{}`: {has}", owner.display(&self.solver), field.name))
+    }
+
+    fn unknown_type<T>(&self, span: Span) -> Result<T, TypeError> {
+        rule("type not known yet", span, "write the type of this value where it is declared, as in `|x: Int32|` or `let xs: [Int32]`".into())
     }
 
     pub fn reset(&mut self) {
@@ -633,6 +899,7 @@ impl TypeChecker {
         self.scopes = vec![HashMap::new()];
         self.current_return = None;
         self.types.clear();
+        self.facts = Facts::default();
         self.specializations.clear();
     }
 
@@ -671,17 +938,8 @@ impl TypeChecker {
         }
     }
 
-    pub fn check_module(
-        &mut self,
-        module: &Module,
-        imports: &std::collections::HashMap<String, crate::resolver::DeclInfo>,
-    ) -> Result<(), TypeError> {
-        self.reset();
-        self.seed_from_imports(imports);
-        check_types_end(module)?;
-        self.collect_type_info(module)?;
-        self.predeclare_functions(module)?;
-        self.seed_builtins();
+    pub fn check_module(&mut self, module: &Module) -> Result<(), TypeError> {
+        self.declare_module(module)?;
         for decl in &module.declarations {
             if let DeclarationKind::Function { name, .. } = &decl.node {
                 self.check_function(name, decl)?;
@@ -691,7 +949,22 @@ impl TypeChecker {
         Ok(())
     }
 
-    fn finalize_types(&mut self) {
+    /// Everything that function bodies can name.
+    pub fn declare_module(&mut self, module: &Module) -> Result<(), TypeError> {
+        self.reset();
+        check_types_end(module)?;
+        self.collect_type_info(module)?;
+        self.predeclare_functions(module)?;
+        self.seed_builtins();
+        for decl in &module.declarations {
+            if let DeclarationKind::Const { type_annotation, initializer, .. } = &decl.node {
+                self.check_initializer(type_annotation.as_ref(), initializer)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finalize_types(&mut self) {
         let keys: Vec<NodeId> = self.types.keys().cloned().collect();
         for k in keys {
             if let Some(ty) = self.types.get(&k).cloned() {
@@ -714,16 +987,9 @@ impl TypeChecker {
             _ => unreachable!(),
         };
 
-        let mut generic_vars = HashMap::new();
-        for generic in generics {
-            generic_vars.insert(generic.node.name.name.clone(), {
-                let var = self.solver.fresh_var();
-                if let InferType::Var(id) = var {
-                    id
-                } else {
-                    unreachable!()
-                }
-            });
+        let (generic_vars, ordered) = self.type_params(generics);
+        if let (false, DeclarationKind::Function { name, .. }) = (generics.is_empty(), &decl.node) {
+            self.registry.generic_fns.insert(name.name.clone(), ordered);
         }
 
         let mut param_tys = Vec::new();
@@ -750,17 +1016,7 @@ impl TypeChecker {
         self.set_global(name.name.clone(), scheme);
 
         match &decl.node {
-            DeclarationKind::Function { generics, params, body, .. } => {
-                if let Some(generic) = generics.first() {
-                    return rule(
-                        "generic function",
-                        generic.span,
-                        format!(
-                            "generic functions do not work yet: write `{}` for one type",
-                            plain_name(&name.name)
-                        ),
-                    );
-                }
+            DeclarationKind::Function { params, body, .. } => {
                 self.current_return = Some(ret_ty.clone());
                 self.push_scope();
                 for (param, ty) in params.iter().zip(param_tys.iter()) {
@@ -796,6 +1052,18 @@ impl TypeChecker {
                 DeclarationKind::Function { name, .. } => {
                     let (scheme, _, _, _) = self.lower_function_signature(decl)?;
                     self.set_global(name.name.clone(), scheme);
+                }
+                // A value of an interface has its methods.
+                DeclarationKind::Interface { name, generics, methods } if generics.is_empty() => {
+                    let own = TypeKind { name: name.name.clone(), generic_args: vec![] };
+                    for sig in methods.iter().filter(|sig| sig.node.generics.is_empty()) {
+                        let sig = crate::expand::with_self(sig, &own);
+                        let params = sig.params.iter().map(|p| self.lower_type(&p.type_annotation, &HashMap::new())).collect::<Result<_, _>>()?;
+                        let ret = sig.return_type.as_ref().map(|ty| self.lower_type(ty, &HashMap::new())).transpose()?;
+                        let ret = ret.unwrap_or_else(|| InferType::Con("Unit".into()));
+                        let symbol = format!("__ty_method__{}__{}", name.name, sig.name.name);
+                        self.set_global(symbol, Scheme::mono(InferType::Fn(params, Box::new(ret))));
+                    }
                 }
                 DeclarationKind::UnsafeOrExtern(uoe) => {
                     if let UnsafeOrExternKind::Extern { declarations, .. } = &uoe.node {
@@ -867,22 +1135,30 @@ impl TypeChecker {
     fn collect_type_info(&mut self, module: &Module) -> Result<(), TypeError> {
         for decl in &module.declarations {
             match &decl.node {
+                DeclarationKind::Struct { name, generics, .. } | DeclarationKind::Enum { name, generics, .. } => {
+                    self.registry.arity.insert(name.name.clone(), generics.len());
+                }
+                DeclarationKind::Interface { name, generics, .. } => {
+                    self.registry.interfaces.insert(name.name.clone(), generics.len());
+                    self.registry.arity.insert(name.name.clone(), generics.len());
+                }
+                DeclarationKind::Impl { trait_name, type_name, generics, .. } => {
+                    self.registry.impls.push((trait_name.clone(), type_name.clone(), generics.clone()));
+                }
+                _ => {}
+            }
+        }
+        for decl in &module.declarations {
+            match &decl.node {
                 DeclarationKind::Struct {
                     name,
                     generics,
                     fields,
                     ..
                 } => {
-                    let mut generic_vars = HashMap::new();
-                    for g in generics {
-                        generic_vars.insert(g.node.name.name.clone(), {
-                            let var = self.solver.fresh_var();
-                            if let InferType::Var(id) = var {
-                                id
-                            } else {
-                                unreachable!()
-                            }
-                        });
+                    let (generic_vars, ordered) = self.type_params(generics);
+                    if !generics.is_empty() {
+                        self.registry.struct_vars.insert(name.name.clone(), ordered);
                     }
                     let mut map = HashMap::new();
                     for (field_id, field_ty) in fields {
@@ -891,30 +1167,12 @@ impl TypeChecker {
                     }
                     self.registry.struct_fields.insert(name.name.clone(), map);
                 }
-                DeclarationKind::Newtype { name, type_alias } => {
-                    let alias = self.lower_type(type_alias, &HashMap::new())?;
-                    self.registry.newtype_alias.insert(name.name.clone(), alias);
-                }
                 DeclarationKind::Enum {
                     name,
                     generics,
                     variants,
                 } => {
-                    let mut generic_vars = HashMap::new();
-                    for g in generics {
-                        generic_vars.insert(g.node.name.name.clone(), {
-                            let var = self.solver.fresh_var();
-                            if let InferType::Var(id) = var {
-                                id
-                            } else {
-                                unreachable!()
-                            }
-                        });
-                    }
-                    let ordered_vars = generics
-                        .iter()
-                        .filter_map(|g| generic_vars.get(&g.node.name.name).copied())
-                        .collect::<Vec<_>>();
+                    let (generic_vars, ordered_vars) = self.type_params(generics);
                     let enum_ty = if generic_vars.is_empty() {
                         InferType::Con(name.name.clone())
                     } else {
@@ -969,84 +1227,6 @@ impl TypeChecker {
         Ok(())
     }
 
-    pub fn seed_from_imports(
-        &mut self,
-        imports: &std::collections::HashMap<String, crate::resolver::DeclInfo>,
-    ) {
-        use crate::resolver::DeclInfo;
-        for (name, info) in imports {
-            if let DeclInfo::Enum { variants } = info {
-                // Register variant constructors so Ok(x), Err(e), Some(x), None work in user code.
-                let enum_ty = InferType::App(
-                    name.clone(),
-                    vec![self.solver.fresh_var(), self.solver.fresh_var()],
-                );
-                let enum_ty_1 = InferType::App(name.clone(), vec![self.solver.fresh_var()]);
-                for (vname, vinfo) in variants {
-                    if self.lookup(vname).is_some() {
-                        continue; // already seeded (e.g. from a previous module)
-                    }
-                    let (the_enum_ty, payload_ty) = match vname.as_str() {
-                        // Result variants carry two generic params
-                        "Ok" | "Err" => {
-                            let inner = self.solver.fresh_var();
-                            (enum_ty.clone(), Some(inner))
-                        }
-                        // Option variants carry one generic param
-                        "Some" => {
-                            let inner = self.solver.fresh_var();
-                            (enum_ty_1.clone(), Some(inner))
-                        }
-                        "None" => (enum_ty_1.clone(), None),
-                        _ => {
-                            // Generic fallback: use payload presence from DeclInfo
-                            let has_payload = vinfo.payload.is_some();
-                            let inner = if has_payload {
-                                Some(self.solver.fresh_var())
-                            } else {
-                                None
-                            };
-                            (InferType::Con(name.clone()), inner)
-                        }
-                    };
-                    let ordered_vars: Vec<TypeVarId> = match &the_enum_ty {
-                        InferType::App(_, args) => args
-                            .iter()
-                            .filter_map(|a| {
-                                if let InferType::Var(id) = a {
-                                    Some(*id)
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect(),
-                        _ => vec![],
-                    };
-                    self.registry.enum_variants.insert(
-                        vname.clone(),
-                        (name.clone(), ordered_vars.clone(), payload_ty.clone()),
-                    );
-                    match payload_ty {
-                        Some(inner) => self.set_global(
-                            vname.clone(),
-                            Scheme {
-                                vars: ordered_vars,
-                                ty: InferType::Fn(vec![inner], Box::new(the_enum_ty)),
-                            },
-                        ),
-                        None => self.set_global(
-                            vname.clone(),
-                            Scheme {
-                                vars: ordered_vars,
-                                ty: the_enum_ty,
-                            },
-                        ),
-                    }
-                }
-            }
-        }
-    }
-
     pub fn set_global(&mut self, name: String, scheme: Scheme) {
         self.scopes.first_mut().unwrap().insert(name, scheme);
     }
@@ -1058,18 +1238,6 @@ impl TypeChecker {
             }
         }
         None
-    }
-
-    fn try_inner_type(&self, ty: &InferType) -> Option<InferType> {
-        match self.solver.apply(ty) {
-            InferType::App(ref name, _) => self
-                .registry
-                .enum_variants
-                .values()
-                .find(|(enum_name, _, _)| enum_name == name)
-                .and_then(|(_, _, p)| p.clone()),
-            _ => None,
-        }
     }
 
     fn make_enum_ty(&self, variant: &str, inner: InferType) -> InferType {
@@ -1096,6 +1264,7 @@ impl TypeChecker {
         pattern: &Pattern,
         expected: &InferType,
     ) -> Result<(), TypeError> {
+        self.types.insert(pattern.id, self.solver.apply(expected));
         match &pattern.node {
             PatternKind::Wildcard => Ok(()),
             PatternKind::Identifier(id) => {
@@ -1191,11 +1360,50 @@ impl TypeChecker {
                     ),
                 }
             }
-            PatternKind::Tuple(_) | PatternKind::Array(_) | PatternKind::Struct { .. } => rule(
-                "unsupported pattern",
-                pattern.span,
-                "a pattern can be a name, `_`, a literal, a variant, or several of them with `|`".into(),
-            ),
+            PatternKind::Struct { struct_name, fields, ignore_rest } => {
+                let name = &struct_name.name;
+                let owner = if name == "Tuple" {
+                    InferType::App(name.clone(), fields.iter().map(|_| self.solver.fresh_var()).collect())
+                } else if self.registry.struct_fields.contains_key(name) {
+                    self.new_struct(name)
+                } else {
+                    return rule("unknown struct", struct_name.span, format!("there is no struct or variant `{}` with fields here", plain_name(name)));
+                };
+                if self.solver.unify(expected, &owner, Some(pattern.span)).is_err() {
+                    let found = self.solver.apply(expected).display(&self.solver);
+                    let message = match name.as_str() {
+                        "Tuple" => format!("this pattern is for {} values together, but this value is `{found}`", fields.len()),
+                        _ => format!("this pattern is for `{}`, but this value is `{found}`", plain_name(name)),
+                    };
+                    return rule("pattern of another type", pattern.span, message);
+                }
+                for (i, (field, inner)) in fields.iter().enumerate() {
+                    if fields[..i].iter().any(|(other, _)| other.name == field.name) {
+                        return rule("field given twice", field.span, format!("`{}` already has a pattern", field.name));
+                    }
+                    let ty = self.field_type(&owner, field)?;
+                    self.bind_pattern(inner, &ty)?;
+                }
+                let all = self.fields_of(&owner).unwrap_or_default();
+                let left: Vec<String> = all.into_iter().map(|(name, _)| name).filter(|name| !fields.iter().any(|(f, _)| f.name == *name)).collect();
+                if !ignore_rest && !left.is_empty() {
+                    return rule("field left out", pattern.span, format!("name `{}` too, or write `..` to ignore the other fields", left.join("`, `")));
+                }
+                Ok(())
+            }
+            PatternKind::Array(items) => {
+                let elem = self.solver.fresh_var();
+                let array = InferType::App("Array".into(), vec![elem.clone()]);
+                if self.solver.unify(expected, &array, Some(pattern.span)).is_err() {
+                    let found = self.solver.apply(expected).display(&self.solver);
+                    return rule("pattern of another type", pattern.span, format!("this pattern is for an array, but this value is `{found}`"));
+                }
+                items.iter().try_for_each(|item| match &item.node {
+                    PatternKind::Rest(rest) => self.bind_pattern(rest, &array),
+                    _ => self.bind_pattern(item, &elem),
+                })
+            }
+            PatternKind::Rest(inner) => self.bind_pattern(inner, expected),
         }
     }
 
@@ -1287,6 +1495,9 @@ impl TypeChecker {
             }
             _ => {
                 let left_ty = self.infer(left, expected)?;
+                // `xs + f(x)`: the arguments tell what a function of a program returns.
+                let call = matches!(&right.node, ExpressionKind::Call { func, .. }
+                    if !matches!(&func.node, ExpressionKind::Identifier(id) if plain_name(&id.name).starts_with(|c: char| c.is_uppercase())));
                 let mut depth = literal_depth(right);
                 if let (true, Some(inner)) = (depth > 0, literal_inner(right)) {
                     depth += self.infer(inner, None).map_or(0, |ty| self.solver.apply(&ty).array_depth());
@@ -1295,7 +1506,7 @@ impl TypeChecker {
                     Some(_) if depth >= left_ty.array_depth() => {
                         self.infer(right, Some(&left_ty))?
                     }
-                    Some(elem) => self.infer(right, Some(&elem))?,
+                    Some(elem) => self.infer(right, Some(&elem).filter(|_| !call))?,
                     None => self.infer(right, expected)?,
                 };
                 (left_ty, right_ty)
@@ -1325,6 +1536,18 @@ impl TypeChecker {
     ) -> Result<InferType, TypeError> {
         let bool_ty = InferType::Con("Bool".into());
         match op {
+            Operator::Spread => {
+                let wanted = expected.map(|t| self.solver.apply(t)).filter(|t| matches!(t, InferType::App(name, _) if name == "Array"));
+                let array = wanted.unwrap_or_else(|| InferType::App("Array".into(), vec![self.solver.fresh_var()]));
+                for side in [left, right] {
+                    let ty = self.infer(side, Some(&array))?;
+                    if self.array_elem_type(&ty).is_none() && !matches!(ty, InferType::Var(_)) {
+                        return rule("not an array", side.span, format!("`...` takes the values out of an array, not out of `{}`", ty.display(&self.solver)));
+                    }
+                    self.solver.unify(&array, &ty, Some(side.span))?;
+                }
+                Ok(array)
+            }
             // Reading `xs[i]` gives an Option, but it is assigned a plain element.
             Operator::Assign if matches!(left.node, ExpressionKind::IndexAccess { .. }) => {
                 let left_ty = self.infer(left, None)?;
@@ -1359,7 +1582,7 @@ impl TypeChecker {
                     if right_ty.array_depth() >= left_ty.array_depth() {
                         self.solver.unify(&left_ty, &right_ty, Some(right.span))?;
                     } else {
-                        self.fits(&right_ty, &elem, right.span)?;
+                        self.fits_at(right, &right_ty, &elem)?;
                     }
                     return Ok(left_ty);
                 }
@@ -1436,14 +1659,6 @@ impl TypeChecker {
                 Ok(self.solver.fresh_var())
             }
         }
-    }
-
-    fn instantiate(&mut self, scheme: &Scheme) -> InferType {
-        let mut mapping = HashMap::new();
-        for var in &scheme.vars {
-            mapping.insert(*var, self.solver.fresh_var());
-        }
-        self.instantiate_ty(&scheme.ty, &mapping)
     }
 
     fn instantiate_ty(
@@ -1680,16 +1895,16 @@ impl TypeChecker {
         let ty = match &expr.node {
             ExpressionKind::Literal(lit) => self.literal_type(lit, expected)?,
             ExpressionKind::Identifier(id) => {
-                let ty = self.variable_type(id)?;
-                if let InferType::Fn(..) = ty {
-                    return rule(
-                        "function used as a value",
-                        id.span,
-                        format!("`{0}` can only be called: write `{0}(...)`", plain_name(&id.name)),
-                    );
+                let ty = self.variable_type(id, expr.id)?;
+                if matches!(ty, InferType::Fn(..)) && !self.is_local(&id.name) {
+                    if id.name.starts_with("ty_") || id.name.starts_with("__ty_rt__") {
+                        return rule("runtime function used as a value", id.span, format!("`{}` can only be called", id.name));
+                    }
+                    self.facts.function_values.insert(expr.id);
                 }
                 ty
             }
+            ExpressionKind::Closure { params, return_type, body } => self.infer_closure(expr, params, return_type.as_ref(), body, expected)?,
             ExpressionKind::Cast {
                 expr: inner,
                 target_type,
@@ -1753,6 +1968,9 @@ impl TypeChecker {
             ExpressionKind::Call { func, args } => {
                 if let ExpressionKind::Identifier(id) = &func.node {
                     if id.name == "chan" {
+                        if let Some(room) = args.first() {
+                            self.check(room, &InferType::Con("Int32".into()))?;
+                        }
                         return Ok(InferType::App(
                             "Ref".into(),
                             vec![InferType::App("Chan".into(), vec![self.solver.fresh_var()])],
@@ -1767,21 +1985,38 @@ impl TypeChecker {
                         self.check(index, &InferType::Con("Int32".into()))?;
                         return self.element_type(&base_ty, base.span);
                     }
+                    if let ("__ty_select", [_, chans @ ..]) = (id.name.as_str(), &args[..]) {
+                        return self.infer_select(&args[0], chans);
+                    }
                     if args.is_empty() && self.registry.struct_fields.contains_key(&id.name) {
                         return Ok(InferType::Con(id.name.clone()));
                     }
                 }
                 if let ExpressionKind::FieldAccess { base, field } = &func.node {
-                    return self.infer_method_call(base, field, args, expr.span);
+                    return self.infer_method_call(base, field, args, expr.span, func.id, expr.id);
                 }
-                let callee = match &func.node {
-                    ExpressionKind::Identifier(id) => self.variable_type(id)?,
-                    _ => self.infer(func, None)?,
-                };
                 let name = match &func.node {
                     ExpressionKind::Identifier(id) => plain_name(&id.name),
                     _ => "this",
                 };
+                let callee = match &func.node {
+                    ExpressionKind::Identifier(id) if !self.is_local(&id.name) => {
+                        let several = self.same_name(&id.name);
+                        if several.len() > 1 {
+                            return self.infer_one_of(&several, func, args, expr.span);
+                        }
+                        self.variable_type(id, func.id)?
+                    }
+                    _ => {
+                        self.facts.value_calls.insert(expr.id);
+                        self.infer(func, None)?
+                    }
+                };
+                if let InferType::Var(_) = callee {
+                    let params = args.iter().map(|_| self.solver.fresh_var()).collect();
+                    let called = InferType::Fn(params, Box::new(self.solver.fresh_var()));
+                    self.solver.unify(&callee, &called, Some(func.span))?;
+                }
                 let InferType::Fn(params, ret) = self.solver.apply(&callee) else {
                     return rule(
                         "not a function",
@@ -1792,28 +2027,18 @@ impl TypeChecker {
                 // The place decides what a generic call returns: `Ok(1)` where a
                 // Result<Int64, Str> belongs holds an Int64.
                 if let Some(expected) = expected.filter(|_| !self.free_type_vars(&ret).is_empty()) {
-                    self.solver.unify(expected, &ret, Some(expr.span))?;
+                    let expected = self.solver.apply(expected);
+                    // A value may still become one of the interface that is wanted.
+                    if self.interface_of(&expected).is_none() {
+                        self.solver.unify(&expected, &ret, Some(expr.span))?;
+                    }
                 }
                 self.check_args(name, &params, args, expr.span)?;
                 *ret
             }
             ExpressionKind::FieldAccess { base, field } => {
                 let base_ty = self.infer(base, None)?;
-                match self.solver.apply(&base_ty) {
-                    InferType::Con(name)
-                        if field.name == "0" && self.registry.newtype_alias.contains_key(&name) =>
-                    {
-                        self.registry.newtype_alias[&name].clone()
-                    }
-                    InferType::Con(name) => self.field_type(&name, field)?,
-                    other => {
-                        return rule(
-                            "no such field",
-                            field.span,
-                            format!("`{}` has no field `{}`", other.display(&self.solver), field.name),
-                        )
-                    }
-                }
+                self.field_type(&base_ty, field)?
             }
             ExpressionKind::IndexAccess { base, index } => {
                 let base_ty = self.infer(base, None)?;
@@ -1822,6 +2047,17 @@ impl TypeChecker {
                 self.make_enum_ty("Some", elem)
             }
             ExpressionKind::StructInit { name, fields } => {
+                if name.name == "Tuple" {
+                    let wanted = match expected.map(|t| self.solver.apply(t)) {
+                        Some(InferType::App(name, args)) if name == "Tuple" && args.len() == fields.len() => args,
+                        _ => fields.iter().map(|_| self.solver.fresh_var()).collect(),
+                    };
+                    for ((_, value), place) in fields.iter().zip(&wanted) {
+                        // Like the values of an array: a place not known yet takes what comes.
+                        self.check(value, place)?;
+                    }
+                    return Ok(InferType::App("Tuple".into(), wanted));
+                }
                 let shown = plain_name(&name.name);
                 let Some(declared) = self.registry.struct_fields.get(&name.name) else {
                     return rule("unknown struct", name.span, format!("there is no struct `{shown}`"));
@@ -1835,7 +2071,13 @@ impl TypeChecker {
                     .cloned()
                     .collect();
                 missing.sort_unstable();
-                self.check_fields(&name.name, fields)?;
+                let owner = self.new_struct(&name.name);
+                if let (Some(expected), InferType::App(..)) = (expected.map(|t| self.solver.apply(t)), &owner) {
+                    if head(&expected) == head(&owner) {
+                        self.solver.unify(&expected, &owner, Some(expr.span))?;
+                    }
+                }
+                self.check_fields(&owner, fields)?;
                 if !missing.is_empty() {
                     return rule(
                         "missing field",
@@ -1843,25 +2085,21 @@ impl TypeChecker {
                         format!("`{shown}` also needs `{}`", missing.join("`, `")),
                     );
                 }
-                InferType::Con(name.name.clone())
+                owner
             }
             ExpressionKind::MergeExpression { base, fields } => {
                 let Some(base) = base else {
                     return rule("nothing to copy", expr.span, "write `{ ...value, field: new }`".into());
                 };
                 let base_ty = self.infer(base, None)?;
-                match self.solver.apply(&base_ty) {
-                    InferType::Con(name) if self.registry.struct_fields.contains_key(&name) => {
-                        self.check_fields(&name, fields)?;
-                    }
-                    other => {
-                        return rule(
-                            "not a struct",
-                            base.span,
-                            format!("`...` copies a struct, not `{}`", other.display(&self.solver)),
-                        )
-                    }
+                if self.fields_of(&base_ty).is_none() {
+                    return rule(
+                        "not a struct",
+                        base.span,
+                        format!("`...` copies a struct, not `{}`", base_ty.display(&self.solver)),
+                    );
                 }
+                self.check_fields(&base_ty, fields)?;
                 base_ty
             }
             ExpressionKind::Block(block) => self.check_block(block, expected)?,
@@ -1883,10 +2121,7 @@ impl TypeChecker {
                 let scrutinee_ty = self.infer(scrutinee, None)?;
                 self.check_arms(&scrutinee_ty, arms, scrutinee.span, expected)?
             }
-            ExpressionKind::TryOperator { expr: inner } => {
-                let inner_ty = self.infer(inner, None)?;
-                self.try_inner_type(&inner_ty).unwrap_or(inner_ty)
-            }
+            ExpressionKind::TryOperator { expr: inner } => self.infer_try(expr, inner)?,
             ExpressionKind::IfLet {
                 pattern,
                 expr: matched,
@@ -1934,15 +2169,240 @@ impl TypeChecker {
         )
     }
 
-    fn variable_type(&mut self, id: &Identifier) -> Result<InferType, TypeError> {
+    /// `id` at `node`; notes which function it is if it has type parameters.
+    fn variable_type(&mut self, id: &Identifier, node: NodeId) -> Result<InferType, TypeError> {
         let Some(scheme) = self.lookup(&id.name).cloned() else {
+            let owners: Vec<&str> = self.registry.enum_variants.iter()
+                .filter(|(variant, _)| variant.contains(".__") && plain_name(variant) == id.name)
+                .map(|(_, (owner, _, _))| plain_name(owner))
+                .collect();
+            if let [owner, ..] = owners[..] {
+                let count = if owners.len() == 1 { "the enum" } else { "more than one enum" };
+                return rule("variant without its enum", id.span, format!("`{0}` belongs to {count}: write `{owner}::{0}`", id.name));
+            }
             return Err(TypeError::UnknownIdentifier {
                 name: id.name.clone(),
                 span: Some(id.span),
             });
         };
-        let ty = self.instantiate(&scheme);
-        Ok(self.solver.apply(&ty))
+        if self.is_local(&id.name) {
+            return Ok(self.solver.apply(&scheme.ty));
+        }
+        Ok(self.use_function(&id.name, &scheme, node))
+    }
+
+    /// The type of global `name` here, with new type variables for its parameters.
+    fn use_function(&mut self, name: &str, scheme: &Scheme, node: NodeId) -> InferType {
+        let params = self.registry.generic_fns.get(name).cloned().unwrap_or_default();
+        let vars = scheme.vars.iter().chain(&params).map(|var| (*var, self.solver.fresh_var())).collect();
+        if !params.is_empty() || name.contains('$') {
+            let args = params.iter().map(|var| Self::substitute_ty(&InferType::Var(*var), &vars)).collect();
+            self.facts.functions.insert(node, (name.to_string(), args));
+        }
+        let ty = self.instantiate_ty(&scheme.ty, &vars);
+        self.solver.apply(&ty)
+    }
+
+    fn is_local(&self, name: &str) -> bool {
+        self.scopes.iter().skip(1).any(|scope| scope.contains_key(name))
+    }
+
+    /// The functions for one method of a type: two interfaces, or `From<A>` and `From<B>`,
+    /// can each have one. See `lower`, which numbers them.
+    fn same_name(&self, symbol: &str) -> Vec<String> {
+        if !symbol.starts_with("__ty_method__") || self.lookup(symbol).is_none() {
+            return vec![symbol.to_string()];
+        }
+        let others = (2..).map(|i| format!("{symbol}$_{i}")).take_while(|name| self.lookup(name).is_some());
+        std::iter::once(symbol.to_string()).chain(others).collect()
+    }
+
+    /// `AppError::from(e)`, where the argument decides.
+    fn infer_one_of(&mut self, names: &[String], func: &Expression, args: &[Expression], span: Span) -> Result<InferType, TypeError> {
+        let mut result = None;
+        for name in names {
+            let Some(scheme) = self.lookup(name).cloned() else { continue };
+            let found = self.attempt(|s| {
+                let InferType::Fn(params, ret) = s.use_function(name, &scheme, func.id) else { unreachable!() };
+                s.facts.functions.entry(func.id).or_insert((name.clone(), vec![]));
+                s.check_args(plain_name(name), &params, args, span)?;
+                Ok(s.solver.apply(&ret))
+            });
+            if found.is_ok() {
+                return found;
+            }
+            self.facts.functions.remove(&func.id);
+            result.get_or_insert(found);
+        }
+        result.expect("there is at least one")
+    }
+
+    /// The function for method `name` of `ty`, and its type arguments.
+    pub fn method_of(&mut self, ty: &InferType, name: &str) -> Option<(String, Vec<InferType>)> {
+        let node = NodeId(u32::MAX);
+        let symbols = self.same_name(&format!("__ty_method__{}__{name}", head(ty)?));
+        symbols.iter().find_map(|symbol| {
+            let scheme = self.lookup(symbol)?.clone();
+            self.attempt(|s| {
+                let InferType::Fn(params, _) = s.use_function(symbol, &scheme, node) else { return Err(()) };
+                s.solver.unify(params.first().ok_or(())?, ty, None).map_err(|_| ())
+            })
+            .ok()?;
+            let (_, args) = self.facts.functions.remove(&node).unwrap_or_default();
+            Some((symbol.clone(), args.iter().map(|arg| self.solver.apply(arg)).collect()))
+        })
+    }
+
+    /// A value of struct `name`, whose type arguments are not known yet.
+    fn new_struct(&mut self, name: &str) -> InferType {
+        match self.registry.struct_vars.get(name).map(Vec::len) {
+            Some(count) => InferType::App(name.to_string(), (0..count).map(|_| self.solver.fresh_var()).collect()),
+            None => InferType::Con(name.to_string()),
+        }
+    }
+
+    fn infer_closure(
+        &mut self,
+        closure: &Expression,
+        params: &[(Identifier, Option<Type>)],
+        return_type: Option<&Type>,
+        body: &Expression,
+        expected: Option<&InferType>,
+    ) -> Result<InferType, TypeError> {
+        let (wanted, wanted_ret) = match expected.map(|t| self.solver.apply(t)) {
+            Some(InferType::Fn(wanted, ret)) if wanted.len() == params.len() => (wanted, Some(*ret)),
+            _ => (params.iter().map(|_| self.solver.fresh_var()).collect(), None),
+        };
+        let mut types = vec![];
+        for ((_, ty), wanted) in params.iter().zip(wanted) {
+            types.push(match ty {
+                Some(ty) => self.lower_type(ty, &HashMap::new())?,
+                None => wanted,
+            });
+        }
+        let ret = match return_type {
+            Some(ty) => self.lower_type(ty, &HashMap::new())?,
+            None => wanted_ret.unwrap_or_else(|| self.solver.fresh_var()),
+        };
+        let used = free_names_in(std::slice::from_ref(closure));
+        let captures = used.into_iter().filter(|name| self.is_local(name));
+        let captures = captures.filter_map(|name| Some((name.clone(), self.lookup(&name)?.ty.clone()))).collect();
+        self.facts.captures.insert(closure.id, captures);
+
+        let outer_return = self.current_return.replace(ret.clone());
+        let in_loop = std::mem::replace(&mut self.in_loop, false);
+        self.push_scope();
+        for ((name, _), ty) in params.iter().zip(&types) {
+            self.insert_local(name.name.clone(), Scheme::mono(ty.clone()));
+        }
+        let value = self.infer(body, Some(&ret))?;
+        self.pop_scope();
+        // `|x| ch.send(x)` also fits where nothing is returned.
+        let nothing = self.solver.apply(&ret) == InferType::Con("Unit".into());
+        if !nothing && !expr_diverges(body) {
+            self.fits_at(body, &value, &ret)?;
+        }
+        self.in_loop = in_loop;
+        self.current_return = outer_return;
+        Ok(InferType::Fn(types, Box::new(ret)))
+    }
+
+    /// `value?`
+    fn infer_try(&mut self, expr: &Expression, inner: &Expression) -> Result<InferType, TypeError> {
+        let inner_ty = self.infer(inner, None)?;
+        let returned = self.current_return.clone().unwrap_or_else(|| InferType::Con("Unit".into()));
+        let returned = self.solver.apply(&returned);
+        let wrong_return = |s: &Self, wanted: &str| {
+            let found = returned.display(&s.solver);
+            rule("`?` has nowhere to go", expr.span, format!("`?` returns early, so the function must return `{wanted}`, not `{found}`"))
+        };
+        let (name, args) = match &inner_ty {
+            InferType::App(name, args) => (name.as_str(), args.clone()),
+            _ => ("", vec![]),
+        };
+        match name {
+            "Option" => {
+                let wanted = InferType::App("Option".into(), vec![self.solver.fresh_var()]);
+                if self.solver.unify(&returned, &wanted, Some(expr.span)).is_err() {
+                    return wrong_return(self, "Option");
+                }
+                self.facts.tries.insert(expr.id, Try { option: true, convert: None, interface: None });
+                Ok(args[0].clone())
+            }
+            "Result" => {
+                let to = self.solver.fresh_var();
+                let wanted = InferType::App("Result".into(), vec![self.solver.fresh_var(), to.clone()]);
+                if self.solver.unify(&returned, &wanted, Some(expr.span)).is_err() {
+                    return wrong_return(self, "Result");
+                }
+                let (from, to) = (self.solver.apply(&args[1]), self.solver.apply(&to));
+                let mut found = Try { option: false, convert: None, interface: None };
+                if from != to && !matches!(from, InferType::Var(_)) && !matches!(to, InferType::Var(_)) {
+                    if let Some(interface) = self.interface_of(&to).filter(|i| self.implements(&from, i, &[], 0)) {
+                        found.interface = Some((interface, from));
+                    } else if let Some(convert) = self.conversion(&from, &to) {
+                        found.convert = Some(convert);
+                    } else if wider(&from, &to).is_none_or(|wide| wide != to) && self.attempt(|s| s.solver.unify(&from, &to, None)).is_err() {
+                        let (from, to) = (from.display(&self.solver), to.display(&self.solver));
+                        return rule(
+                            "error of another type",
+                            expr.span,
+                            format!("this fails with `{from}`, but the function returns `{to}`: write `impl From<{from}> for {to} {{ ... }}`"),
+                        );
+                    }
+                }
+                self.facts.tries.insert(expr.id, found);
+                Ok(args[0].clone())
+            }
+            _ => rule(
+                "`?` on a plain value",
+                inner.span,
+                format!("`?` needs a Result or an Option, not `{}`", inner_ty.display(&self.solver)),
+            ),
+        }
+    }
+
+    /// The function of `impl From<from> for to`.
+    fn conversion(&mut self, from: &InferType, to: &InferType) -> Option<(String, Vec<InferType>)> {
+        let interfaces: Vec<String> = self.registry.interfaces.keys().filter(|name| plain_name(name) == "From").cloned().collect();
+        if !interfaces.iter().any(|name| self.implements(to, name, std::slice::from_ref(from), 0)) {
+            return None;
+        }
+        // Like a method of `from`, but named after the type it makes.
+        let node = NodeId(u32::MAX);
+        self.same_name(&format!("__ty_method__{}__from", head(to)?)).iter().find_map(|symbol| {
+            let scheme = self.lookup(symbol)?.clone();
+            self.attempt(|s| {
+                let InferType::Fn(params, ret) = s.use_function(symbol, &scheme, node) else { return Err(()) };
+                s.solver.unify(params.first().ok_or(())?, from, None).map_err(|_| ())?;
+                s.solver.unify(&ret, to, None).map_err(|_| ())
+            })
+            .ok()?;
+            let (_, args) = self.facts.functions.remove(&node).unwrap_or_default();
+            Some((symbol.clone(), args))
+        })
+    }
+
+    /// The number of the channel that had something, and what each `recv` gave.
+    fn infer_select(&mut self, wait: &Expression, chans: &[Expression]) -> Result<InferType, TypeError> {
+        self.infer(wait, None)?;
+        let mut parts = vec![InferType::Con("Int32".into())];
+        for chan in chans {
+            let elem = self.solver.fresh_var();
+            let wanted = InferType::App("Ref".into(), vec![InferType::App("Chan".into(), vec![elem.clone()])]);
+            let ty = self.infer(chan, None)?;
+            if self.solver.unify(&wanted, &ty, Some(chan.span)).is_err() {
+                return rule("not a channel", chan.span, format!("`recv(...)` in `select` takes a channel, not `{}`", ty.display(&self.solver)));
+            }
+            parts.push(self.make_enum_ty("Some", elem));
+        }
+        let parts: Vec<_> = parts.iter().map(|part| self.solver.apply(part)).collect();
+        // Once the program is expanded, every tuple type is a struct.
+        let name = symbol("Tuple", &parts);
+        Ok(match self.registry.struct_fields.contains_key(&name) {
+            true => InferType::Con(name),
+            false => InferType::App("Tuple".into(), parts),
+        })
     }
 
     fn check_args(
@@ -1969,6 +2429,8 @@ impl TypeChecker {
         method: &Identifier,
         args: &[Expression],
         span: Span,
+        func: NodeId,
+        node: NodeId,
     ) -> Result<InferType, TypeError> {
         let base_ty = self.infer(base, None)?;
         let receiver = match self.solver.apply(&base_ty) {
@@ -1999,6 +2461,16 @@ impl TypeChecker {
             return Ok(ret);
         }
 
+        if let InferType::Var(_) = receiver {
+            return self.unknown_type(base.span);
+        }
+        // A field can hold a function.
+        if let Some(InferType::Fn(params, ret)) = self.fields_of(&receiver).and_then(|all| all.into_iter().find(|(f, _)| f == name)).map(|(_, ty)| ty) {
+            self.facts.value_calls.insert(node);
+            self.types.insert(func, InferType::Fn(params.clone(), ret.clone()));
+            self.check_args(name, &params, args, span)?;
+            return Ok(*ret);
+        }
         let (InferType::Con(type_name) | InferType::App(type_name, _)) = &receiver else {
             return rule(
                 "no such method",
@@ -2006,18 +2478,21 @@ impl TypeChecker {
                 format!("`{}` has no method `{name}`", receiver.display(&self.solver)),
             );
         };
-        let scheme = self
-            .lookup(&format!("__ty_method__{type_name}__{name}"))
-            .or_else(|| self.lookup(&format!("__ty_rt__{type_name}__{name}")))
-            .cloned();
-        let Some(scheme) = scheme else {
+        let first = format!("__ty_method__{type_name}__{name}");
+        let chosen = match &self.same_name(&first)[..] {
+            [only] => only.clone(),
+            _ => self.method_of(&receiver, name).map_or(first, |(symbol, _)| symbol),
+        };
+        let in_runtime = format!("__ty_rt__{type_name}__{name}");
+        let found = [chosen, in_runtime].into_iter().find_map(|symbol| Some((self.lookup(&symbol)?.clone(), symbol)));
+        let Some((scheme, symbol)) = found else {
             return rule(
                 "no such method",
                 method.span,
                 format!("`{}` has no method `{name}`", receiver.display(&self.solver)),
             );
         };
-        let InferType::Fn(params, ret) = self.instantiate(&scheme) else {
+        let InferType::Fn(params, ret) = self.use_function(&symbol, &scheme, node) else {
             return rule("no such method", method.span, format!("`{name}` is not a method"));
         };
         // Runtime functions may take the task (declared as Str) before `self`, and
@@ -2027,7 +2502,10 @@ impl TypeChecker {
         let Some(receiver_param) = params.get(own - 1) else {
             return rule("no such method", method.span, format!("`{name}` does not take `self`"));
         };
-        self.solver.unify(receiver_param, &base_ty, Some(base.span))?;
+        if self.solver.unify(receiver_param, &base_ty, Some(base.span)).is_err() {
+            let (wanted, found) = (receiver_param.display(&self.solver), base_ty.display(&self.solver));
+            return rule("no such method", method.span, format!("`{name}` is a method of `{wanted}`, not of `{found}`"));
+        }
         let hidden = if self.registry.extern_fns.contains(&format!("__ty_rt__{type_name}__{name}")) {
             params.len().saturating_sub(own + args.len())
         } else {
@@ -2042,17 +2520,24 @@ impl TypeChecker {
         ty: &Type,
         generic_vars: &HashMap<String, TypeVarId>,
     ) -> Result<InferType, TypeError> {
-        if ty.node.name == "Fn" && ty.node.generic_args.len() == 2 {
-            let param = self.lower_type(&ty.node.generic_args[0], generic_vars)?;
-            let ret = self.lower_type(&ty.node.generic_args[1], generic_vars)?;
-            return Ok(InferType::Fn(vec![param], Box::new(ret)));
-        }
         let args = ty
             .node
             .generic_args
             .iter()
             .map(|arg| self.lower_type(arg, generic_vars))
             .collect::<Result<Vec<_>, _>>()?;
+        if let ("Fn", Some((ret, params))) = (ty.node.name.as_str(), args.split_last()) {
+            return Ok(InferType::Fn(params.to_vec(), Box::new(ret.clone())));
+        }
+        let wanted = self.registry.arity.get(&ty.node.name).filter(|_| !generic_vars.contains_key(&ty.node.name));
+        if let Some(wanted) = wanted.filter(|wanted| **wanted != args.len()) {
+            let s = if *wanted == 1 { "" } else { "s" };
+            return rule(
+                "wrong number of types",
+                ty.span,
+                format!("`{}` takes {wanted} type{s} in `<...>`, but got {}", plain_name(&ty.node.name), args.len()),
+            );
+        }
         if args.is_empty() {
             if let Some(id) = generic_vars.get(&ty.node.name) {
                 Ok(InferType::Var(*id))

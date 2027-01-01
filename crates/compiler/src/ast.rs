@@ -65,6 +65,7 @@ pub enum Operator {
     Assign,
     Pipe,
     Try,
+    /// Joins two arrays: `[...a, b]` is `a ... [b]`.
     Spread,
     ReturnType,
     MatchArm,
@@ -138,6 +139,11 @@ pub enum ExpressionKind {
         else_branch: Option<Box<Expression>>,
     },
     Placeholder(String),
+    Closure {
+        params: Vec<(Identifier, Option<Type>)>,
+        return_type: Option<Type>,
+        body: Box<Expression>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -285,8 +291,10 @@ pub enum PatternKind {
         fields: Vec<(Identifier, Pattern)>,
         ignore_rest: bool,
     },
-    Tuple(Vec<Pattern>),
+    /// At most one of these is a `Rest`.
     Array(Vec<Pattern>),
+    /// `..` or `..name` in an array: all that the others leave.
+    Rest(Box<Pattern>),
     Or(Box<Pattern>, Box<Pattern>),
     Guard {
         pattern: Box<Pattern>,
@@ -337,11 +345,12 @@ impl Pattern {
                     p.collect_binders(out);
                 }
             }
-            PatternKind::Tuple(items) | PatternKind::Array(items) => {
+            PatternKind::Array(items) => {
                 for p in items {
                     p.collect_binders(out);
                 }
             }
+            PatternKind::Rest(p) => p.collect_binders(out),
             PatternKind::Or(a, b) => {
                 a.collect_binders(out);
                 b.collect_binders(out);

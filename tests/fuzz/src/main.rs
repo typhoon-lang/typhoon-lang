@@ -23,6 +23,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use typhoon_compiler::codegen::Codegen;
 use typhoon_compiler::driver::compile_project;
+use typhoon_compiler::expand::expand;
 use typhoon_compiler::lexer::Lexer;
 use typhoon_compiler::liveness::LiveAnalyzer;
 use typhoon_compiler::type_inference::TypeChecker;
@@ -147,10 +148,11 @@ thread_local! {
 /// The compiler as a library: `Err` is why it did not produce a program.
 fn compile(file: &Path) -> Result<(), String> {
     let run = || {
-        let (module, imports, names) = compile_project(file)
+        let (mut module, names) = compile_project(file)
             .map_err(|e| e.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; "))?;
+        let module = expand(&mut module).map_err(|e| format!("{e:?}"))?;
         let mut checker = TypeChecker::new();
-        checker.check_module(&module, &imports).map_err(|e| format!("{e:?}"))?;
+        checker.check_module(&module).map_err(|e| format!("{e:?}"))?;
         let mut live = LiveAnalyzer::with_types(checker.types());
         let drops = live.analyze_module(&module).map_err(|e| e.join("; "))?;
         Codegen::lower_module(&module, checker.types(), &checker.specializations, drops, &names, &checker.registry.enum_variants).to_llvm_ir();

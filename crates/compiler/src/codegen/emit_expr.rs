@@ -6,7 +6,7 @@
 use crate::ast::*;
 use crate::codegen::copy::copy_arg;
 use crate::codegen::ir_builder::IrBuilder;
-use crate::codegen::typeregistry::{IrFunction, TypeRegistry, CHAN_TY};
+use crate::codegen::typeregistry::{held, IrFunction, TypeRegistry, CHAN_TY};
 use crate::codegen::{
     array_elem_type_from_str, is_no_task_intrinsic, link_symbol_name, parse_enum_from_mangled,
     runtime_intrinsic_name,
@@ -242,7 +242,13 @@ impl<'a> IrBuilder<'a> {
                 expr: inner,
                 target_type,
             } => self.emit_cast(inner, target_type),
-            ExpressionKind::Placeholder(_) => "0".to_string(),
+            // See expand.rs: no value gets here.
+            ExpressionKind::Placeholder(_) => {
+                if !self.terminated() {
+                    self.emit("  unreachable".to_string());
+                }
+                "0".to_string()
+            }
             _ => "0".to_string(),
         }
     }
@@ -250,10 +256,10 @@ impl<'a> IrBuilder<'a> {
     // ── Cast (as) ─────────────────────────────────────────────────────────────
 
     fn emit_cast(&mut self, inner: &Expression, target_type: &Type) -> String {
-        if inner.node.is_chan_call() {
+        if let (ExpressionKind::Call { args, .. }, true) = (&inner.node, inner.node.is_chan_call()) {
             if let Some(elem) = Self::chan_elem_type_from_annotation(target_type) {
-                let elem_ty = self.lower_type(elem);
-                return self.emit_chan_new(&elem_ty);
+                let elem_ty = held(self.lower_type(elem));
+                return self.emit_chan_new(&elem_ty, args);
             }
         }
         let src_val = self.emit_expr(inner);
@@ -904,7 +910,7 @@ impl<'a> IrBuilder<'a> {
         let elem = self
             .actual_inferred_type(chan)
             .and_then(|ty| Self::chan_elem_infer_type(&ty).cloned());
-        elem.map_or("i32".to_string(), |elem| self.reg.lower_infer_type(&elem))
+        elem.map_or("i32".to_string(), |elem| held(self.reg.lower_infer_type(&elem)))
     }
 
     /// Calls `send` or `try_send`, or its `_copy` form when the element points
@@ -954,14 +960,15 @@ impl<'a> IrBuilder<'a> {
         answer
     }
 
-    fn emit_chan_new(&mut self, elem_ty: &str) -> String {
+    fn emit_chan_new(&mut self, elem_ty: &str, args: &[Expression]) -> String {
+        // Buffered unless it says otherwise, so that a producer can finish before anyone receives.
+        let cap = args.first().map_or("64".to_string(), |cap| self.emit_as(cap, "i64"));
         let slot_size = self.chan_slot_size(elem_ty);
         let task = self.emit_task_load();
         let tmp = self.tmp();
-        // Always buffered, so that a producer can finish before anyone receives.
         self.emit(format!(
-            "  {} = call {} @ty_chan_new_in(i8* {}, i64 {}, i64 64)",
-            tmp, CHAN_TY, task, slot_size
+            "  {} = call {} @ty_chan_new_in(i8* {}, i64 {}, i64 {})",
+            tmp, CHAN_TY, task, slot_size, cap
         ));
         tmp
     }
@@ -996,9 +1003,80 @@ impl<'a> IrBuilder<'a> {
             .actual_inferred_type(chan)
             .and_then(|ty| Self::chan_elem_infer_type(&ty).cloned())
             .unwrap_or_else(|| InferType::Con("Int32".to_string()));
-        let elem_ty = self.reg.lower_infer_type(&elem);
+        let elem_ty = held(self.reg.lower_infer_type(&elem));
         let option = InferType::App(self.enum_name_for_variant("Some"), vec![elem]);
         (self.reg.lower_infer_type(&option), elem_ty)
+    }
+
+    /// What `select` matches on: a tuple of the number of the channel, and for each channel
+    /// what `recv` returns, which is only looked at for that one.
+    fn emit_select(&mut self, call: &Expression, wait: &Expression, chans: &[Expression]) -> String {
+        let tuple = self.expr_llvm_type(call);
+        let count = chans.len();
+        let wait = self.emit_expr(wait);
+        let list = self.tmp();
+        self.emit_alloca(&list, &format!("[{count} x {CHAN_TY}]"));
+        let mut all = vec![];
+        for (i, chan) in chans.iter().enumerate() {
+            let value = self.emit_expr(chan);
+            let at = self.tmp();
+            self.emit(format!("  {at} = getelementptr [{count} x {CHAN_TY}], [{count} x {CHAN_TY}]* {list}, i32 0, i32 {i}"));
+            self.emit(format!("  store {CHAN_TY} {value}, {CHAN_TY}* {at}"));
+            let (opt_ty, elem_ty) = self.chan_option_type(chan);
+            let slot = self.tmp();
+            self.emit_alloca(&slot, &elem_ty);
+            all.push((value, opt_ty, elem_ty, slot));
+        }
+        let result = self.tmp();
+        self.emit_alloca(&result, &tuple);
+        let (again, done) = (self.label("select"), self.label("select_done"));
+        self.emit(format!("  br label %{again}"));
+        self.emit(format!("{again}:"));
+        let (first, wait32, chosen, task) = (self.tmp(), self.tmp(), self.tmp(), self.emit_task_load());
+        self.emit(format!("  {first} = getelementptr [{count} x {CHAN_TY}], [{count} x {CHAN_TY}]* {list}, i32 0, i32 0"));
+        self.emit(format!("  {wait32} = zext i1 {wait} to i32"));
+        self.emit(format!("  {chosen} = call i32 @ty_chan_select(i8* {task}, {CHAN_TY}* {first}, i32 {count}, i32 {wait32})"));
+        let mut value = "undef".to_string();
+        let set = |s: &mut Self, value: &str, ty: &str, part: &str, at: usize| {
+            let next = s.tmp();
+            s.emit(format!("  {next} = insertvalue {tuple} {value}, {ty} {part}, {at}"));
+            next
+        };
+        value = set(self, &value, "i32", &chosen, 0);
+        for (i, (_, opt_ty, ..)) in all.iter().enumerate() {
+            let none = self.emit_enum_value(opt_ty, "None", None);
+            value = set(self, &value, opt_ty, &none, i + 1);
+        }
+        for (i, (chan, opt_ty, elem_ty, slot)) in all.iter().enumerate() {
+            let (this, other, some, closed) =
+                (self.label("select_this"), self.label("select_other"), self.label("select_some"), self.label("select_closed"));
+            let is_this = self.tmp();
+            self.emit(format!("  {is_this} = icmp eq i32 {chosen}, {i}"));
+            self.emit(format!("  br i1 {is_this}, label %{this}, label %{other}"));
+            self.emit(format!("{this}:"));
+            let (raw, status) = (self.tmp(), self.tmp());
+            self.emit(format!("  {raw} = bitcast {elem_ty}* {slot} to i8*"));
+            self.emit_chan_recv_call("ty_chan_try_recv", elem_ty, &status, &task, chan, &raw);
+            // Nothing there: another task was faster.
+            self.emit(format!("  switch i32 {status}, label %{again} [ i32 1, label %{some} i32 -1, label %{closed} ]"));
+            self.emit(format!("{some}:"));
+            let held = self.tmp();
+            self.emit(format!("  {held} = load {elem_ty}, {elem_ty}* {slot}"));
+            let got = self.emit_enum_value(opt_ty, "Some", Some((elem_ty, &held)));
+            let full = set(self, &value, opt_ty, &got, i + 1);
+            self.emit(format!("  store {tuple} {full}, {tuple}* {result}"));
+            self.emit(format!("  br label %{done}"));
+            self.emit(format!("{closed}:"));
+            self.emit(format!("  store {tuple} {value}, {tuple}* {result}"));
+            self.emit(format!("  br label %{done}"));
+            self.emit(format!("{other}:"));
+        }
+        self.emit(format!("  store {tuple} {value}, {tuple}* {result}"));
+        self.emit(format!("  br label %{done}"));
+        self.emit(format!("{done}:"));
+        let out = self.tmp();
+        self.emit(format!("  {out} = load {tuple}, {tuple}* {result}"));
+        out
     }
 
     /// `recv` waits for a value, `try_recv` does not. Both give `None` once the
@@ -1187,6 +1265,13 @@ impl<'a> IrBuilder<'a> {
                 let added = self.emit_array_addend(left, right);
                 let arr = self.emit_array_call("ty_array_copy", &source);
                 self.emit_array_grow(&arr, added);
+                Some(arr)
+            }
+            (Operator::Spread, _) => {
+                let source = self.emit_borrowed_before(left, std::slice::from_ref(right));
+                let other = self.emit_borrowed(right);
+                let arr = self.emit_array_call("ty_array_copy", &source);
+                self.emit_array_grow(&arr, ("ty_array_extend", format!("%struct.TyArray* {other}")));
                 Some(arr)
             }
             _ => None,
@@ -1385,6 +1470,7 @@ impl<'a> IrBuilder<'a> {
         }
         match (id.name.as_str(), args) {
             ("__ty_buf_push", [buf, value]) => return self.emit_push_text(buf, value),
+            ("__ty_select", [wait, chans @ ..]) => return self.emit_select(call_expr, wait, chans),
             ("__ty_element", [base, index]) => return self.emit_element(call_expr, base, index),
             _ => {}
         }
@@ -1397,11 +1483,11 @@ impl<'a> IrBuilder<'a> {
                 };
                 if let InferType::App(n, a) = inner {
                     if n == "Chan" && a.len() == 1 {
-                        elem_llvm_ty = self.reg.lower_infer_type(&a[0]);
+                        elem_llvm_ty = held(self.reg.lower_infer_type(&a[0]));
                     }
                 }
             }
-            return self.emit_chan_new(&elem_llvm_ty);
+            return self.emit_chan_new(&elem_llvm_ty, args);
         }
 
         let runtime_name =

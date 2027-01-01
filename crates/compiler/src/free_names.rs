@@ -176,6 +176,10 @@ impl FreeNames {
                 }
             }
             ExpressionKind::Placeholder(_) => {}
+            ExpressionKind::Closure { params, body, .. } => self.scoped(|s| {
+                s.bound.extend(params.iter().map(|(name, _)| name.name.clone()));
+                s.expr(body);
+            }),
         }
     }
 }

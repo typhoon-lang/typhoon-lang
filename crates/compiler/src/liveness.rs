@@ -125,6 +125,8 @@ pub struct LiveAnalyzer<'a> {
     takes: HashMap<String, Vec<Parts>>,
     params: Vec<u32>,
     param_takes: Vec<Parts>,
+    /// How many of them are what a closure captured.
+    captures: usize,
     /// The fields of each struct, and whether they are owned.
     fields: HashMap<String, Vec<(String, bool)>>,
     breaks: Vec<State>,
@@ -161,6 +163,7 @@ impl<'a> LiveAnalyzer<'a> {
             takes: HashMap::new(),
             params: vec![],
             param_takes: vec![],
+            captures: 0,
             fields: HashMap::new(),
             breaks: vec![],
             continues: vec![],
@@ -197,6 +200,9 @@ impl<'a> LiveAnalyzer<'a> {
                 self.steady = generics.is_empty().then(HashMap::new);
                 self.state = State { scopes: vec![vec![]], dead: false };
                 self.param_takes = vec![Parts::new(); params.len()];
+                // See expand.rs: the captures of a closure are its first parameters.
+                let captures = name.name.strip_prefix("closure$_").and_then(|rest| rest.split_once("$_"));
+                self.captures = captures.map_or(0, |(_, count)| count.parse().expect("a number"));
                 self.params.clear();
                 for p in params {
                     let owned = self.owned_type(&p.type_annotation);
@@ -372,6 +378,12 @@ impl<'a> LiveAnalyzer<'a> {
             ));
         }
         if let Some(i) = self.params.iter().position(|id| *id == place.var) {
+            if i < self.captures {
+                return Err(format!(
+                    "a closure can run more than once, so it cannot give away `{}` [span {}]",
+                    self.show(place), format_span(at)
+                ));
+            }
             self.param_takes[i].entry(place.part.clone()).or_insert_with(|| gone.clone());
         }
         if let Some(binding) = self.by_id_mut(place.var) {
@@ -402,7 +414,8 @@ impl<'a> LiveAnalyzer<'a> {
             return if take { self.take(&place, expr.span) } else { Ok(()) };
         }
         match &expr.node {
-            ExpressionKind::Identifier(_) | ExpressionKind::Placeholder(_) => Ok(()),
+            // expand.rs leaves no closures.
+            ExpressionKind::Identifier(_) | ExpressionKind::Placeholder(_) | ExpressionKind::Closure { .. } => Ok(()),
             ExpressionKind::Literal(lit) => match &lit.kind {
                 LiteralKind::Array(items) => self.keep(vec![], items.iter().collect()),
                 _ => Ok(()),
@@ -769,6 +782,10 @@ impl<'a> LiveAnalyzer<'a> {
                 let part = part(&field.name);
                 self.bind(inner, mutable, &part)
             }),
+            PatternKind::Array(items) => items.iter().try_for_each(|item| match &item.node {
+                PatternKind::Rest(rest) => self.bind(rest, mutable, &part(ELEMENT)),
+                _ => self.bind(item, mutable, &part(ELEMENT)),
+            }),
             PatternKind::Or(either, _) => self.bind(either, mutable, from),
             PatternKind::Guard { pattern, .. } => self.bind(pattern, mutable, from),
             _ => Ok(()),
@@ -1080,6 +1097,7 @@ fn overlap(a: &str, b: &str) -> bool {
 
 /// The name as the program has it, without the namespace.
 fn plain(name: &str) -> &str {
+    let name = name.split_once('$').map_or(name, |(name, _)| name);
     name.rsplit("__").next().unwrap_or(name)
 }
 
@@ -1101,7 +1119,7 @@ mod tests {
         let source = format!("{HEAD}fn t({params}) -> Int32 {{ {body} return 0; }}");
         let module = Parser::new(Lexer::new(source).tokenize()).parse_module().unwrap();
         let mut checker = TypeChecker::new();
-        checker.check_module(&module, &HashMap::new()).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        checker.check_module(&module).unwrap_or_else(|e| panic!("{body}: {e:?}"));
         let mut analyzer = LiveAnalyzer::with_types(checker.types());
         let errors = analyzer.analyze_module(&module).err().unwrap_or_default();
         (errors, analyzer.found)

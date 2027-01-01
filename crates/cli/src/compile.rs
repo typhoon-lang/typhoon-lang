@@ -4,6 +4,7 @@ use std::path::Path;
 use typhoon_compiler::codegen::Codegen;
 use typhoon_compiler::driver::compile_project;
 use typhoon_compiler::error::{CompileError, SimpleError};
+use typhoon_compiler::expand::expand;
 use typhoon_compiler::liveness::LiveAnalyzer;
 use typhoon_compiler::span::Span;
 use typhoon_compiler::type_inference::TypeChecker;
@@ -67,7 +68,7 @@ pub fn compile(input: &str, output: &str) {
 
 pub fn compile_to_ir(input: &str, output: &str) -> std::path::PathBuf {
     let input_path = Path::new(input);
-    let (module, imports, original_ns_by_symbol) = match compile_project(input_path) {
+    let (mut module, original_ns_by_symbol) = match compile_project(input_path) {
         Ok(m) => m,
         Err(errs) => {
             render_simple_errors(&errs, input_path);
@@ -75,8 +76,16 @@ pub fn compile_to_ir(input: &str, output: &str) -> std::path::PathBuf {
         }
     };
 
+    let module = match expand(&mut module) {
+        Ok(module) => module,
+        Err(err) => {
+            render_errors(&[err], input_path);
+            std::process::exit(1);
+        }
+    };
+
     let mut checker = TypeChecker::new();
-    if let Err(err) = checker.check_module(&module, &imports) {
+    if let Err(err) = checker.check_module(&module) {
         let ce = CompileError::from_type_error(err, &checker.solver);
         render_errors(&[ce], input_path);
         std::process::exit(1);

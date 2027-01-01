@@ -2,6 +2,7 @@
 
 use crate::ast::*;
 use crate::codegen::ir_builder::IrBuilder;
+use crate::codegen::typeregistry::held;
 use crate::type_inference::InferType;
 
 impl<'a> IrBuilder<'a> {
@@ -19,9 +20,7 @@ impl<'a> IrBuilder<'a> {
         self.emit("entry:".to_string());
         self.emit_hidden_param("task");
         for p in params {
-            let ty = self
-                .reg
-                .lower_type(&p.type_annotation, &self.reg.opaque_structs);
+            let ty = held(self.lower_type(&p.type_annotation));
             self.emit_function_param(p.name.name.clone(), ty);
         }
 

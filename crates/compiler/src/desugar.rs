@@ -18,8 +18,23 @@ fn hide_binders(aliases: &mut Cow<HashMap<String, String>>, pattern: &Pattern) {
     }
 }
 
+/// `Shape::Circle` is renamed by what is before the `::`.
+fn rename_path(name: &mut String, aliases: &HashMap<String, String>) {
+    match name.split_once("::") {
+        Some((owner, item)) => {
+            if let Some(owner) = aliases.get(owner) {
+                *name = format!("{owner}::{item}");
+            }
+        }
+        None => {
+            if let Some(renamed) = aliases.get(name) {
+                *name = renamed.clone();
+            }
+        }
+    }
+}
+
 pub struct Desugar {
-    next_tmp: usize,
     next_buf: usize,
     next_id: u32,
 }
@@ -29,7 +44,6 @@ impl Desugar {
     /// expressions are kept in one table.
     pub fn new(next_id: u32) -> Self {
         Self {
-            next_tmp: 0,
             next_buf: 0,
             next_id,
         }
@@ -85,6 +99,7 @@ impl Desugar {
                 }
             }
             DeclarationKind::Newtype { type_alias, .. } => self.desugar_type(type_alias)?,
+            DeclarationKind::Const { initializer, .. } => self.desugar_expression(initializer)?,
             DeclarationKind::Interface { methods, .. } => {
                 for sig in methods {
                     for p in &mut sig.node.params {
@@ -132,14 +147,6 @@ impl Desugar {
         Spanned::new(kind, span, self.alloc_id())
     }
 
-    fn mk_pat(&mut self, kind: PatternKind, span: Span) -> Pattern {
-        Spanned::new(kind, span, self.alloc_id())
-    }
-
-    fn mk_arm(&mut self, kind: MatchArmKind, span: Span) -> MatchArm {
-        Spanned::new(kind, span, self.alloc_id())
-    }
-
     fn mk_stmt(&mut self, kind: StatementKind, span: Span) -> Statement {
         Spanned::new(kind, span, self.alloc_id())
     }
@@ -155,23 +162,35 @@ impl Desugar {
             DeclarationKind::Struct { name, .. } => rename(name),
             DeclarationKind::Enum { name, variants, .. } => {
                 rename(name);
-                variants.iter_mut().for_each(|v| rename(&mut v.node.name));
+                for v in variants {
+                    v.node.name.name = crate::driver::variant_symbol(&name.name, &v.node.name.name);
+                }
             }
-            DeclarationKind::Newtype { name, .. } => rename(name),
+            DeclarationKind::Newtype { name, .. } | DeclarationKind::Const { name, .. } => rename(name),
             DeclarationKind::Interface { name, .. } => rename(name),
             _ => {}
         }
     }
 
+    /// The names for a declaration with its own type parameters, whose bounds get renamed.
+    fn rename_generics<'m>(&self, generics: &mut [GenericParam], aliases: &'m HashMap<String, String>) -> Cow<'m, HashMap<String, String>> {
+        let mut inner = Cow::Borrowed(aliases);
+        for g in generics.iter() {
+            if aliases.contains_key(&g.node.name.name) {
+                inner.to_mut().remove(&g.node.name.name);
+            }
+        }
+        for bound in generics.iter_mut().flat_map(|g| &mut g.node.bounds) {
+            self.rename_type(&mut bound.node.type_name, &inner);
+        }
+        inner
+    }
+
     fn rename_in_decl(&self, decl: &mut Declaration, aliases: &HashMap<String, String>) {
         match &mut decl.node {
-            DeclarationKind::Function {
-                params,
-                return_type,
-                body,
-                ..
-            } => {
-                let mut inner = Cow::Borrowed(aliases);
+            DeclarationKind::Function { params, return_type, body, generics, .. } => {
+                let aliases = &self.rename_generics(generics, aliases);
+                let mut inner = Cow::Borrowed(&**aliases);
                 for p in params {
                     self.rename_type(&mut p.type_annotation, aliases);
                     if aliases.contains_key(&p.name.name) {
@@ -183,52 +202,41 @@ impl Desugar {
                 }
                 self.rename_block(body, &inner);
             }
-            DeclarationKind::Struct { fields, .. } => {
-                for (_id, ty) in fields {
-                    self.rename_type(ty, aliases);
-                }
+            DeclarationKind::Struct { fields, generics, .. } => {
+                let aliases = &self.rename_generics(generics, aliases);
+                fields.iter_mut().for_each(|(_, ty)| self.rename_type(ty, aliases));
             }
-            DeclarationKind::Enum { variants, .. } => {
-                for v in variants {
-                    if let Some(payload) = &mut v.node.payload {
-                        self.rename_enum_payload(payload, aliases);
-                    }
+            DeclarationKind::Enum { variants, generics, .. } => {
+                let aliases = &self.rename_generics(generics, aliases);
+                for payload in variants.iter_mut().filter_map(|v| v.node.payload.as_mut()) {
+                    self.rename_enum_payload(payload, aliases);
                 }
             }
             DeclarationKind::Newtype { type_alias, .. } => self.rename_type(type_alias, aliases),
-            DeclarationKind::Interface { methods, .. } => {
+            DeclarationKind::Const { type_annotation, initializer, .. } => {
+                type_annotation.iter_mut().for_each(|ty| self.rename_type(ty, aliases));
+                self.rename_expression(initializer, aliases);
+            }
+            DeclarationKind::Interface { methods, generics, .. } => {
+                let aliases = &self.rename_generics(generics, aliases);
                 for sig in methods {
-                    for p in &mut sig.node.params {
-                        self.rename_type(&mut p.type_annotation, aliases);
-                    }
-                    if let Some(ret) = &mut sig.node.return_type {
-                        self.rename_type(ret, aliases);
-                    }
+                    let aliases = &self.rename_generics(&mut sig.node.generics, aliases);
+                    sig.node.params.iter_mut().for_each(|p| self.rename_type(&mut p.type_annotation, aliases));
+                    sig.node.return_type.iter_mut().for_each(|ret| self.rename_type(ret, aliases));
                 }
             }
-            DeclarationKind::Impl {
-                trait_name,
-                type_name,
-                methods,
-                ..
-            } => {
+            DeclarationKind::Impl { trait_name, type_name, methods, generics } => {
+                let aliases = &self.rename_generics(generics, aliases);
                 self.rename_type(trait_name, aliases);
                 self.rename_type(type_name, aliases);
-                for m in methods {
-                    self.rename_in_decl(m, aliases);
-                }
+                methods.iter_mut().for_each(|m| self.rename_in_decl(m, aliases));
             }
-            DeclarationKind::Extension {
-                type_constraint,
-                methods,
-                ..
-            } => {
+            DeclarationKind::Extension { type_constraint, methods, generics } => {
+                let aliases = &self.rename_generics(generics, aliases);
                 self.rename_type(type_constraint, aliases);
-                for m in methods {
-                    self.rename_in_decl(m, aliases);
-                }
+                methods.iter_mut().for_each(|m| self.rename_in_decl(m, aliases));
             }
-            _ => {}
+            DeclarationKind::Use(_) | DeclarationKind::UnsafeOrExtern(_) => {}
         }
     }
 
@@ -376,12 +384,14 @@ impl Desugar {
             PatternKind::Identifier(_id) => {}
             PatternKind::Literal(_) => {}
             PatternKind::Wildcard => {}
-            PatternKind::Tuple(parts) | PatternKind::Array(parts) => {
+            PatternKind::Array(parts) => {
                 for p in parts {
                     self.rename_pattern(p, aliases);
                 }
             }
-            PatternKind::Struct { fields, .. } => {
+            PatternKind::Rest(p) => self.rename_pattern(p, aliases),
+            PatternKind::Struct { fields, struct_name, .. } => {
+                rename_path(&mut struct_name.name, aliases);
                 for (_id, p) in fields {
                     self.rename_pattern(p, aliases);
                 }
@@ -399,12 +409,10 @@ impl Desugar {
                 variant_name,
                 payload,
             } => {
-                if let Some(n) = aliases.get(&enum_name.name) {
-                    enum_name.name = n.clone();
+                if !enum_name.name.is_empty() {
+                    variant_name.name = format!("{}::{}", enum_name.name, variant_name.name);
                 }
-                if let Some(n) = aliases.get(&variant_name.name) {
-                    variant_name.name = n.clone();
-                }
+                rename_path(&mut variant_name.name, aliases);
                 if let Some(p) = payload {
                     self.rename_pattern(p, aliases);
                 }
@@ -414,10 +422,17 @@ impl Desugar {
 
     fn rename_expression(&self, expr: &mut Expression, aliases: &HashMap<String, String>) {
         match &mut expr.node {
-            ExpressionKind::Identifier(id) => {
-                if let Some(n) = aliases.get(&id.name) {
-                    id.name = n.clone();
+            ExpressionKind::Identifier(id) => rename_path(&mut id.name, aliases),
+            ExpressionKind::Closure { params, return_type, body } => {
+                let mut inner = Cow::Borrowed(aliases);
+                for (name, ty) in params {
+                    ty.iter_mut().for_each(|ty| self.rename_type(ty, aliases));
+                    if aliases.contains_key(&name.name) {
+                        inner.to_mut().remove(&name.name);
+                    }
                 }
+                return_type.iter_mut().for_each(|ty| self.rename_type(ty, aliases));
+                self.rename_expression(body, &inner);
             }
             ExpressionKind::Literal(Literal {
                 kind: LiteralKind::Array(items),
@@ -449,9 +464,7 @@ impl Desugar {
                 self.rename_expression(index, aliases);
             }
             ExpressionKind::StructInit { name, fields } => {
-                if let Some(n) = aliases.get(&name.name) {
-                    name.name = n.clone();
-                }
+                rename_path(&mut name.name, aliases);
                 for (_id, e) in fields {
                     self.rename_expression(e, aliases);
                 }
@@ -577,6 +590,14 @@ impl Desugar {
             } => {
                 self.desugar_expression(left)?;
                 self.desugar_expression(right)?;
+                // `a |> f()?` is `f(a)?`.
+                if let ExpressionKind::TryOperator { expr: inner } = &right.node {
+                    let call = ExpressionKind::BinaryOp { op: Operator::Pipe, left: left.clone(), right: inner.clone() };
+                    let mut call = self.mk_expr(call, expr.span);
+                    self.desugar_expression(&mut call)?;
+                    expr.node = ExpressionKind::TryOperator { expr: Box::new(call) };
+                    return Ok(());
+                }
                 let call = match &mut right.node {
                     ExpressionKind::Call { func, args } => {
                         let mut new_args = Vec::new();
@@ -595,102 +616,9 @@ impl Desugar {
                 expr.node = call;
                 Ok(())
             }
-            ExpressionKind::TryOperator { expr: inner } => {
-                self.desugar_expression(inner)?;
-                let ok_name = self.next_tmp_name("__ty_ok");
-                let err_name = self.next_tmp_name("__ty_err");
-
-                let ok_id = Identifier {
-                    name: ok_name.clone(),
-                    span: inner.span,
-                };
-                let err_id = Identifier {
-                    name: err_name.clone(),
-                    span: inner.span,
-                };
-
-                let ok_pat = PatternKind::EnumVariant {
-                    enum_name: Identifier {
-                        name: "Result".to_string(),
-                        span: inner.span,
-                    },
-                    variant_name: Identifier {
-                        name: "Ok".to_string(),
-                        span: inner.span,
-                    },
-                    payload: Some(Box::new(
-                        self.mk_pat(PatternKind::Identifier(ok_id.clone()), inner.span),
-                    )),
-                };
-                let err_pat = PatternKind::EnumVariant {
-                    enum_name: Identifier {
-                        name: "Result".to_string(),
-                        span: inner.span,
-                    },
-                    variant_name: Identifier {
-                        name: "Err".to_string(),
-                        span: inner.span,
-                    },
-                    payload: Some(Box::new(
-                        self.mk_pat(PatternKind::Identifier(err_id.clone()), inner.span),
-                    )),
-                };
-
-                let ok_pat = self.mk_pat(ok_pat, inner.span);
-                let ok_body = self.mk_expr(ExpressionKind::Identifier(ok_id.clone()), inner.span);
-                let ok_arm = self.mk_arm(
-                    MatchArmKind {
-                        pattern: ok_pat,
-                        guard: None,
-                        body: ok_body,
-                    },
-                    inner.span,
-                );
-
-                let err_ctor = self.mk_expr(
-                    ExpressionKind::Identifier(Identifier {
-                        name: "Err".to_string(),
-                        span: inner.span,
-                    }),
-                    inner.span,
-                );
-                let err_arg = self.mk_expr(ExpressionKind::Identifier(err_id.clone()), inner.span);
-                let err_call = self.mk_expr(
-                    ExpressionKind::Call {
-                        func: Box::new(err_ctor),
-                        args: vec![err_arg],
-                    },
-                    inner.span,
-                );
-
-                let err_block = Block {
-                    statements: vec![
-                        self.mk_stmt(StatementKind::Return(Some(err_call)), inner.span)
-                    ],
-                    trailing_expression: Some(Box::new(self.mk_expr(
-                        ExpressionKind::Placeholder("__ty_unreachable".to_string()),
-                        inner.span,
-                    ))),
-                    span: inner.span,
-                    block_id: self.alloc_id(),
-                };
-
-                let err_pat = self.mk_pat(err_pat, inner.span);
-                let err_body = self.mk_expr(ExpressionKind::Block(err_block), inner.span);
-                let err_arm = self.mk_arm(
-                    MatchArmKind {
-                        pattern: err_pat,
-                        guard: None,
-                        body: err_body,
-                    },
-                    inner.span,
-                );
-
-                expr.node = ExpressionKind::Match {
-                    expr: Box::new(*inner.clone()),
-                    arms: vec![ok_arm, err_arm],
-                };
-                Ok(())
+            // What it becomes depends on the types, see expand.rs.
+            ExpressionKind::TryOperator { expr: inner } | ExpressionKind::Closure { body: inner, .. } => {
+                self.desugar_expression(inner)
             }
             ExpressionKind::Literal(Literal {
                 kind: LiteralKind::Str(s),
@@ -907,12 +835,6 @@ impl Desugar {
         expr.span = span;
         Ok(expr)
     }
-
-    fn next_tmp_name(&mut self, prefix: &str) -> String {
-        let name = format!("{}{}", prefix, self.next_tmp);
-        self.next_tmp += 1;
-        name
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -991,43 +913,6 @@ mod tests {
             }
             other => panic!("expected call, got {:?}", other),
         }
-    }
-
-    #[test]
-    fn desugars_try_into_match_with_early_return() {
-        let mut module = parse_module(
-            "namespace main\nfn foo() -> Result<Int32, Str> { return __ty_result_ok(1); }\nfn main() -> Result<Int32, Str> { let x: Int32 = foo()?; return __ty_result_ok(x); }",
-        );
-        let mut decl = module.declarations.remove(1);
-
-        let mut d = Desugar::new(1000);
-        d.desugar_declaration(&mut decl).unwrap();
-
-        let DeclarationKind::Function { body, .. } = &decl.node else {
-            panic!("expected function");
-        };
-        let StatementKind::LetBinding { initializer, .. } = &body.statements[0].node else {
-            panic!("expected let");
-        };
-        let ExpressionKind::Match { arms, .. } = &initializer.node else {
-            panic!("expected match from `?`");
-        };
-        assert_eq!(arms.len(), 2);
-
-        let err_arm = &arms[1];
-        let ExpressionKind::Block(b) = &err_arm.node.body.node else {
-            panic!("expected block in Err arm");
-        };
-        let StatementKind::Return(Some(ret)) = &b.statements[0].node else {
-            panic!("expected return in Err arm");
-        };
-        let ExpressionKind::Call { func, .. } = &ret.node else {
-            panic!("expected call in Err return");
-        };
-        let ExpressionKind::Identifier(id) = &func.node else {
-            panic!("expected identifier callee");
-        };
-        assert_eq!(id.name, "Err");
     }
 
     #[test]

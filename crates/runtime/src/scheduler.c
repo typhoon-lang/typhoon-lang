@@ -233,6 +233,12 @@ _Atomic(uint32_t) ty_preempt_tick; /* counts timer ticks; compiled loops look at
 /* Global channel registry. Shutdown closes all channels to wake parked coros.
  * Without this, shutdown drain loop can hang forever when only chan_park'd
  * coroutines remain. */
+struct Select {
+    TyCoro* coro;
+    Watcher* watchers;
+    _Atomic(int) woken; /* whoever sets it wakes the task */
+};
+
 static TyMutex all_chans_lock;
 static struct TyChan* all_chans_head;
 
@@ -631,6 +637,7 @@ static void report_deadlock(void) {
     for (struct TyChan* ch = all_chans_head; ch; ch = ch->all_next) {
         for (WaitNode* n = ch->recv_q; n; n = n->next) receive++;
         for (WaitNode* n = ch->send_q; n; n = n->next) send++;
+        for (Watcher* n = ch->watchers; n; n = n->next) receive += n == n->select->watchers;
     }
     ty_mutex_unlock(&all_chans_lock);
     fprintf(stderr, "deadlock: all tasks are waiting, %d to receive and %d to send, and none is left to "
@@ -1060,6 +1067,7 @@ void ty_chan_release(struct TyChan* ch) {
 static void release_chan(void* ch) { ty_chan_release((struct TyChan*)ch); }
 
 struct TyChan* ty_chan_new_in(SlabArena* owner, size_t elem_size, size_t cap) {
+    if ((int64_t)cap < 0) sched_abort("chan: the number of values it holds cannot be negative");
     struct TyChan* ch = ty_chan_new(elem_size, cap);
     slab_arena_on_free(owner, release_chan, ch);
     return ch;
@@ -1075,6 +1083,16 @@ void ty_copy_chan(SlabArena* arena, void* slot) {
 void ty_chan_drop(SlabArena* arena, struct TyChan* ch) {
     if (slab_arena_cancel(arena, release_chan, ch)) ty_chan_release(ch);
 }
+
+/* Something can be received now. Called with ch->lock held, which keeps the watchers
+ * there: each is on the stack or in the memory of a task that removes it first. */
+static void chan_wake_watchers(struct TyChan* ch) {
+    for (Watcher* n = ch->watchers; n; n = n->next)
+        if (!atomic_exchange_explicit(&n->select->woken, 1, memory_order_acq_rel))
+            sched_enqueue_wake(n->select->coro);
+}
+
+static int chan_ready(struct TyChan* ch) { return ch->len > 0 || ch->send_q || ch->closed; }
 
 /* Park the current coroutine at the back of `queue`. Called with ch->lock held;
  * releases it. Returns 1 if a peer completed the transfer, 0 if closed. */
@@ -1095,6 +1113,7 @@ static int chan_park(struct TyChan* ch, WaitNode** queue, WaitNode** tail, void*
     if (*queue) (*tail)->next = &node;
     else        *queue = &node;
     *tail = &node;
+    if (queue == &ch->send_q) chan_wake_watchers(ch);
 
     coro_state_store(me, CORO_PARKING, "chan_park");
     ty_mutex_unlock(&ch->lock);
@@ -1119,6 +1138,7 @@ static int chan_put(struct TyChan* ch, const void* elem, TyCoro** wake) {
     memcpy(ch->buf + ch->tail * ch->elem_size, elem, ch->elem_size);
     ch->tail = (ch->tail + 1) % ch->cap;
     ch->len++;
+    chan_wake_watchers(ch);
     return 1;
 }
 
@@ -1210,6 +1230,66 @@ int ty_chan_try_recv(struct SlabArena* arena, struct TyChan* ch, void* out) {
     return got;
 }
 
+/* Parks until one of the channels may be ready. Not part of ty_chan_select(), where the
+ * compiler would keep the address of a thread-local variable from before the switch. */
+__attribute__((noinline)) static void select_park(SlabArena* arena, struct TyChan** chans, int count) {
+    if (atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire)) coro_exit(); /* as in chan_park() */
+    Worker* w = current_worker();
+    TyCoro* me = w->current;
+    size_t size = (size_t)count * sizeof(Watcher);
+    struct Select select = { me, (Watcher*)slab_alloc_sized(arena, (int64_t)size), 0 };
+    /* From here on a waker can come, before we have left the stack too. */
+    coro_state_store(me, CORO_PARKING, "select");
+    int ready = 0;
+    for (int i = 0; i < count; i++) {
+        Watcher* n = &select.watchers[i];
+        struct TyChan* ch = chans[i];
+        ty_mutex_lock(&ch->lock);
+        *n = (Watcher){ &select, ch->watchers, &ch->watchers };
+        if (n->next) n->next->link = &n->next;
+        ch->watchers = n;
+        ready |= chan_ready(ch);
+        ty_mutex_unlock(&ch->lock);
+        TY_CHAOS_POINT();
+    }
+    if (ready && !atomic_exchange_explicit(&select.woken, 1, memory_order_acq_rel))
+        coro_state_store(me, CORO_RUNNING, "select_ready");
+    else
+        ctx_switch(&me->ctx, &w->sched_ctx, 0);
+    for (int i = 0; i < count; i++) {
+        Watcher* n = &select.watchers[i];
+        ty_mutex_lock(&chans[i]->lock);
+        *n->link = n->next;
+        if (n->next) n->next->link = n->link;
+        ty_mutex_unlock(&chans[i]->lock);
+    }
+    slab_free(arena, select.watchers, size_to_class(size));
+}
+
+__attribute__((noinline)) static int select_ready(struct TyChan** chans, int count) {
+    int first = (int)(ty_rand() % (uint32_t)count); /* so that a busy channel cannot hide the others */
+    for (int i = 0; i < count; i++) {
+        int at = (first + i) % count;
+        ty_mutex_lock(&chans[at]->lock);
+        int ready = chan_ready(chans[at]);
+        ty_mutex_unlock(&chans[at]->lock);
+        if (ready) return at;
+    }
+    return -1;
+}
+
+/* shortcut: try_send to a channel without a buffer does not see a task that waits here,
+ * only one in ty_chan_recv. Queue up in recv_q as well when a program needs that. */
+int ty_chan_select(SlabArena* arena, struct TyChan** chans, int count, int wait) {
+    int in_task = current_coro() != NULL;
+    for (;;) {
+        int at = select_ready(chans, count);
+        if (at >= 0 || !wait) return at;
+        if (!in_task) ty_sleep_ns(1000); /* a plain thread cannot park */
+        else select_park(arena, chans, count);
+    }
+}
+
 /* ── values that point into task memory ───────────────────────────────────────
  *
  * The sender may finish before the value is received, so the message owns its
@@ -1291,6 +1371,7 @@ void ty_chan_close(struct TyChan* ch) {
     ch->recv_q = NULL;
     WaitNode* s = ch->send_q;
     ch->send_q = NULL;
+    chan_wake_watchers(ch);
     ty_mutex_unlock(&ch->lock);
     while (r) {
         WaitNode* next = r->next;

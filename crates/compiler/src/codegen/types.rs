@@ -3,7 +3,7 @@
 //! Handles AST-to-LLVM type lowering, enum layout computation, and type utilities.
 
 use crate::ast::*;
-use crate::codegen::typeregistry::{TypeRegistry, EnumDef, EnumVariantDef};
+use crate::codegen::typeregistry::{held, TypeRegistry, EnumDef, EnumVariantDef};
 use crate::codegen::ir_builder::IrBuilder;
 use crate::codegen::{is_no_task_intrinsic, ty_type_name, annotation_ns_for_decl, annotation_ns_for_symbol};
 
@@ -82,6 +82,7 @@ impl<'a> IrBuilder<'a> {
             "declare i32  @ty_chan_recv      (i8*, %struct.Chan*, i8*)",
             "declare i32  @ty_chan_try_send  (i8*, %struct.Chan*, i8*)",
             "declare i32  @ty_chan_try_recv  (i8*, %struct.Chan*, i8*)",
+            "declare i32  @ty_chan_select    (i8*, %struct.Chan**, i32, i32)",
             "declare void @ty_chan_close     (%struct.Chan*)",
             "declare i32  @ty_chan_send_copy     (i8*, %struct.Chan*, i8*, void (i8*, i8*)*)",
             "declare i32  @ty_chan_recv_copy     (i8*, %struct.Chan*, i8*, void (i8*, i8*)*)",
@@ -106,6 +107,7 @@ impl<'a> IrBuilder<'a> {
             "declare void             @ty_array_push       (i8*, %struct.TyArray*, i8*)",
             "declare %struct.TyArray* @ty_array_share      (%struct.TyArray*)",
             "declare %struct.TyArray* @ty_array_copy       (i8*, %struct.TyArray*)",
+            "declare %struct.TyArray* @ty_array_slice      (i8*, %struct.TyArray*, i64, i64)",
             "declare %struct.TyArray* @ty_array_own        (i8*, %struct.TyArray*)",
             "declare void             @ty_array_extend     (i8*, %struct.TyArray*, %struct.TyArray*)",
             "declare void             @ty_array_set        (%struct.TyArray*, i64, i8*)",
@@ -182,7 +184,7 @@ impl<'a> IrBuilder<'a> {
                     let mut field_types = Vec::new();
                     let mut field_map = Vec::new();
                     for (id, ty) in fields {
-                        let lt = self.reg.lower_type(ty, &self.reg.opaque_structs);
+                        let lt = held(self.reg.lower_type(ty, &self.reg.opaque_structs));
                         field_types.push(lt.clone());
                         field_map.push((id.name.clone(), lt));
                     }
@@ -237,7 +239,7 @@ impl<'a> IrBuilder<'a> {
                         .unwrap_or_else(|| "void".to_string());
                     let mut param_types: Vec<String> = params
                         .iter()
-                        .map(|p| self.reg.lower_type(&p.type_annotation, &self.reg.opaque_structs))
+                        .map(|p| held(self.reg.lower_type(&p.type_annotation, &self.reg.opaque_structs)))
                         .collect();
                     param_types.insert(0, "i8*".to_string());
                     self.reg
@@ -270,7 +272,7 @@ impl<'a> IrBuilder<'a> {
                             let out_result = &out_result;
                             let mut param_types: Vec<String> = params
                                 .iter()
-                                .map(|p| self.reg.lower_type(&p.type_annotation, &self.reg.opaque_structs))
+                                .map(|p| held(self.reg.lower_type(&p.type_annotation, &self.reg.opaque_structs)))
                                 .collect();
                             let is_method_stub = name.name.starts_with("__ty_method__");
                             if params.is_empty()

@@ -20,6 +20,8 @@ pub fn expr_diverges(expr: &Expression) -> bool {
         ExpressionKind::IfLet { then, else_branch, .. } => {
             block_diverges(then) && else_branch.as_deref().is_some_and(expr_diverges)
         }
+        // The compiler writes it where nothing ever gets.
+        ExpressionKind::Placeholder(_) => true,
         _ => false,
     }
 }
@@ -68,7 +70,7 @@ fn expr_breaks(expr: &Expression) -> bool {
             expr_breaks(expr) || block_breaks(then) || else_branch.as_deref().is_some_and(expr_breaks)
         }
         ExpressionKind::Literal(Literal { kind: LiteralKind::Array(items), .. }) => items.iter().any(expr_breaks),
-        ExpressionKind::Literal(_) | ExpressionKind::Identifier(_) | ExpressionKind::Placeholder(_) => false,
+        ExpressionKind::Literal(_) | ExpressionKind::Identifier(_) | ExpressionKind::Placeholder(_) | ExpressionKind::Closure { .. } => false,
         ExpressionKind::Cast { expr, .. }
         | ExpressionKind::UnaryOp { expr, .. }
         | ExpressionKind::TryOperator { expr }

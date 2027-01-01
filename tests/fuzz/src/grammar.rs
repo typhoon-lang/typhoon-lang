@@ -149,6 +149,17 @@ fn pick(x: Bool, y: Int32) -> Int32 { if x { return y; } return 0; }
 fn make(x: Int32) -> P { return P { a: x, s: \"made\" }; }
 fn nothing() -> Option<Int32> { let xs: [Int32] = []; return xs[0]; }
 fn wrap(x: Int32) -> Option<Int32> { return Some(x); }
+const FIVE: Int32 = 5;
+struct Pair<A, B> { a: A, b: B }
+enum Shape { Dot, Box { w: Int32, h: Int32 }, Line(Int32, Int32) }
+interface Size { fn size(&self, more: Int32) -> Int32 }
+impl Size for P { fn size(&self, more: Int32) -> Int32 { return self.a + more; } }
+impl Size for Int32 { fn size(&self, more: Int32) -> Int32 { return self - more; } }
+fn same<T>(x: T) -> T { return x; }
+fn sized<T: Size>(x: T) -> Int32 { return x.size(1); }
+fn apply_to<T, U>(x: T, f: (T) -> U) -> U { return f(x); }
+fn head<T>(xs: [T], other: T) -> T { match xs { [x, ..rest] => { return x; } [] => { return other; } } }
+fn area(s: Shape) -> Int32 { match s { Shape::Box { w, h } => { return w - h; } Shape::Line(a, b) => { return a + b; } Shape::Dot => { return 0; } } }
 fn text(x: Int8) -> Str { let b = Buf{} b.push_byte(x) b.push_str(\"!\") return b.toStr(); }
 ";
 
@@ -193,6 +204,17 @@ pub fn forms() -> Vec<Form> {
         form!("if as a value", I32, [Bool, I32], "if $0 { $1 } else { 3 }", |v| Some(if v[0].b() { v[1].clone() } else { Int(3) })),
         form!("block as a value", I32, [I32], "{ let b = $0; b }", |v| Some(v[0].clone())),
         form!("closure", I32, [I32], "(|x: Int32| x)($0)", |v| Some(v[0].clone())),
+        form!("closure that captures", I32, [I32, I32], "{ let n = $0; let f = |x| x - n; f($1) }", |v| int32(v[1].i() - v[0].i())),
+        form!("closure as an argument", I32, [I32], "apply_to($0, |x| x + vi)", |v| int32(v[0].i() + 5)),
+        form!("generic call", I32, [I32], "same($0)", |v| Some(v[0].clone())),
+        form!("generic struct", I32, [I32, Str], "Pair { a: $0, b: $1 }.a", |v| Some(v[0].clone())),
+        form!("bound", I32, [P], "sized($0)", |v| { let Val::P(a, _) = v[0] else { panic!() }; int32(a + 1) }),
+        form!("interface value", I32, [I32], "{ let s: Size = $0; s.size(2) }", |v| int32(v[0].i() - 2)),
+        form!("array pattern", I32, [Arr, I32], "head($0, $1)", |v| { let A(xs) = &v[0] else { panic!() }; Some(xs.first().map_or(v[1].clone(), |x| Int(*x))) }),
+        form!("named fields", I32, [I32, I32], "area(Shape::Box { w: $0, h: $1 })", |v| int32(v[0].i() - v[1].i())),
+        form!("two values", I32, [I32, I32], "area(Shape::Line($0, $1))", |v| int32(v[0].i() + v[1].i())),
+        form!("constant", I32, [], "FIVE", |_| Some(Int(5))),
+        form!("tuple field", I32, [I32, Str], "($0, $1).0", |v| Some(v[0].clone())),
         form!("a + b * c", I32, [], "1 + 2 * 3", |_| Some(Int(7))),
         form!("a * b + c", I32, [], "2 * 3 + 1", |_| Some(Int(7))),
         form!("a - b - c", I32, [], "10 - 2 - 3", |_| Some(Int(5))),
@@ -258,6 +280,7 @@ pub fn forms() -> Vec<Form> {
         form!("array variable", Arr, [], "va", |_| Some(A(vec![1, 2, 3]))),
         form!("array + element", Arr, [Arr, I32], "($0) + ($1)", |v| { let A(xs) = &v[0] else { panic!() }; Some(A([&xs[..], &[v[1].i()]].concat())) }),
         form!("array + array", Arr, [Arr, Arr], "($0) + ($1)", |v| { let (A(x), A(y)) = (&v[0], &v[1]) else { panic!() }; Some(A([&x[..], y].concat())) }),
+        form!("array spread", Arr, [I32, Arr], "[$0, ...$1]", |v| { let A(xs) = &v[1] else { panic!() }; Some(A([&[v[0].i()], &xs[..]].concat())) }),
         // Options
         form!("Some", Opt, [I32], "Some($0)", |v| Some(O(Some(v[0].i())))),
         form!("None", Opt, [], "None", |_| Some(O(None))),
@@ -297,6 +320,15 @@ pub const CONTEXTS: &[Context] = &[
     ctx("last expression", "fn h$N() -> $T { $V $E }", "let r = h$N();"),
     ctx("argument", "fn h$N(x: $T) -> $T { return x; }", "$V let r = h$N($E);"),
     ctx("generic argument", "fn h$N<T>(x: T) -> T { return x; }", "$V let r: $T = h$N($E);"),
+    ctx("generic struct field", "struct H$N<T> { v: T }", "$V let h = H$N { v: $E }; let r = h.v;"),
+    ctx("tuple field", "", "$V let (n, r) = (1, $E);"),
+    ctx("captured", "", "$V let c = $E; let f = || c; let r = f();"),
+    ctx("result of a closure", "", "$V let f = |n: Int32| -> $T { return $E; }; let r = f(1);"),
+    ctx("argument of a closure", "", "$V let f = |x: $T| x; let r = f($E);"),
+    ctx("field of a variant", "enum H$N { One { v: $T, n: Int32 }, Two }", "$V let H$N::One { v: r, .. } = H$N::One { v: $E, n: 1 } else { return 1; };"),
+    ctx("first of an array pattern", "", "$V let [r, ..rest] = [$E] else { return 1; };"),
+    ctx("select", "", "$V let h = chan<$T >(1); h.send($E); let r = select { recv(h) |> |v| { match v { Some(x) => x, None => { return 1; } } } };"),
+    ctx("? on Option", "fn g$N(v: Option<$T >) -> Option<$T > { let x = v?; return Some(x); }", "$V let Some(r) = g$N(Some($E)) else { return 1; };"),
     ctx("struct field", "struct H$N { v: $T }", "$V let h = H$N { v: $E }; let r = h.v;"),
     ctx("array element", "", "$V let h: [$T] = [$L, $E]; let Some(r) = h[1] else { return 1; };"),
     ctx("Option payload", "", "$V let h: Option<$T > = Some($E); let Some(r) = h else { return 1; };"),
@@ -419,7 +451,7 @@ pub const FEATURES: &[(&str, &str, &str)] = &[
     ("? returns early", "fn next(o: Result<Int32, Int32>) -> Result<Int32, Int32> { let v = o?; return Ok(v + 1); }", "let Err(n) = next(Err(4)) else { return 1; }; return n - 4;"),
     ("tuple", "", "let (a, b) = (0, 1); return a;"),
     ("array spread", "", "let a = [1, 2]; let b = [...a, 3]; let Some(n) = b[2] else { return 1; }; return n - 3;"),
-    ("select", "", "let a = chan<Int32>(); a.send(0); select { v = a.recv() => { return 0; } } return 1;"),
+    ("select", "", "let a = chan<Int32>(); a.send(0); select { recv(a) |> |v| { return 0; }, default => { return 1; } }"),
     ("chan with capacity", "", "let a = chan<Int32>(4); a.send(0); let Some(n) = a.recv() else { return 1; }; return n;"),
     ("try_send", "", "let a = chan<Int32>(); let Some(_) = a.try_send(3) else { return 1; }; let Some(n) = a.recv() else { return 2; }; return n - 3;"),
     ("try_recv", "", "let a = chan<Int32>(); if let Some(n) = a.try_recv() { return 1; } a.send(3); let Some(n) = a.try_recv() else { return 1; }; return n - 3;"),

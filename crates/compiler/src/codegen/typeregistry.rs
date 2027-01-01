@@ -55,6 +55,11 @@ pub struct IrFunction {
     pub annotations: Vec<String>,
 }
 
+/// The type for a place that holds a value: `()` needs one too, as a field or parameter.
+pub fn held(ty: String) -> String {
+    if ty == "void" { "i8".to_string() } else { ty }
+}
+
 /// `chan<T>` and `ref chan<T>`: a pointer to the runtime's `struct TyChan`.
 pub const CHAN_TY: &str = "%struct.Chan*";
 
@@ -241,6 +246,10 @@ impl TypeRegistry {
         for (tag_value, v) in def.variants.iter().enumerate() {
             let payload_ty = v.payload.as_ref().and_then(|p| lower_payload(p, &subst)).filter(|ty| ty != "void");
             let payload_index = payload_ty.as_ref().map(|ty| {
+                // Only one of them is there at a time. The runtime knows the generic ones.
+                if let Some(same) = payload_fields.iter().position(|field| field == ty).filter(|_| def.gen_params.is_empty()) {
+                    return same + 1;
+                }
                 payload_fields.push(ty.clone());
                 payload_fields.len()
             });
@@ -564,6 +573,7 @@ impl TypeRegistry {
                 .filter_map(|v| Some((v.payload_index?, v.payload_ty.as_deref()?)))
                 .collect();
             payloads.sort_unstable();
+            payloads.dedup();
             let tag = std::iter::once(layout.tag_ty.as_str());
             return self.fields_size_align(tag.chain(payloads.into_iter().map(|(_, ty)| ty)));
         }

@@ -136,6 +136,7 @@ void     ty_array_push(SlabArena* arena, TyArray* arr, void* elem_bytes);
 void     ty_array_extend(SlabArena* arena, TyArray* arr, TyArray* other);
 TyArray* ty_array_share(TyArray* arr);
 TyArray* ty_array_copy(SlabArena* arena, TyArray* arr);
+TyArray* ty_array_slice(SlabArena* arena, TyArray* arr, int64_t from, int64_t len); /* a copy */
 TyArray* ty_array_own(SlabArena* arena, TyArray* arr); /* arr, or a copy if shared */
 void     ty_array_set(TyArray* arr, int64_t idx, void* elem_bytes); /* aborts when out of range */
 

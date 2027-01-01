@@ -541,10 +541,15 @@ TyArray* ty_array_share(TyArray* arr) {
     return arr;
 }
 
+TyArray* ty_array_slice(SlabArena* arena, TyArray* arr, int64_t from, int64_t len) {
+    if (!arr || from < 0 || len < 0 || from + len > arr->len) ty_abort();
+    char* data = len ? (char*)arr->data + from * arr->elem_size : NULL;
+    return ty_array_from_fixed(arena, data, len, arr->elem_size, arr->elem_align, arr->copy_elem);
+}
+
 TyArray* ty_array_copy(SlabArena* arena, TyArray* arr) {
     if (!arr) ty_abort();
-    return ty_array_from_fixed(arena, arr->data, arr->len, arr->elem_size, arr->elem_align,
-        arr->copy_elem);
+    return ty_array_slice(arena, arr, 0, arr->len);
 }
 
 /* ── copies for another task (see TyCopyFn) ─────────────────────────────────── */

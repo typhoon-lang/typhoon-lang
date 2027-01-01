@@ -72,6 +72,19 @@ fn mangle(ns: &str, name: &str) -> String {
     format!("{}__{}", ns, name)
 }
 
+/// The symbol of a variant names its enum too, so that two enums can have a variant
+/// of the same name. No name in a program can have a dot.
+pub fn variant_symbol(enum_symbol: &str, variant: &str) -> String {
+    match enum_symbol.contains("__") {
+        true => format!("{enum_symbol}.__{variant}"),
+        false => variant.to_string(),
+    }
+}
+
+fn is_variant_symbol(symbol: &str) -> bool {
+    symbol.contains(".__")
+}
+
 // ── LLVM IR Namespace Import ─────────────────────────────────────────────────
 
 /// Parses LLVM IR directly into a NamespaceUnit for stdlib integration.
@@ -870,24 +883,10 @@ fn extract_namespace_units(
             uses: Vec::new(),
         });
 
-        let mut existing_decls = entry
-            .declarations
-            .iter()
-            .filter_map(decl_name)
-            .map(|i| i.name.clone())
-            .collect::<HashSet<_>>();
         for decl in module.declarations {
             match decl.node {
                 DeclarationKind::Use(path) => entry.uses.push(path),
-                _ => {
-                    if let Some(id) = decl_name(&decl) {
-                        if existing_decls.contains(&id.name) {
-                            continue;
-                        }
-                        existing_decls.insert(id.name.clone());
-                    }
-                    entry.declarations.push(decl);
-                }
+                _ => entry.declarations.push(decl),
             }
         }
     }
@@ -905,6 +904,7 @@ fn decl_name(decl: &Declaration) -> Option<&Identifier> {
         DeclarationKind::Struct { name, .. } => Some(name),
         DeclarationKind::Enum { name, .. } => Some(name),
         DeclarationKind::Newtype { name, .. } => Some(name),
+        DeclarationKind::Const { name, .. } => Some(name),
         DeclarationKind::Interface { name, .. } => Some(name),
         _ => None,
     }
@@ -918,6 +918,8 @@ fn build_namespace_decl_maps(
 
     for (ns, unit) in units {
         let mut map = HashMap::new();
+        // Of several variants with one name, each can only be used with its enum.
+        let mut variants_of = HashMap::new();
         for decl in &unit.declarations {
             if let Some(id) = decl_name(decl) {
                 if map.contains_key(&id.name) {
@@ -927,27 +929,24 @@ fn build_namespace_decl_maps(
                             "Duplicate declaration '{}' in namespace '{}'",
                             id.name, ns
                         ),
-                        span: Span::default(),
+                        span: id.span,
                     });
                 } else {
                     map.insert(id.name.clone(), mangle(ns, &id.name));
                 }
             }
-            if let DeclarationKind::Enum { variants, .. } = &decl.node {
-                for v in variants {
-                    let vname = v.node.name.name.clone();
-                    if map.contains_key(&vname) {
+            if let DeclarationKind::Enum { name, variants, .. } = &decl.node {
+                for (i, v) in variants.iter().enumerate() {
+                    let vname = &v.node.name;
+                    if variants[..i].iter().any(|other| other.node.name.name == vname.name) {
                         errors.push(SimpleError {
                             code: "E0006".to_string(),
-                            message: format!(
-                                "Duplicate declaration '{}' in namespace '{}'",
-                                vname, ns
-                            ),
-                            span: Span::default(),
+                            message: format!("Duplicate variant '{}' in '{}'", vname.name, name.name),
+                            span: vname.span,
                         });
-                    } else {
-                        map.insert(vname.clone(), mangle(ns, &vname));
                     }
+                    let symbols: &mut Vec<_> = variants_of.entry(vname.name.clone()).or_default();
+                    symbols.push(variant_symbol(&mangle(ns, &name.name), &vname.name));
                 }
             }
             // Collect function names from UnsafeOrExtern (extern "C" blocks from .ll)
@@ -962,6 +961,11 @@ fn build_namespace_decl_maps(
                         map.insert(fname.clone(), mangle(ns, &fname));
                     }
                 }
+            }
+        }
+        for (name, symbols) in variants_of {
+            if let (false, [only]) = (map.contains_key(&name), &symbols[..]) {
+                map.insert(name, only.clone());
             }
         }
         out.insert(ns.clone(), map);
@@ -1206,13 +1210,10 @@ fn build_alias_map(
     decl_maps: &HashMap<String, HashMap<String, String>>,
 ) -> Result<HashMap<String, String>, Vec<SimpleError>> {
     let mut errors = Vec::new();
-    let mut alias: HashMap<String, String> = HashMap::new();
-
-    if let Some(own) = decl_maps.get(ns) {
-        for (k, v) in own {
-            alias.insert(k.clone(), v.clone());
-        }
-    }
+    let mut alias: HashMap<String, String> = decl_maps.get(ns).cloned().unwrap_or_default();
+    let own: HashSet<String> = alias.keys().cloned().collect();
+    // Variants that two imported enums have: they can only be used with their enum.
+    let mut unclear = HashSet::new();
 
     let unit = units.get(ns).unwrap();
     for u in &unit.uses {
@@ -1224,48 +1225,31 @@ fn build_alias_map(
             });
             continue;
         };
-        let target_map = match decl_maps.get(&target_ns) {
-            Some(m) => m,
-            None => {
-                errors.push(SimpleError {
-                    code: "E0009".to_string(),
-                    message: format!("Unknown namespace '{}' in use from '{}'", target_ns, ns),
-                    span: u.span,
-                });
-                continue;
-            }
-        };
-        if wildcard {
-            for (name, mangled) in target_map {
-                if let Some(existing) = alias.get(name) {
-                    if existing != mangled {
-                        errors.push(SimpleError {
-                            code: "E0010".to_string(),
-                            message: format!(
-                                "Conflicting import '{}' in namespace '{}' ({} vs {})",
-                                name, ns, existing, mangled
-                            ),
-                            span: u.span,
-                        });
-                    }
-                } else {
-                    alias.insert(name.clone(), mangled.clone());
-                }
-            }
-        } else if let Some(name) = imported_name {
-            let mangled = target_map.get(&name).cloned().or_else(|| {
-                units.get(&target_ns).and_then(|unit| {
-                    for decl in &unit.declarations {
-                        if let DeclarationKind::Enum { variants, .. } = &decl.node {
-                            if variants.iter().any(|v| v.node.name.name == name) {
-                                return Some(mangle(&target_ns, &name));
-                            }
-                        }
-                    }
-                    None
-                })
+        let (Some(target_map), Some(target)) = (decl_maps.get(&target_ns), units.get(&target_ns)) else {
+            errors.push(SimpleError {
+                code: "E0009".to_string(),
+                message: format!("Unknown namespace '{}' in use from '{}'", target_ns, ns),
+                span: u.span,
             });
-            let Some(mangled) = mangled else {
+            continue;
+        };
+        let enums = || target.declarations.iter().filter_map(|decl| match &decl.node {
+            DeclarationKind::Enum { name, variants, .. } => Some((&name.name, variants)),
+            _ => None,
+        });
+        let variants_of = |enum_name: &str, variants: &[EnumVariant]| -> Vec<(String, String)> {
+            let owner = mangle(&target_ns, enum_name);
+            variants.iter().map(|v| &v.node.name.name).map(|v| (v.clone(), variant_symbol(&owner, v))).collect()
+        };
+        let mut imported: Vec<(String, String)> = Vec::new();
+        if wildcard {
+            imported.extend(target_map.iter().map(|(name, symbol)| (name.clone(), symbol.clone())));
+        } else if let Some(name) = imported_name {
+            let symbol = target_map.get(&name).cloned().or_else(|| {
+                let mut all = enums().flat_map(|(e, variants)| variants_of(e, variants));
+                all.find(|(v, _)| *v == name).map(|(_, symbol)| symbol)
+            });
+            let Some(symbol) = symbol else {
                 errors.push(SimpleError {
                     code: "E0011".to_string(),
                     message: format!(
@@ -1276,51 +1260,35 @@ fn build_alias_map(
                 });
                 continue;
             };
-            if let Some(existing) = alias.get(&name) {
-                if existing != &mangled {
-                    errors.push(SimpleError {
-                        code: "E0010".to_string(),
-                        message: format!(
-                            "Conflicting import '{}' in namespace '{}' ({} vs {})",
-                            name, ns, existing, mangled
-                        ),
-                        span: u.span,
-                    });
-                }
-            } else {
-                alias.insert(name.clone(), mangled.clone());
+            if let Some((e, variants)) = enums().find(|(e, _)| **e == name) {
+                imported.extend(variants_of(e, variants));
             }
-
-            if let Some(unit) = units.get(&target_ns) {
-                for decl in &unit.declarations {
-                    if let DeclarationKind::Enum {
-                        name: enum_name,
-                        variants,
-                        ..
-                    } = &decl.node
-                    {
-                        if enum_name.name == name {
-                            for variant in variants {
-                                let vname = variant.node.name.name.clone();
-                                let vmangled = mangle(&target_ns, &vname);
-                                if let Some(existing) = alias.get(&vname) {
-                                    if existing != &vmangled {
-                                        errors.push(SimpleError {
-                                            code: "E0010".to_string(),
-                                            message: format!(
-                                                "Conflicting import '{}' in namespace '{}' ({} vs {})",
-                                                vname, ns, existing, vmangled
-                                            ),
-                                            span: u.span,
-                                        });
-                                    }
-                                } else {
-                                    alias.insert(vname, vmangled);
-                                }
-                            }
-                        }
-                    }
+            imported.push((name, symbol));
+        }
+        for (name, symbol) in imported {
+            let Some(existing) = alias.get(&name).filter(|existing| **existing != symbol).cloned() else {
+                if !unclear.contains(&name) {
+                    alias.insert(name, symbol);
                 }
+                continue;
+            };
+            match (own.contains(&name), is_variant_symbol(&existing), is_variant_symbol(&symbol)) {
+                (false, true, true) => {
+                    alias.remove(&name);
+                    unclear.insert(name);
+                }
+                (_, _, true) => {}
+                (false, true, false) => {
+                    alias.insert(name, symbol);
+                }
+                _ => errors.push(SimpleError {
+                    code: "E0010".to_string(),
+                    message: format!(
+                        "Conflicting import '{}' in namespace '{}' ({} vs {})",
+                        name, ns, existing, symbol
+                    ),
+                    span: u.span,
+                }),
             }
         }
     }
@@ -1336,65 +1304,29 @@ fn method_symbol(type_name: &Type, method_name: &str) -> String {
     format!("__ty_method__{}__{}", type_name.node.name, method_name)
 }
 
-fn expand_impl_and_extension_decls(decl: Declaration) -> Vec<Declaration> {
-    match decl.node {
-        DeclarationKind::Impl {
-            type_name,
-            generics: ext_generics,
-            methods,
-            ..
-        } => methods
-            .into_iter()
-            .map(|mut m| {
-                if let DeclarationKind::Function {
-                    name,
-                    params,
-                    generics,
-                    ..
-                } = &mut m.node
-                {
-                    name.name = method_symbol(&type_name, &name.name);
-                    // Prepend self receiver so func_sigs gets the full param list
-                    // (task is prepended later by register_module_sigs)
-                    params.insert(
-                        0,
-                        Parameter {
-                            name: Identifier {
-                                name: "self".to_string(),
-                                span: Span::default(),
-                            },
-                            type_annotation: type_name.clone(), // the impl's type
-                            span: Span::default(),
-                        },
-                    );
-                    let mut merged = ext_generics.clone();
-                    merged.extend(generics.drain(..));
-                    *generics = merged;
-                }
-                m
-            })
-            .collect(),
-        DeclarationKind::Extension {
-            type_constraint,
-            generics: ext_generics,
-            methods,
-            ..
-        } => methods
-            .into_iter()
-            .map(|mut m| {
-                if let DeclarationKind::Function { name, generics, .. } = &mut m.node {
-                    name.name = method_symbol(&type_constraint, &name.name);
-                    // Prepend the extension's generics so T, E etc. are in scope
-                    // for resolver and type checker
-                    let mut merged = ext_generics.clone();
-                    merged.extend(generics.drain(..));
-                    *generics = merged;
-                }
-                m
-            })
-            .collect(),
-        _ => vec![decl],
+/// Methods become functions. What is left of `impl Interface for Type` says that it is so.
+fn expand_impl_and_extension_decls(mut decl: Declaration) -> Vec<Declaration> {
+    let (own, outer, methods) = match &mut decl.node {
+        DeclarationKind::Impl { type_name, generics, methods, .. }
+        | DeclarationKind::Extension { type_constraint: type_name, generics, methods } => {
+            (type_name.clone(), generics.clone(), std::mem::take(methods))
+        }
+        _ => return vec![decl],
+    };
+    let mut all: Vec<Declaration> = methods
+        .into_iter()
+        .map(|mut m| {
+            if let DeclarationKind::Function { name, generics, .. } = &mut m.node {
+                name.name = method_symbol(&own, &name.name);
+                generics.splice(0..0, outer.clone());
+            }
+            m
+        })
+        .collect();
+    if let DeclarationKind::Impl { .. } = decl.node {
+        all.push(decl);
     }
+    all
 }
 
 pub fn compile_project(
@@ -1402,7 +1334,6 @@ pub fn compile_project(
 ) -> Result<
     (
         Module,
-        HashMap<String, crate::resolver::DeclInfo>,
         HashMap<String, String>,
     ),
     Vec<SimpleError>,
@@ -1788,13 +1719,11 @@ pub fn compile_project(
         }
     }
 
+    let mut module = Module { name: Some(entry_ns), declarations: all_decls, span: Span::default() };
+    crate::lower::lower(&mut module).map_err(|e| vec![e])?;
+
     Ok((
-        Module {
-            name: Some(entry_ns),
-            declarations: all_decls,
-            span: Span::default(),
-        },
-        global_symbols,
+        module,
         original_ns_by_symbol,
     ))
 }

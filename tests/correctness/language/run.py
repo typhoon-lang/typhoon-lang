@@ -1,4 +1,4 @@
-"""Runs each program in cases.py, ownership.py and memory.py. A program that must be rejected needs a message,
+"""Runs each program in cases.py, features.py, ownership.py and memory.py. A program that must be rejected needs a message,
 not a crash or an error from clang. Usage: python3 tests/correctness/language/run.py [NAME ...]"""
 import ctypes
 import os
@@ -8,11 +8,12 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
+import features
 import memory
 import ownership
 from cases import CASES, PROLOGUE, REJECT
 
-CASES = {name: (PROLOGUE, *case) for name, case in CASES.items()}
+CASES = {name: (PROLOGUE, *case) for name, case in (CASES | features.CASES).items()}
 CASES |= {f"attack: {name}": (ownership.PROLOGUE, *case) for name, case in ownership.CASES.items()}
 CASES |= {f"stays: {name}": (memory.PROLOGUE, body, 0, *more) for name, (body, *more) in memory.STAYS.items()}
 CASES |= {f"grows: {name}": (memory.PROLOGUE, body, 0, *more) for name, (body, *more) in memory.GROWS.items()}

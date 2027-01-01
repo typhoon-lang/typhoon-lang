@@ -40,6 +40,8 @@ pub struct Resolver {
     scopes: Vec<Scope>,
     decls: HashMap<DeclId, DeclInfo>,
     next_decl_id: usize,
+    /// Of the declaration that is being resolved.
+    type_params: HashSet<String>,
 }
 
 impl Resolver {
@@ -48,6 +50,7 @@ impl Resolver {
             scopes: Vec::new(),
             decls: HashMap::new(),
             next_decl_id: 0,
+            type_params: HashSet::new(),
         }
     }
 
@@ -75,6 +78,15 @@ impl Resolver {
         for decl in &module.declarations {
             if let Err(err) = self.declare_from_decl(root, decl) {
                 errors.push(err);
+            }
+        }
+        // Last: a variant whose name something else has can only be used with its enum.
+        for decl in &module.declarations {
+            let DeclarationKind::Enum { variants, .. } = &decl.node else { continue };
+            for variant in variants {
+                if self.lookup(root, &variant.node.name.name).is_none() {
+                    errors.extend(self.declare(root, variant.node.name.clone()).err());
+                }
             }
         }
         for decl in &module.declarations {
@@ -115,133 +127,91 @@ impl Resolver {
         }
     }
 
-    fn resolve_declaration(
-        &mut self,
-        scope: ScopeId,
-        declaration: &Declaration,
-    ) -> Result<(), SimpleError> {
-        match &declaration.node {
-            DeclarationKind::Function {
-                generics,
-                params,
-                body,
-                return_type,
-                ..
-            } => {
-                let type_params = self.generic_type_params(generics);
-                for param in params {
-                    if let Err(err) = self.resolve_type(scope, &param.type_annotation, &type_params)
-                    {
-                        return Err(err);
-                    }
-                }
-                if let Some(ret) = return_type {
-                    if let Err(err) = self.resolve_type(scope, ret, &type_params) {
-                        return Err(err);
-                    }
-                }
-
-                let fn_scope = self.enter_scope(Some(scope));
-                for param in params {
-                    self.declare(fn_scope, param.name.clone())?;
-                }
-                let body_scope = self.enter_scope(Some(fn_scope));
-                self.resolve_block(body_scope, body)
-            }
-            DeclarationKind::Struct {
-                generics, fields, ..
-            } => {
-                let type_params = self.generic_type_params(generics);
-                for (_name, ty) in fields {
-                    self.resolve_type(scope, ty, &type_params)?;
-                }
-                Ok(())
-            }
-            DeclarationKind::Enum {
-                generics, variants, ..
-            } => {
-                let type_params = self.generic_type_params(generics);
-                for variant in variants {
-                    if let Some(payload) = &variant.node.payload {
-                        match &payload.node {
-                            EnumVariantPayloadKind::Tuple(types) => {
-                                for ty in types {
-                                    self.resolve_type(scope, ty, &type_params)?;
-                                }
-                            }
-                            EnumVariantPayloadKind::Struct(fields) => {
-                                for (_id, ty) in fields {
-                                    self.resolve_type(scope, ty, &type_params)?;
-                                }
-                            }
-                            EnumVariantPayloadKind::Unit(ty) => {
-                                self.resolve_type(scope, ty, &type_params)?;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
-            DeclarationKind::Newtype { type_alias, .. } => {
-                self.resolve_type(scope, type_alias, &HashSet::new())
-            }
-            DeclarationKind::Use(_) => Ok(()),
-            _ => Ok(()),
+    fn resolve_declaration(&mut self, scope: ScopeId, declaration: &Declaration) -> Result<(), SimpleError> {
+        self.type_params.clear();
+        self.resolve_decl_types(scope, declaration)?;
+        let DeclarationKind::Function { params, body, .. } = &declaration.node else { return Ok(()) };
+        let fn_scope = self.enter_scope(Some(scope));
+        for param in params {
+            self.declare(fn_scope, param.name.clone())?;
         }
+        let body_scope = self.enter_scope(Some(fn_scope));
+        self.resolve_block(body_scope, body)
+    }
+
+    /// The type parameters, and every type outside a function body.
+    fn resolve_decl_types(&mut self, scope: ScopeId, declaration: &Declaration) -> Result<(), SimpleError> {
+        match &declaration.node {
+            DeclarationKind::Function { generics, params, return_type, .. } => {
+                self.add_type_params(scope, generics)?;
+                params.iter().try_for_each(|p| self.resolve_type(scope, &p.type_annotation))?;
+                return_type.iter().try_for_each(|ty| self.resolve_type(scope, ty))
+            }
+            DeclarationKind::Struct { generics, fields, .. } => {
+                self.add_type_params(scope, generics)?;
+                fields.iter().try_for_each(|(_, ty)| self.resolve_type(scope, ty))
+            }
+            DeclarationKind::Enum { generics, variants, .. } => {
+                self.add_type_params(scope, generics)?;
+                variants.iter().filter_map(|v| v.node.payload.as_ref()).try_for_each(|payload| match &payload.node {
+                    EnumVariantPayloadKind::Tuple(types) => types.iter().try_for_each(|ty| self.resolve_type(scope, ty)),
+                    EnumVariantPayloadKind::Struct(fields) => fields.iter().try_for_each(|(_, ty)| self.resolve_type(scope, ty)),
+                    EnumVariantPayloadKind::Unit(ty) => self.resolve_type(scope, ty),
+                })
+            }
+            DeclarationKind::Newtype { type_alias, .. } => self.resolve_type(scope, type_alias),
+            DeclarationKind::Const { type_annotation, initializer, .. } => {
+                type_annotation.iter().try_for_each(|ty| self.resolve_type(scope, ty))?;
+                self.resolve_expression(scope, initializer)
+            }
+            DeclarationKind::Interface { generics, methods, .. } => {
+                self.type_params.insert("Self".to_string());
+                self.add_type_params(scope, generics)?;
+                for sig in methods {
+                    self.add_type_params(scope, &sig.node.generics)?;
+                    sig.node.params.iter().try_for_each(|p| self.resolve_type(scope, &p.type_annotation))?;
+                    sig.node.return_type.iter().try_for_each(|ty| self.resolve_type(scope, ty))?;
+                }
+                Ok(())
+            }
+            DeclarationKind::Impl { trait_name, type_name, generics, .. } => {
+                self.add_type_params(scope, generics)?;
+                self.resolve_type(scope, trait_name)?;
+                self.resolve_type(scope, type_name)
+            }
+            DeclarationKind::Extension { .. } | DeclarationKind::Use(_) | DeclarationKind::UnsafeOrExtern(_) => Ok(()),
+        }
+    }
+
+    fn add_type_params(&mut self, scope: ScopeId, generics: &[GenericParam]) -> Result<(), SimpleError> {
+        self.type_params.extend(generics.iter().map(|g| g.node.name.name.clone()));
+        let mut bounds = generics.iter().flat_map(|g| &g.node.bounds);
+        bounds.try_for_each(|bound| self.resolve_type(scope, &bound.node.type_name))
     }
 
     fn internal_name(&self, name: &str) -> bool {
-        // The last two are written by the compiler, for `{value}` and `xs[i] += y`.
-        ["break", "continue", "chan", "__ty_buf_push", "__ty_element"].contains(&name)
+        // The last ones are written by the compiler, for `{value}`, `xs[i] += y` and `select`.
+        ["break", "continue", "chan", "__ty_buf_push", "__ty_element", "__ty_select"].contains(&name)
     }
 
-    fn resolve_type(
-        &self,
-        scope: ScopeId,
-        ty: &crate::ast::Type,
-        type_params: &HashSet<String>,
-    ) -> Result<(), SimpleError> {
-        for arg in &ty.node.generic_args {
-            self.resolve_type(scope, arg, type_params)?;
+    fn resolve_type(&self, scope: ScopeId, ty: &crate::ast::Type) -> Result<(), SimpleError> {
+        ty.node.generic_args.iter().try_for_each(|arg| self.resolve_type(scope, arg))?;
+        if self.knows_type(scope, &ty.node.name) {
+            return Ok(());
         }
+        Err(SimpleError {
+            code: "E0012".to_string(),
+            message: format!("Unknown type '{}', expected a struct/enum/newtype or builtin", ty.node.name),
+            span: ty.span,
+        })
+    }
 
-        let primitives = [
-            "Int8", "Int16", "Int32", "Int64", "Float16", "Float32", "Float64", "Bool", "Str",
-            "Char", "Byte",
+    fn knows_type(&self, scope: ScopeId, name: &str) -> bool {
+        const BUILT_IN: [&str; 23] = [
+            "Int8", "Int16", "Int32", "Int64", "Float16", "Float32", "Float64", "Bool", "Str", "Char", "Byte",
+            "Buf", "Map", "Set", "Node", "Ref", "Array", "Chan", "chan", "ref", "Fn", "Tuple", "Unit",
         ];
-
-        let name = &ty.node.name;
-        if primitives.contains(&name.as_str()) {
-            return Ok(());
-        }
-
-        if type_params.contains(name) {
-            return Ok(());
-        }
-
-        let common_named = [
-            "Buf", "Map", "Set", "Node", "Ref", "Array", "Chan", "chan", "ref", "Fn",
-        ];
-        if common_named.contains(&name.as_str()) {
-            return Ok(());
-        }
-
-        if let Some(decl_id) = self.lookup(scope, name) {
-            if let Some(DeclInfo::Newtype { aliased_type }) = self.decls.get(&decl_id) {
-                return self.resolve_type(
-                    scope,
-                    &Spanned::new_dummy(aliased_type.clone(), ty.span),
-                    type_params,
-                );
-            }
-            Ok(())
-        } else {
-            Err(SimpleError {
-                code: "E0012".to_string(),
-                message: format!("Unknown type '{}', expected a struct/enum/newtype or builtin", name),
-                span: ty.span,
-            })
-        }
+        BUILT_IN.contains(&name) || self.type_params.contains(name) || self.lookup(scope, name).is_some()
     }
 
     fn declare_from_decl(
@@ -250,6 +220,9 @@ impl Resolver {
         declaration: &Declaration,
     ) -> Result<DeclId, SimpleError> {
         match &declaration.node {
+            // Several interfaces can give a type a method of this name, see `check_impls`.
+            DeclarationKind::Function { name, .. } if name.name.starts_with("__ty_method__") => Ok(DeclId(0)),
+            DeclarationKind::Const { name, .. } | DeclarationKind::Interface { name, .. } => self.declare(scope, name.clone()),
             DeclarationKind::Function { name, .. } => {
                 let decl_id = self.declare(scope, name.clone())?;
                 self.decls.insert(decl_id, DeclInfo::Function);
@@ -288,16 +261,6 @@ impl Resolver {
                             payload: variant.node.payload.clone().map(|p| p.node),
                         },
                     );
-                    if self.lookup(scope, &vname).is_none() {
-                        let vdecl = self.declare(
-                            scope,
-                            Identifier {
-                                name: vname.clone(),
-                                span: variant.node.name.span,
-                            },
-                        )?;
-                        self.decls.insert(vdecl, DeclInfo::Unresolved);
-                    }
                 }
                 self.decls.insert(
                     decl_id,
@@ -356,19 +319,27 @@ impl Resolver {
                 ..
             } => {
                 if let Some(ty) = type_annotation {
-                    self.resolve_type(scope, ty, &HashSet::new())?;
+                    self.resolve_type(scope, ty)?;
                 }
                 self.resolve_expression(scope, initializer)?;
                 if let Some(else_blk) = else_block {
                     let else_scope = self.enter_scope(Some(scope));
                     self.resolve_block(else_scope, else_blk)?;
                 }
+                // `let user = { ...user, age: 31 }`: the name now stands for the new value.
+                if let (Some(id), ExpressionKind::MergeExpression { base: Some(base), .. }) =
+                    (pattern.get_identifier(), &initializer.node)
+                {
+                    if matches!(&base.node, ExpressionKind::Identifier(old) if old.name == id.name) {
+                        self.scopes[scope.0].symbols.remove(&id.name);
+                    }
+                }
                 self.declare_pattern(scope, pattern)?;
                 Ok(())
             }
             StatementKind::Const { name, type_annotation, initializer } => {
                 if let Some(ty) = type_annotation {
-                    self.resolve_type(scope, ty, &HashSet::new())?;
+                    self.resolve_type(scope, ty)?;
                 }
                 self.resolve_expression(scope, initializer)?;
                 self.declare(scope, name.clone())?;
@@ -431,6 +402,16 @@ impl Resolver {
         match &expr.node {
             ExpressionKind::Identifier(id) => {
                 // Allow built-in identifiers and enum variant constructors.
+                if let Some((owner, _)) = id.name.split_once("::") {
+                    return match self.knows_type(scope, owner) {
+                        true => Ok(()),
+                        false => Err(SimpleError {
+                            code: "E0012".to_string(),
+                            message: format!("Unknown type '{owner}' in '{}'", id.name),
+                            span: id.span,
+                        }),
+                    };
+                }
                 match self.internal_name(&id.name) {
                     true => Ok(()),
                     false => {
@@ -472,7 +453,19 @@ impl Resolver {
                 self.resolve_expression(scope, left)?;
                 self.resolve_expression(scope, right)
             }
-            ExpressionKind::UnaryOp { expr, .. } => self.resolve_expression(scope, expr),
+            ExpressionKind::UnaryOp { expr, .. } | ExpressionKind::TryOperator { expr } => self.resolve_expression(scope, expr),
+            ExpressionKind::StructInit { fields, .. } => {
+                fields.iter().try_for_each(|(_, e)| self.resolve_expression(scope, e))
+            }
+            ExpressionKind::Closure { params, return_type, body } => {
+                let inner = self.enter_scope(Some(scope));
+                for (name, ty) in params {
+                    ty.iter().try_for_each(|ty| self.resolve_type(scope, ty))?;
+                    self.declare(inner, name.clone())?;
+                }
+                return_type.iter().try_for_each(|ty| self.resolve_type(scope, ty))?;
+                self.resolve_expression(inner, body)
+            }
             ExpressionKind::FieldAccess { base, field: _ } => {
                 self.resolve_expression(scope, base)?;
                 Ok(())
@@ -488,13 +481,6 @@ impl Resolver {
             },
             _ => Ok(()),
         }
-    }
-
-    fn generic_type_params(&self, generics: &[GenericParam]) -> HashSet<String> {
-        generics
-            .iter()
-            .map(|param| param.node.name.name.clone())
-            .collect()
     }
 
     fn lookup(&self, mut scope: ScopeId, name: &str) -> Option<DeclId> {
@@ -533,7 +519,8 @@ impl Resolver {
         match &pattern.node {
             PatternKind::Wildcard => Ok(()),
             PatternKind::Identifier(id) => self.declare(scope, id.clone()).map(|_| ()),
-            PatternKind::Tuple(elems) | PatternKind::Array(elems) => {
+            PatternKind::Rest(p) => self.declare_pattern(scope, p),
+            PatternKind::Array(elems) => {
                 for p in elems {
                     self.declare_pattern(scope, p)?;
                 }

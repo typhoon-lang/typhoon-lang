@@ -100,6 +100,10 @@ impl<'a> IrBuilder<'a> {
                 if self.emit_again(expr) {
                     return true;
                 }
+                if expr_diverges(expr) {
+                    self.emit_expr(expr);
+                    return self.end_if_diverged(true);
+                }
                 let expr = self.return_last_calls_of_value(expr);
                 let val = self.emit_as(&expr, ret_ty);
                 self.emit_chan_drops(0);
@@ -413,7 +417,7 @@ impl<'a> IrBuilder<'a> {
 
                 self.emit(format!("{}:", body_lbl));
                 self.emit_loop_safepoint();
-                if let PatternKind::Identifier(id) = &pattern.node {
+                if !matches!(pattern.node, PatternKind::Wildcard) {
                     let elem_ptr_i8 = self.tmp();
                     self.emit(format!(
                         "  {} = call i8* @ty_array_get_ptr(%struct.TyArray* {}, i64 {})",
@@ -429,15 +433,8 @@ impl<'a> IrBuilder<'a> {
                         "  {} = load {}, {}* {}",
                         elem_val, elem_ty, elem_ty, elem_ptr
                     ));
-                    let pat_slot = self.tmp();
-                    self.emit_alloca(&pat_slot, &elem_ty);
-                    self.emit(format!(
-                        "  store {} {}, {}* {}",
-                        elem_ty, elem_val, elem_ty, pat_slot
-                    ));
-                    self.mutable_vars.remove(&id.name);
-                    self.locals.insert(id.name.clone(), pat_slot);
-                    self.locals_type.insert(id.name.clone(), elem_ty.clone());
+                    // The type checker made sure that it matches.
+                    self.emit_pattern(pattern, &elem_val, &elem_ty, &next_lbl);
                 }
 
                 if !self.emit_block_stmts(body, ret_ty) {

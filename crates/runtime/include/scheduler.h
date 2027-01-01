@@ -67,6 +67,13 @@ typedef struct WaitNode {
 	int ok; /* 1 = the element was transferred, 0 = woken by close */
 } WaitNode;
 
+/* A task in ty_chan_select(): woken to look again, not handed anything. */
+typedef struct Watcher {
+	struct Select* select;
+	struct Watcher* next;
+	struct Watcher** link; /* what points at this one */
+} Watcher;
+
 struct TyChan {
 	TyMutex lock;
 	size_t elem_size;
@@ -79,6 +86,7 @@ struct TyChan {
 	WaitNode* recv_q;
 	WaitNode* send_tail; /* valid only while send_q is non-NULL */
 	WaitNode* recv_tail; /* valid only while recv_q is non-NULL */
+	Watcher* watchers;
 	int closed;
 	_Atomic(int) refs;  /* tasks, messages and sockets that use it */
 	_Atomic(int) holds; /* TyChanHolds: what unread elements own */
@@ -159,6 +167,11 @@ int  ty_chan_send_copy(SlabArena* arena, struct TyChan* chan, void* elem, TyCopy
 int  ty_chan_try_send_copy(SlabArena* arena, struct TyChan* chan, void* elem, TyCopyFn copy);
 int  ty_chan_recv_copy(SlabArena* arena, struct TyChan* chan, void* out, TyCopyFn copy);
 int  ty_chan_try_recv_copy(SlabArena* arena, struct TyChan* chan, void* out, TyCopyFn copy);
+
+/* The number of a channel that has something to receive or is closed. If there is
+ * none, waits for one, or returns -1 if not `wait`. Another task can be faster, so
+ * go on with ty_chan_try_recv, and start again if that finds the channel empty. */
+int ty_chan_select(SlabArena* arena, struct TyChan** chans, int count, int wait);
 
 /* Close a channel: receivers get what is left, senders are refused. Closing it
  * again does nothing. */

@@ -304,7 +304,7 @@ mod tests {
             .unwrap();
         let mut checker = crate::type_inference::TypeChecker::new();
         checker
-            .check_module(&module, &std::collections::HashMap::new())
+            .check_module(&module)
             .unwrap();
         let mut liveness = crate::liveness::LiveAnalyzer::with_types(checker.types());
         let ownership = liveness.analyze_module(&module).cloned().unwrap_or_default();

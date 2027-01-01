@@ -22,6 +22,7 @@ MODELS = {
     "Idle small": ("Main = m\nWorkers = {w1}\nProducers = {p1}\nNobody = nobody", ["WakerCounts"], "AllDone"),
     "Channel": ("Tasks = {t1, t2, t3, t4}\nMaxSends = 3", ["CountLate"], None),
     "Queue": ("Senders = {s1, s2}\nReceivers = {r1, r2}\nEach = 2\nCap = 1", ["NoMoveUp"], "Ends"),
+    "Select": ("Selects = {s1, s2}\nChannels = {a, b}\nEach = 2", ["NoSecondLook", "NoFlag"], "Ends"),
     "Deque": ("Thieves = {t1, t2}\nItems = 4\nCap = 2", ["NoFence"], None),
     "Accept": ("Tasks = {t1, t2, t3}\nClients = 3", ["OneSlot", "CloseForgets", "FreeAtClose"], "Served"),
     "Socket": ("Chunks = 3", ["CloseWithHalf"], "Ends"),

@@ -215,7 +215,17 @@ interface Ord {
 
 // Multiple bounds use +
 fn print_sorted<T: Display + Ord>(items: [T]) { ... }
+
+// An interface is also a type: a value of any type that implements it
+let shapes: [Display] = [1, "two", User { ... }]
+for s in shapes { println(s.show()) }
 ```
+
+An interface can be the type of a value if every method takes `self` and says `Self` nowhere else, and neither the interface nor a method has type parameters. So `Ord` is only for bounds. A value becomes an interface value where that type is expected; it does not turn back. Interface values have one owner (§10) if any type that the program turns into one does.
+
+A type parameter is checked for each type that it is used with, and the message names that type. A generic function that nobody calls is therefore only parsed, and its names are looked up.
+
+`std::ord::Ord`, `std::display::Display` and `std::from::From` are in the standard library, with `Ord` and `Display` for numbers and text.
 
 ### Type Inference
 
@@ -385,7 +395,7 @@ enum Command {
 }
 ```
 
-Every variant is a distinct type at the machine level. The enum's in-memory representation is a tagged union.
+A variant is written `Command::Quit`, or `Quit` if no other name in the namespace is the same. Its fields are `Write(text)`, `Line(from, to)` or `Move { x, y }`, in values and in patterns. The enum's in-memory representation is a tagged union.
 
 ### Interface Declaration
 
@@ -419,16 +429,18 @@ impl From<IoError> for AppError {
 }
 ```
 
+A type may implement one interface for several types, as in `From<IoError>` and `From<DbError>`. Which one a call means follows from its arguments. `impl Display for T`, for all types, is not possible.
+
 ### Extension Methods
 
-Add methods to any type, including built-in types. Constrained by interface bounds.
+Add methods to any type, including built-in types. Constrained by interface bounds. One capital letter in the type, as in `[T]`, is a type parameter.
 
 ```typhoon
 extend [T] where T: Ord {
-  fn median(&self) -> Option<&T> {
-    if self.is_empty() { return None }
-    let sorted = self.sorted()
-    Some(&sorted[sorted.len() / 2])
+  fn largest(&self) -> Option<T> {
+    let mut largest = self[0]?
+    for x in self { if x.cmp(largest) > 0 { largest = x } }
+    Some(largest)
   }
 }
 ```
@@ -450,6 +462,17 @@ let raw: Int32 = uid.0
 fn get_user(id: UserId) -> Option<User> { ... }
 // get_user(ProductId(42))  ← compile error: type mismatch
 ```
+
+`UserId(n)` is also a pattern. A newtype gets methods of its own with `extend` or `impl`.
+
+### Constants
+
+```typhoon
+const MAX_USERS: Int32 = 100
+const LIMITS: [Int32] = [MAX_USERS, MAX_USERS * 2]
+```
+
+A constant is made of plain values, operators and other constants: no calls and no variables. It can be used in every function, and in a pattern if it is a number, text or `Bool`.
 
 ### Use Declaration
 
@@ -511,7 +534,7 @@ for item in collection {
 
 The loop looks at the collection, which is still there afterwards, unless the body gives away an element that has one owner (see §10). An array of values is gone through as it was when the loop started; an array of things with one owner cannot change during its loop.
 
-Iteration is defined by the `Iter` interface. Built-in collections implement it.
+`for (name, age) in people` takes each element apart; any pattern that always matches will do. Only arrays and ranges can be gone through today. The `Iter` interface for other collections is not built yet.
 
 `for i in 0..4 { }` counts 0, 1, 2, 3: the end is left out, and both ends are worked out once, before the first round. They are integers; `i` gets the wider type of the two.
 
@@ -608,7 +631,9 @@ let greet  = |name: Str| "Hello, {name}"
 let add    = |a, b| a + b       // types inferred from context
 ```
 
-Closures capture bindings by **copy** (shallow). Captured bindings from the enclosing scope are consumed at the point the closure is created. Moving the closure into a `conc` block moves the captures with it.
+The body can be a block, and the result type can be given: `|n: Int32| -> Str { ... }`. `return` leaves the closure. The type is `(Int32, Str) -> Bool`, or `Int32 -> Bool` for one parameter. Functions and variants can be used as values of these types too: `map(names, length)`, `map(ids, Some)`.
+
+A closure captures what its body names by the rules of a `conc` block (§11): it has its own copy of each value, made when the closure is made, and things with one owner are given away to it. It cannot assign to what it captured. It can run more than once, so it cannot give away or finish what it owns. Function values of one type have one owner if any closure of that type in the program owns something.
 
 ### Pipe Expression
 
@@ -643,6 +668,8 @@ let company = { ...company, ceo: { ...company.ceo, age: 46 } }
 let cart = { ...cart, items: [...cart.items, new_item] }
 ```
 
+The same name can only be declared again in the same block by a merge of itself, as above.
+
 Merge is not a general mutation mechanism. It produces a new value from an old one. The compiler optimizes this to in-place mutation when no other name can see the old value.
 
 ### Try Expression (`?`)
@@ -669,11 +696,10 @@ let (user, orders) = join {
 ```
 
 Semantics:
-- `join` is a language construct, not a macro or method.
-- All arms must consume the same set of external live bindings, same rule as `match` and `select`.
+- `join` is a language construct, not a macro or method. It is a name everywhere but before `{`.
+- It takes two or more values. Each arm is a task, so it follows the rules of `conc` (§11): what has one owner can go to one arm only, and `return` and `?` cannot leave the function from inside an arm.
 - `join` returns all arm results; it does not implicitly cancel sibling arms.
 - `join?` is deferred.
-- For IO, the compiler can batch kernel submissions and resume once every arm completes.
 
 ### Field Access
 
@@ -723,6 +749,8 @@ Ok(v), Err(e)              // enum variant + payload binding
 Some(n), None              // Option variants
 [first, ..rest]            // array head/tail destructure
 [a, b, c]                  // fixed-length array destructure
+[first, .., last]          // `..` once per array, with a name or without; a name gets its own array
+Move { x, y: height }      // field y under another name
 Ok(n) if n > 0             // guard — pattern with additional condition
 None | Err(_)              // or-pattern — match either
 ```
@@ -947,8 +975,9 @@ Scheduling is cooperative at I/O operations (blocked `chan.recv()`, blocked `cha
 `chan<T>` is a typed, bounded channel. Sending copies a value, and gives away a thing with one owner. Without a capacity it has room for 64 messages.
 
 ```typhoon
-let ch = chan<Int32>()           // unbuffered (capacity 0)
-let ch = chan<Int32>(16)         // buffered (capacity 16)
+let ch = chan<Int32>()           // room for 64
+let ch = chan<Int32>(16)         // room for 16
+let ch = chan<Int32>(0)          // no room: send waits until somebody receives
 
 // Send — blocks if channel is full
 ch.send(value)             // Bool: false if the channel is closed
@@ -991,13 +1020,14 @@ Wait on multiple channels simultaneously. The first ready operation wins.
 
 ```typhoon
 select {
+  // val is what ch_a.recv() returns: Option<T>, None if the channel is closed and empty
   recv(ch_a) |> |val| handle_a(val),
   recv(ch_b) |> |val| handle_b(val),
   default    => {}    // non-blocking: proceed immediately if nothing ready
 }
 ```
 
-`select` without `default` blocks until at least one channel is ready.
+`select` without `default` blocks until at least one channel is ready. If several are, a random one is taken, so none can be left out for ever. A closed channel is always ready: leave it out once it gave `None`. `select` is an expression like `match`. Only `recv` can be selected, not `send`. `try_send` to a channel without room does not see a task that waits in `select`; use `send` there.
 
 ### A Complete Concurrency Example
 
@@ -1582,7 +1612,7 @@ LLVM Passes      inlining, vectorization, loop optimizations
     ↓
 **Static Interface Resolution (Monomorphization)**
 
-To maintain Maximum Throughput, Typhoon will not use VTables or runtime dynamic dispatch for interfaces.
+To maintain Maximum Throughput, Typhoon does not use VTables. An interface value is an enum of the types that the program turns into one, and a call of its method is a `match` on that. Function values work the same way: an enum of all closures and functions of that type, with what each captured.
 
 *   **Compile-Time Expansion:** When a function uses a generic bound (e.g., `T: Display`), the compiler generates a unique version of that function for every concrete type used in the program.
 *   **Inlining Potential:** Because the concrete type is known at the call site, LLVM can inline interface methods directly into the caller. This removes the branch-prediction penalty of a virtual call.
@@ -1797,7 +1827,7 @@ Tier 3 (ecosystem):
 
 The following concerns are identified but deferred. They do not block the implementation phases above, but must be resolved before a stable 1.0 release.
 
-**Recursive data structures.** A `struct Node { children: [Node] }` requires the compiler to handle types of unknown size. The canonical solution is to require heap indirection at the recursive position: `children: [ref Node]`. This should be a compiler error with a helpful message ("recursive types must use ref at the recursive position") rather than undefined behavior.
+**Recursive data structures (RESOLVED).** A type that holds itself directly, or in an `Option`, is a compile error that says to use an array: `struct Node { children: [Node] }` works.
 
 **`select` ownership semantics.** `select` waits on multiple channels simultaneously. If two channels become ready simultaneously, one is chosen and the other is not. Only the chosen arm runs, so the arms follow the same rules as those of `match`.
 

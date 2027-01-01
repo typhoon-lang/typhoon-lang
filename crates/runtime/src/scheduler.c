@@ -230,15 +230,15 @@ static _Atomic(int) sched_shutdown_flag;
 static _Atomic(int) active_coros;
 _Atomic(uint32_t) ty_preempt_tick; /* counts timer ticks; compiled loops look at it too */
 
-/* Global channel registry. Shutdown closes all channels to wake parked coros.
- * Without this, shutdown drain loop can hang forever when only chan_park'd
- * coroutines remain. */
 struct Select {
     TyCoro* coro;
     Watcher* watchers;
     _Atomic(int) woken; /* whoever sets it wakes the task */
 };
 
+/* Global channel registry. Shutdown closes all channels to wake parked coros.
+ * Without this, shutdown drain loop can hang forever when only chan_park'd
+ * coroutines remain. */
 static TyMutex all_chans_lock;
 static struct TyChan* all_chans_head;
 

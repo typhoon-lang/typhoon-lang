@@ -144,6 +144,10 @@ PATTERNS = {
 }
 
 SMALL = {
+    "use of several": c("return f(2) - 2;", 0, "use std::{io::{File, open}, buf::Buf} fn f(n: Int32) -> Int32 { return n; }"),
+    "arm that leaves": c("let mut n = 0; while true { match n { 5 => break, 2 => { n += 2; continue; } _ => { n += 1; } } } return n - 5;"),
+    "arm that returns": c("match 1 { 2 => return 3, 1 => return 0, _ => return 4 } return 5;"),
+    "reference": c("let xs = [1, 2]; let p = &xs; return len(&xs) + p.len() - 4;", 0, "fn len(xs: &[Int32]) -> Int32 { return xs.len(); }"),
     "constant": c("return MAX - 10;", 0, "const MAX: Int32 = 10;"),
     "constant of constants": c("return B - 21;", 0, "const B: Int32 = A * 2 + 1; const A: Int32 = 10;"),
     "constant in a pattern": c("match 7 { LUCKY => { return 0; } _ => { return 1; } }", 0, "const LUCKY: Int32 = 7;"),
@@ -171,6 +175,12 @@ SMALL = {
 }
 
 CHANNELS = {
+    "join": c('let (a, b) = join { half(8), text("x") }; if b == "x" { return a - 4; } return 1;', 0, "fn half(n: Int32) -> Int32 { return n / 2; }"),
+    "join runs at the same time": c("let a = chan<Int32>(0); let b = chan<Int32>(0); let (x, y, z) = join { give(a, 1, b), give(b, 2, a), 3 }; return x * 100 + y * 10 + z - 213;", 0, "fn give(to: chan<Int32>, n: Int32, from: chan<Int32>) -> Int32 { conc { to.send(n); } if let Some(m) = from.recv() { return m; } return 9; }"),
+    "join in a join": c("let ((a, b), c) = join { join { 1, 2 }, 3 }; return a + b + c - 6;"),
+    "join gives an owned value": c('let (a, n) = join { made(), 1 }; a.push_str("b"); return a.length() as Int32 - 2;', 0, 'use std::buf::Buf; fn made() -> Buf { let b = Buf {}; b.push_str("a"); return b; }'),
+    "join of one": c("let a = join { 1 }; return a;", "reject"),
+    "join as a name": c("let join = 3; return join - 3;"),
     "select": c("let a = chan<Int32>(); let b = chan<Str>(); b.send(\"x\"); select { recv(a) |> |v| { return 1; }, recv(b) |> |v| { match v { Some(s) => { if s == \"x\" { return 0; } return 2; } None => { return 3; } } } }"),
     "select default": c("let a = chan<Int32>(); select { recv(a) |> |v| { return 1; }, default => { return 0; } }"),
     "select waits": c("let a = chan<Int32>(); let b = chan<Int32>(); conc { b.send(5); } select { recv(a) |> |v| { return 1; }, recv(b) |> |v| { if let Some(5) = v { return 0; } return 2; } }"),
@@ -184,6 +194,13 @@ CHANNELS = {
     "capacity of text": c('let ch = chan<Int32>("2"); return 0;', "reject"),
     "negative capacity": c("let n = 0 - 1; let ch = chan<Int32>(n); return 0;", TRAP),
     "tuples through select": c('let a = chan<(Int32, Str)>(); a.send((3, "x")); select { recv(a) |> |v| { if let Some((n, s)) = v { return n - 3; } return 1; } }'),
+}
+
+STD = {
+    "std Ord": c('if top([3, 9, 4], 0) == 9 && top(["b", "abc", "bb"], "") == "bb" && top([-5 as Int64], -7 as Int64) == -5 { return 0; } return 1;', 0, "use std::ord::Ord; fn top<T: Ord>(xs: [T], start: T) -> T { let mut m = start; for x in xs { if x.cmp(m) > 0 { m = x; } } return m; }"),
+    "std Ord of text": c('return "a".cmp("b") * 100 + "ab".cmp("a") * 10 + "a".cmp("a") + 90;', 0, "use std::ord::Ord;"),
+    "std Display": c('let all: [Display] = [1, "two", true, P { a: 3, s: "x" }]; let mut out = ""; for x in all { out = out + x.show() + " "; } if out == "1 two true P3 " { return 0; } return 1;', 0, 'use std::display::Display; impl Display for P { fn show(&self) -> Str { return "P{self.a}"; } }'),
+    "std From": c('match run() { Err(Bad(s)) => { if s == "code 2" { return 0; } return 1; } Ok(n) => { return 2; } }', 0, 'use std::from::From; enum E { Bad(Str) } impl From<Int32> for E { fn from(n: Int32) -> E { return Bad("code {n}"); } } fn no() -> Result<Int32, Int32> { return Err(2); } fn run() -> Result<Int32, E> { return Ok(no()?); }'),
 }
 
 HARD = {
@@ -223,4 +240,4 @@ HARD = {
     "select with text in rounds": c('let a = chan<Str>(1); let b = chan<Str>(1); conc { let mut i = 0; while i < 500 { a.send(text("aa") + "b"); i += 1; } a.close(); } conc { let mut i = 0; while i < 500 { b.send(text("c")); i += 1; } b.close(); } let mut n: Int64 = 0; let mut open = 2; while open > 0 { select { recv(a) |> |v| { match v { Some(s) => { n += s.length(); } None => { open = 0; } } }, recv(b) |> |v| { match v { Some(s) => { n += s.length(); } None => { open = 0; } } } } } if n > 0 { return 0; } return 1;'),
 }
 
-CASES = HARD | GENERICS | INTERFACES | CLOSURES | TUPLES | PATTERNS | SMALL | CHANNELS
+CASES = STD | HARD | GENERICS | INTERFACES | CLOSURES | TUPLES | PATTERNS | SMALL | CHANNELS

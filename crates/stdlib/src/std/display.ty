@@ -1,0 +1,16 @@
+namespace std::display
+
+use std::buf::Buf;
+
+interface Display {
+    fn show(&self) -> Str
+}
+
+impl Display for Str { fn show(&self) -> Str { return self; } }
+impl Display for Bool { fn show(&self) -> Str { return "{self}"; } }
+impl Display for Int8 { fn show(&self) -> Str { return "{self}"; } }
+impl Display for Int16 { fn show(&self) -> Str { return "{self}"; } }
+impl Display for Int32 { fn show(&self) -> Str { return "{self}"; } }
+impl Display for Int64 { fn show(&self) -> Str { return "{self}"; } }
+impl Display for Float32 { fn show(&self) -> Str { return "{self}"; } }
+impl Display for Float64 { fn show(&self) -> Str { return "{self}"; } }

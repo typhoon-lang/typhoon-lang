@@ -15,7 +15,7 @@ Build first: `cargo build && cargo build -p typhoon-stdlib && cargo build --rele
 - `correctness/formal/`: TLA+ models of the parts of the runtime where the order of
   events matters: a coroutine that parks while it is being woken (`Park`), workers that
   go to sleep while work arrives (`Idle`), stealing work (`Deque`), sending, receiving
-  and closing (`Queue`), when a channel is freed (`Channel`), several tasks that accept
+  and closing (`Queue`), waiting on several channels (`Select`), when a channel is freed (`Channel`), several tasks that accept
   on one listener (`Accept`), and when a socket is closed (`Socket`).
   `TLA_JAR=tla2tools.jar python3 tests/correctness/formal/check.py` tries every order.
   It needs Java 11 or later; without one, run it in a container of the `eclipse-temurin`
@@ -27,6 +27,7 @@ Build first: `cargo build && cargo build -p typhoon-stdlib && cargo build --rele
 - `correctness/language/`: small programs, one per rule of the language, with the exit code
   each must give, or that the compiler must reject it.
   `python3 tests/correctness/language/run.py [NAME ...]`. A bug gets its case here first.
+  `features.py` holds generics, interfaces, closures, tuples, patterns, `select` and `join`.
   `ownership.py` holds the programs that tried to break the ownership rules (spec section 10).
   `memory.py` holds long loops that must not need more and more memory, and values that must
   survive while a loop frees its rounds (spec section 4). A debug build frees them as often as

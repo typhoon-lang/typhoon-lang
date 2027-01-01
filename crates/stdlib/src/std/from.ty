@@ -1,0 +1,6 @@
+namespace std::from
+
+/* `?` uses it to turn an error into the one that the function returns. */
+interface From<T> {
+    fn from(value: T) -> Self
+}

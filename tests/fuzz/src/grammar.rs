@@ -214,6 +214,7 @@ pub fn forms() -> Vec<Form> {
         form!("named fields", I32, [I32, I32], "area(Shape::Box { w: $0, h: $1 })", |v| int32(v[0].i() - v[1].i())),
         form!("two values", I32, [I32, I32], "area(Shape::Line($0, $1))", |v| int32(v[0].i() + v[1].i())),
         form!("constant", I32, [], "FIVE", |_| Some(Int(5))),
+        form!("join", I32, [I32, Str], "{ let (n, r) = join { $0, $1 }; n }", |v| Some(v[0].clone())),
         form!("tuple field", I32, [I32, Str], "($0, $1).0", |v| Some(v[0].clone())),
         form!("a + b * c", I32, [], "1 + 2 * 3", |_| Some(Int(7))),
         form!("a * b + c", I32, [], "2 * 3 + 1", |_| Some(Int(7))),

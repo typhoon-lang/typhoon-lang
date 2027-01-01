@@ -178,6 +178,12 @@ impl Parser {
             name = Some(ns);
         }
         while !self.is_at_end() && self.peek_token().token_type != TokenType::Eof {
+            if self.match_token(TokenType::Use) {
+                let paths = self.use_paths(Vec::new())?;
+                self.match_token(TokenType::Semicolon);
+                declarations.extend(paths.into_iter().map(|path| self.make_decl(DeclarationKind::Use(path))));
+                continue;
+            }
             declarations.push(self.declaration()?);
         }
         Ok(Module {
@@ -225,12 +231,6 @@ impl Parser {
                     type_annotation,
                     initializer,
                 }))
-            }
-            TokenType::Use => {
-                self.advance_token();
-                let path = self.use_path()?;
-                self.consume(TokenType::Semicolon, "Expected ';' after use")?;
-                Ok(self.make_decl(DeclarationKind::Use(path)))
             }
             TokenType::Extern => {
                 self.advance_token(); // consume `extern`
@@ -541,24 +541,33 @@ impl Parser {
         Ok(self.make_decl(DeclarationKind::Newtype { name, type_alias }))
     }
 
-    fn use_path(&mut self) -> Result<UsePath, SimpleError> {
+    /// `a::b`, `a::*` or `a::{b, c::d}`, inside the namespace `segments`.
+    fn use_paths(&mut self, mut segments: Vec<String>) -> Result<Vec<UsePath>, SimpleError> {
         let start_span = self.peek_token().span;
-        let mut segments = Vec::new();
         let mut wildcard = false;
         loop {
             if self.match_token(TokenType::Star) {
                 wildcard = true;
                 break;
             }
+            if !segments.is_empty() && self.match_token(TokenType::LBrace) {
+                let mut paths = Vec::new();
+                while self.peek_token().token_type != TokenType::RBrace {
+                    paths.extend(self.use_paths(segments.clone())?);
+                    if !self.match_token(TokenType::Comma) {
+                        break;
+                    }
+                }
+                self.consume(TokenType::RBrace, "Expected '}' after the names")?;
+                return Ok(paths);
+            }
             segments.push(self.identifier_with_span()?.name);
             if !self.match_token(TokenType::PathSep) {
                 break;
             }
         }
-        Ok(self.make_spanned_with_span(
-            UsePathKind { segments, wildcard },
-            start_span.join(self.last_token_span()),
-        ))
+        let span = start_span.join(self.last_token_span());
+        Ok(vec![self.make_spanned_with_span(UsePathKind { segments, wildcard }, span)])
     }
 
     fn namespace_path(&mut self) -> Result<String, SimpleError> {
@@ -907,6 +916,10 @@ impl Parser {
                 expr: Box::new(expr),
             }));
         }
+        // `&x` looks at `x`, which is what every use does.
+        if self.match_token(TokenType::BitwiseAnd) {
+            return self.unary();
+        }
         if self.match_token(TokenType::LogicalNot) {
             let expr = self.unary()?;
             return Ok(self.make_expr(start, ExpressionKind::UnaryOp {
@@ -922,6 +935,11 @@ impl Parser {
             TokenType::IntLit | TokenType::FloatLit => {
                 let expr = self.number(false)?;
                 self.primary_postfix(expr)
+            }
+            TokenType::Identifier
+                if self.peek_token().lexeme == "join" && self.peek_ahead(1).token_type == TokenType::LBrace =>
+            {
+                self.join()
             }
             TokenType::StrLit => {
                 let token = self.advance_token();
@@ -1186,11 +1204,11 @@ impl Parser {
                 self.consume(TokenType::BitwiseOr, "Expected '|value|' after '|>'")?;
                 let pattern = self.parse_pattern_atom()?;
                 self.consume(TokenType::BitwiseOr, "Expected '|' after the name of the value")?;
-                let body = self.expression()?;
+                let body = self.arm_body()?;
                 bodies.push((pattern, body));
             } else if token.token_type == TokenType::Identifier && token.lexeme == "default" && default.is_none() {
                 self.consume(TokenType::MatchArm, "Expected '=>' after 'default'")?;
-                default = Some(self.expression()?);
+                default = Some(self.arm_body()?);
             } else {
                 return Err(error("Expected `recv(channel) |> |value| ...` or one `default => ...`", token.span));
             }
@@ -1297,7 +1315,7 @@ impl Parser {
                 guard = Some(self.expression()?);
             }
             self.consume(TokenType::MatchArm, "Expected '=>' in match arm")?;
-            let body = self.expression()?;
+            let body = self.arm_body()?;
             let arm_span = pattern.span.join(body.span);
             arms.push(self.make_spanned_with_span(
                 MatchArmKind {
@@ -1319,6 +1337,72 @@ impl Parser {
             },
             start_span.join(end_span),
         ))
+    }
+
+    /// A value, or a statement that leaves, such as `break`.
+    fn arm_body(&mut self) -> Result<Expression, SimpleError> {
+        if !matches!(self.peek_token().token_type, TokenType::Return | TokenType::Break | TokenType::Continue) {
+            return self.expression();
+        }
+        let leave = self.statement()?;
+        let span = leave.span;
+        Ok(self.make_block(vec![leave], span))
+    }
+
+    /// `join { a(), b() }`: a task for each value, and a tuple once all are there.
+    fn join(&mut self) -> Result<Expression, SimpleError> {
+        let start = self.advance_token().span;
+        self.consume(TokenType::LBrace, "Expected '{' after 'join'")?;
+        let (mut statements, mut waits, mut patterns, mut values) = (vec![], vec![], vec![], vec![]);
+        while self.peek_token().token_type != TokenType::RBrace {
+            let value = self.expression()?;
+            let (span, id) = (value.span, value.id.0);
+            let (chan, got) = (format!("__ty_join{id}"), format!("__ty_joined{id}"));
+            let node = |kind| self.make_spanned_with_span(kind, span);
+            let name = |name: &str| Identifier { name: name.to_string(), span };
+            let pattern = |name| self.make_spanned_with_span(PatternKind::Identifier(name), span);
+            let method = |method: &str, args| {
+                let base = Box::new(self.identifier_expr(&chan, span));
+                let func = Box::new(node(ExpressionKind::FieldAccess { base, field: name(method) }));
+                node(ExpressionKind::Call { func, args })
+            };
+            let one = node(ExpressionKind::Literal(Literal { kind: LiteralKind::Int(1, None), span }));
+            let func = Box::new(self.identifier_expr("chan", span));
+            statements.push(self.make_stmt(StatementKind::LetBinding {
+                mutable: false,
+                pattern: pattern(name(&chan)),
+                type_annotation: None,
+                initializer: node(ExpressionKind::Call { func, args: vec![one] }),
+                else_block: None,
+            }));
+            let send = self.make_stmt(StatementKind::Expression(method("send", vec![value])));
+            let body = Block { statements: vec![send], trailing_expression: None, span, block_id: self.alloc_id() };
+            statements.push(self.make_stmt(StatementKind::Conc { body }));
+            waits.push(method("recv", vec![]));
+            let payload = Some(Box::new(pattern(name(&got))));
+            let some = PatternKind::EnumVariant { enum_name: name(""), variant_name: name("Some"), payload };
+            patterns.push(self.make_spanned_with_span(some, span));
+            values.push(self.identifier_expr(&got, span));
+            if !self.match_token(TokenType::Comma) {
+                break;
+            }
+        }
+        self.consume(TokenType::RBrace, "Expected '}' after 'join'")?;
+        let span = start.join(self.last_token_span());
+        if values.len() < 2 {
+            return Err(SimpleError { code: "E1000".to_string(), message: "`join` needs two or more values".to_string(), span });
+        }
+        let value = Box::new(self.make_spanned_with_span(tuple_kind(waits, span)?, span));
+        let pattern = self.make_spanned_with_span(tuple_pattern(patterns, span), span);
+        let all = self.make_spanned_with_span(tuple_kind(values, span)?, span);
+        // The channels are never closed.
+        let rest = self.make_spanned_with_span(PatternKind::Wildcard, span);
+        let never = self.make_spanned_with_span(ExpressionKind::Placeholder("__ty_unreachable".to_string()), span);
+        let arms = [(pattern, all), (rest, never)]
+            .map(|(pattern, body)| self.make_spanned_with_span(MatchArmKind { pattern, guard: None, body }, span));
+        let whole = self.make_spanned_with_span(ExpressionKind::Match { expr: value, arms: arms.into() }, span);
+        let block = Block { statements, trailing_expression: Some(Box::new(whole)), span, block_id: self.alloc_id() };
+        Ok(self.make_spanned_with_span(ExpressionKind::Block(block), span))
     }
 
     fn interface_decl(&mut self) -> Result<Declaration, SimpleError> {
@@ -1544,12 +1628,20 @@ impl Parser {
             let name = self.identifier_with_span()?.name;
             match name.as_str() {
                 // Not a keyword token: it lexes as an identifier.
-                "ref" => ("Ref".to_string(), vec![self.single_type()?]),
+                "ref" => {
+                    let inner = self.single_type()?;
+                    if inner.node.name == "Ref" {
+                        return Ok(inner);
+                    }
+                    ("Ref".to_string(), vec![inner])
+                }
                 "chan" => {
                     self.consume(TokenType::LessThan, "Expected '<T>' after 'chan' keyword in type")?;
                     let inner = self.parse_type()?;
                     self.close_angle("Expected '>' after channel type")?;
-                    ("Chan".to_string(), vec![inner])
+                    // A channel is always shared: `chan<T>` is `ref chan<T>`.
+                    let chan = TypeKind { name: "Chan".to_string(), generic_args: vec![inner] };
+                    ("Ref".to_string(), vec![self.make_spanned_with_span(chan, start.join(self.last_token_span()))])
                 }
                 "Self" if !self.self_type_stack.is_empty() => {
                     return Ok(self.self_type_stack.last().cloned().unwrap());

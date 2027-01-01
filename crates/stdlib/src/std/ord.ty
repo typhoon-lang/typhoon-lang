@@ -1,0 +1,31 @@
+namespace std::ord
+
+/* Less than 0 if `self` comes first, more than 0 if `other` does, 0 if neither. */
+interface Ord {
+    fn cmp(&self, other: &Self) -> Int32
+}
+
+impl Ord for Int8 { fn cmp(&self, other: &Int8) -> Int32 { return (self as Int64).cmp(other as Int64); } }
+impl Ord for Int16 { fn cmp(&self, other: &Int16) -> Int32 { return (self as Int64).cmp(other as Int64); } }
+impl Ord for Int32 { fn cmp(&self, other: &Int32) -> Int32 { return (self as Int64).cmp(other as Int64); } }
+
+impl Ord for Int64 {
+    fn cmp(&self, other: &Int64) -> Int32 {
+        if self < other { return -1; }
+        if self > other { return 1; }
+        return 0;
+    }
+}
+
+/* By the value of each byte, and a text before the longer ones that start with it. */
+impl Ord for Str {
+    fn cmp(&self, other: &Str) -> Int32 {
+        let mut i: Int64 = 0;
+        while i < self.length() && i < other.length() {
+            let order = (self.at(i) as Int64 & 255).cmp(other.at(i) as Int64 & 255);
+            if order != 0 { return order; }
+            i += 1;
+        }
+        return self.length().cmp(other.length());
+    }
+}

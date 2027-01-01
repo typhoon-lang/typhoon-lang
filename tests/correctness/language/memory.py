@@ -26,6 +26,10 @@ fn ends(s: Str, n: Int32) -> Bool { let t = num(n); let mut i = 0 as Int64; whil
 """
 
 GROWS = {
+    'closure': ('let mut i = 0; let mut n = 0; while i < 100000 { let s = long(i); let f = |x: Int32| -> Bool { return ends(s, x); }; if !f(i) { return 1; } i += 1; } return 0;',),
+    'interface value': ('let mut i = 0; let mut last: Size = 0; while i < 100000 { let s: Size = long(i); if s.size() < 700 { return 1; } last = s; i += 1; } return last.size() - 705;', 'interface Size { fn size(&self) -> Int32 } impl Size for Str { fn size(&self) -> Int32 { return self.length() as Int32; } } impl Size for Int32 { fn size(&self) -> Int32 { return 0; } }'),
+    'select': ('let a = chan<Str>(4); let b = chan<Str>(0); conc { let mut i = 0; while i < 50000 { a.send(long(i)); i += 1; } a.close(); } conc { let mut i = 0; while i < 50000 { b.send(long(i)); i += 1; } } let mut n = 0; while n < 50000 { select { recv(a) |> |v| { if let Some(s) = v { if s.length() < 700 { return 1; } } }, recv(b) |> |v| { if let Some(s) = v { n += 1; if s.length() < 700 { return 2; } } } } } return 0;',),
+    'tuples and patterns': ('let mut i = 0; while i < 100000 { let (s, n) = (long(i), i); match [s, "x"] { [a, ..rest] => { if !ends(a, n) { return 1; } } [] => { return 2; } } i += 1; } return 0;',),
     'while': ('let mut i = 0; while i < 100000 { let s = long(i); if !ends(s, i) { return 1; } i += 1; } return 0;',),
     'while true': ('let mut i = 0; while true { let s = long(i); i += 1; if i == 100000 { break; } if !ends(s, i - 1) { return 1; } } return 0;',),
     'for': ('let mut xs = [0]; while xs.len() < 100000 { xs += 1; } let mut n = 0; for x in xs { let s = long(n); n += x; if s.length() < 700 as Int64 { return 1; } } return 0;',),
@@ -117,6 +121,8 @@ STAYS = {
 TCP = ' let net = Network {}; let Ok(l) = net.listen("127.0.0.1:%d") else { return 90; }; '
 ECHO = 'fn hear(s: Socket) -> Str { let Ok(b) = s.read(99) else { return ""; }; return b.toStr(); } fn say(s: Socket, t: Str) -> Bool { let Ok(n) = s.write(t) else { return false; }; return true; } '
 CLOSES = {
+    'files in closures': ('let mut i = 0; while i < 9000 { @F let put = |s: Str| f.write(s); let Ok(n) = put("x") else { return 1; }; i += 1; } return 0;',),
+    'files in interface values': ('let mut i = 0; while i < 9000 { @F let out: Out = f; out.put("x"); i += 1; } return 0;', 'interface Out { fn put(&self, s: Str) } impl Out for File { fn put(&self, s: Str) { self.write(s); } }'),
     'files in a loop': ('let mut i = 0; while i < 9000 { @F i += 1; } return 0;',),
     'files replaced': ('@F let mut keep = f; let mut i = 0; while i < 9000 { @F keep = f; i += 1; } let Ok(n) = keep.write("x") else { return 1; }; return 0;',),
     'files in recursion': ('go(9000); return 0;', 'fn go(n: Int32) { if n == 0 { return; } let Ok(f) = open("@P", 4) else { ty_fail(); return; }; go(n - 1); } fn ty_fail() { let c = chan<Int32>(); c.recv(); }'),

@@ -33,6 +33,22 @@ void slab_arena_on_free(SlabArena* arena, void (*fn)(void*), void* ptr);
 /* Takes back one such request, the latest. Returns 0 if there is none. */
 int  slab_arena_cancel(SlabArena* arena, void (*fn)(void*), void* ptr);
 
+/* ── Loop rounds (see ty_mem.c) ─────────────────────────────────────────────── */
+
+/* Where the arena was when a loop began: 6 words in types.rs. */
+typedef struct TyRounds {
+    void *page, *start, *oversized, *on_free;
+    size_t grown, limit;
+} TyRounds;
+
+void ty_rounds_enter(SlabArena* arena, TyRounds* r);
+int  ty_rounds_full(SlabArena* arena, TyRounds* r); /* worth freeing now? */
+void ty_rounds_free_begin(SlabArena* arena, TyRounds* r);
+void ty_rounds_free_end(SlabArena* arena, TyRounds* r);
+/* For the TyCopyFn of something registered with slab_arena_on_free. Returns 1 if
+ * the value is being kept, not copied; then `ptr` is not freed with the round. */
+int  slab_arena_keep(SlabArena* arena, void* ptr);
+
 /* Helper: map allocation size to runtime size class (exported for scheduler) */
 int32_t    size_to_class(size_t size);
 
@@ -124,6 +140,7 @@ typedef struct TyArray {
      * language, so a shared one is copied before it is changed. */
     _Atomic(int32_t) shared;
     TyCopyFn copy_elem; /* NULL when elements hold no task memory */
+    struct TyArray* next_kept; /* NULL except while a loop frees its rounds */
 } TyArray;
 
 /* data == NULL: the caller fills in arr->data */

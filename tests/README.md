@@ -27,6 +27,9 @@ Build first: `cargo build && cargo build -p typhoon-stdlib && cargo build --rele
   each must give, or that the compiler must reject it.
   `python3 tests/correctness/language/run.py [NAME ...]`. A bug gets its case here first.
   `ownership.py` holds the programs that tried to break the ownership rules (spec section 10).
+  `memory.py` holds long loops that must not need more and more memory, and values that must
+  survive while a loop frees its rounds (spec section 4). A debug build frees them as often as
+  it can and overwrites or unmaps what it freed, so a lost pointer shows.
 - Unit and stress tests stay in the crates that build them:
   `cargo test -p typhoon-compiler` and `cargo test -p typhoon-runtime -- --test-threads=1`
   (sources in `crates/runtime/test/`).

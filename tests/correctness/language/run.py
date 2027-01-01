@@ -1,5 +1,6 @@
-"""Runs each program in cases.py and ownership.py. A program that must be rejected needs a message, not a
-crash or an error from clang. Usage: python3 tests/correctness/language/run.py [NAME ...]"""
+"""Runs each program in cases.py, ownership.py and memory.py. A program that must be rejected needs a message,
+not a crash or an error from clang. Usage: python3 tests/correctness/language/run.py [NAME ...]"""
+import ctypes
 import os
 import re
 import subprocess
@@ -7,16 +8,45 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
+import memory
 import ownership
 from cases import CASES, PROLOGUE, REJECT
 
 CASES = {name: (PROLOGUE, *case) for name, case in CASES.items()}
 CASES |= {f"attack: {name}": (ownership.PROLOGUE, *case) for name, case in ownership.CASES.items()}
+CASES |= {f"stays: {name}": (memory.PROLOGUE, body, 0, *more) for name, (body, *more) in memory.STAYS.items()}
+CASES |= {f"grows: {name}": (memory.PROLOGUE, body, 0, *more) for name, (body, *more) in memory.GROWS.items()}
+MAX_MB = 40  # for the programs in memory.GROWS
 
 TYC = os.path.abspath(os.environ.get("TY_BIN", "target/debug/tyc"))
 
 
-def run(folder, number, prologue, body, want, declarations="", stdin=b"", check=None):
+# Linux counts the memory of the process that starts a program as the program's own, so a small one starts it.
+SMALL = """import os, signal, sys
+program = os.posix_spawn(sys.argv[1], sys.argv[1:], os.environ)
+signal.signal(signal.SIGALRM, lambda *_: os.kill(program, signal.SIGKILL))
+signal.alarm(60)
+_, status, usage = os.wait4(program, 0)
+print(os.waitstatus_to_exitcode(status), usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))"""
+
+
+def peak_mb(program):
+    """Runs a program to its end: its exit code, and the most memory it had at any time."""
+    if os.name != "nt":
+        ran = subprocess.run([sys.executable, "-c", SMALL, program], capture_output=True, text=True)
+        code, peak = map(int, ran.stdout.split())
+        return code, peak // 2**20
+    p = subprocess.Popen([program], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        p.wait(60)
+    finally:
+        p.kill()
+    counters = (ctypes.c_size_t * 9)()  # PROCESS_MEMORY_COUNTERS; [1] is PeakWorkingSetSize
+    ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(int(p._handle)), counters, ctypes.sizeof(counters))
+    return p.returncode, counters[1] // 2**20
+
+
+def run(folder, number, prologue, body, want, declarations="", stdin=b"", check=None, peak=False):
     source, program = os.path.join(folder, f"c{number}.ty"), os.path.join(folder, f"c{number}.exe")
     path = os.path.join(folder, f"c{number}").replace("\\", "/")
     for file in "f", "g":
@@ -31,6 +61,9 @@ def run(folder, number, prologue, body, want, declarations="", stdin=b"", check=
             if "panicked" in message:
                 return "the compiler crashes", message
             return (REJECT if re.search(r"error \[E\d+\]", message) else "clang fails"), message
+        if peak:
+            code, mb = peak_mb(program)
+            return (f"{mb} MB of memory" if code == want and mb > MAX_MB else code), ""
         ran = subprocess.run([program], input=stdin, capture_output=True, timeout=10)
         output = ran.stdout.decode(errors="replace")
         if ran.returncode == want and check and not check(output):
@@ -43,7 +76,7 @@ def run(folder, number, prologue, body, want, declarations="", stdin=b"", check=
 names = sys.argv[1:] or list(CASES)
 failed = 0
 with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor() as pool:
-    jobs = [(name, pool.submit(run, folder, i, *CASES[name])) for i, name in enumerate(names)]
+    jobs = [(name, pool.submit(run, folder, i, *CASES[name], peak=name.startswith("grows: "))) for i, name in enumerate(names)]
     for name, job in jobs:
         got, output = job.result()
         if got != CASES[name][2]:

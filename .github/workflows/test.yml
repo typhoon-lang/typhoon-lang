@@ -126,6 +126,14 @@ jobs:
       - name: Run compute samples
         run: python script/run_ty_samples.py tests/correctness/samples/array_test/main.ty tests/correctness/samples/names_test/main.ty tests/correctness/samples/task_values_test/main.ty tests/correctness/samples/file_test/main.ty tests/correctness/samples/fair_loop_test/main.ty tests/correctness/samples/grep_test/main.ty tests/correctness/samples/regex_test/main.ty tests/correctness/samples/lz4_test/main.ty tests/correctness/samples/lz4_compress_test/main.ty tests/correctness/samples/zlib_test/main.ty
 
+      # On Linux this runs in the job `language`.
+      - name: Rules of the language (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        env:
+          PYTHONUTF8: 1
+        run: python tests/correctness/language/run.py
+
       # ---- Compile and run the network sample ----
       # It connects to itself on :8080 and exits non-zero unless every check passes.
       # stdout -> server.log, stderr -> server-err.log ([sched]/[coro] debug output)
@@ -173,7 +181,9 @@ jobs:
           TLA_JAR="$RUNNER_TEMP/tla2tools.jar" python3 tests/correctness/formal/check.py
       - name: Rules of the language
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 tests/correctness/language/run.py
+        run: |
+          python3 tests/correctness/language/run.py
+          TY_BIN=target/release/tyc python3 tests/correctness/language/run.py
       - name: Fuzz every combination of syntax
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./target/debug/typhoon-fuzz combine | grep -v '^resolve_module'

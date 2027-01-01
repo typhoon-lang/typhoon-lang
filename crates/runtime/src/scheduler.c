@@ -1680,7 +1680,7 @@ struct TyChan* ty_chan_new_in(SlabArena* owner, size_t elem_size, size_t cap) {
 
 void ty_copy_chan(SlabArena* arena, void* slot) {
     struct TyChan* ch = *(struct TyChan**)slot;
-    if (!ch) return;
+    if (!ch || slab_arena_keep(arena, ch)) return;
     ty_chan_retain(ch);
     slab_arena_on_free(arena, release_chan, ch);
 }

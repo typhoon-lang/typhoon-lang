@@ -253,7 +253,7 @@ A type is *size-dynamic* if it can grow at runtime (growable arrays `[T]` with `
 | `let mut` | size-stable    | **heap**   |
 | `let mut` | size-dynamic   | **heap**   |
 
-The programmer never writes `new`, `Box`, `alloc`, or `free`. Memory is freed at the latest when its task ends, and earlier where the compiler sees that nothing uses it.
+The programmer never writes `new`, `Box`, `alloc`, or `free`. Memory is freed at the latest when its task ends, and in a loop already between two rounds (see below).
 
 ```typhoon
 let point  = Point { x: 1.0, y: 2.0 }  // stack — immutable, size-stable
@@ -277,6 +277,19 @@ Within a slab, a **size-class free list** handles mid-task deallocation of what 
 - Objects larger than 512 bytes are tracked individually.
 
 At task end, the entire slab is reclaimed in a single operation — resetting the bump pointer to zero. No per-object free is required for task-scoped data.
+
+**Loop rounds.** Each round of a loop is a region of its own. When a round ends, only the variables from outside the loop can still hold something it allocated. Those values stay, and the rest of the region is released:
+
+```typhoon
+let mut longest = ""
+while true {
+  let Ok(data) = socket.read(4096) else { break }
+  let line = data.toStr()
+  if line.length() > longest.length() { longest = line }
+}   // the round is over: `longest` stays, all other lines go
+```
+
+So a server can run for years in one task. There is nothing to write for it, and no rule to follow. To find what stays, the runtime follows only the variables that the loop mentions, never the whole slab, and only once the rounds have allocated at least 64 KB and twice as much as it had to follow the last time. A loop that allocates nothing does not do any of this. Other tasks are not involved.
 
 There is **no global heap contention**. Tasks never share slab memory except through channel transfer or `ref T`.
 
@@ -912,7 +925,7 @@ conc { log.write("started") }
 
 **Isolation.** Two tasks never share anything that can change. A task cannot assign to a variable from outside: it has its own copy, and sends a result on a channel. A task that waits for a variable to change, as in `while !stop {}`, therefore never ends.
 
-What a task allocates stays in memory until the task ends. Give each piece of a long job its own task.
+What a task allocates is freed when the task ends, and what a loop allocates between its rounds (§4). A task that recurses instead of looping keeps everything until it ends.
 
 Coroutines are **stackful** — each has its own 128 KB stack, of which only the pages it touches take up memory, below which a guard page turns an overflow into an error message. Stacks and the start of each task's slab are allocated in blocks of 64 tasks. They are multiplexed onto a fixed pool of OS threads by the M:N scheduler (one thread per hardware core by default).
 
@@ -1517,6 +1530,7 @@ Virtual address space per task:
   bump_ptr starts at slab_start
   Allocation = bump_ptr += align_up(size); return old bump_ptr
   Early free  = return to size-class free list
+  Loop round  = move what outer variables hold, bump_ptr = where the loop began
   Task death = bump_ptr = slab_start (entire slab reclaimed in one op)
 ```
 

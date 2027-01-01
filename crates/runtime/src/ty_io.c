@@ -4,7 +4,7 @@
  * Thin syscall wrappers only. All formatting/buffering done in Typhoon stdlib.
  *
  * Per-instance handles:
- *   TyStdout — holds Buf* for accumulated output
+ *   TyStdout — holds nothing; each task prints from its own buffer
  *   TyStdin  — placeholder (reserved for future buffered read state)
  *
  * Syscall wrappers:
@@ -49,7 +49,7 @@
 /* ── Per-instance struct definitions ─────────────────────────────────────── */
 
 struct TyStdout {
-    Buf* buf;
+    char unused;
 };
 
 struct TyStdin {
@@ -485,16 +485,10 @@ void __ty_rt__File__seek(void* task, TyFile* self, int64_t offset,
  * ════════════════════════════════════════════════════════════════════════════ */
 
 TyStdout* ty_stdout_new(SlabArena* arena) {
-    int32_t cls_h = size_to_class(sizeof(TyStdout));
-    TyStdout* h = (TyStdout*)slab_alloc(arena, cls_h);
-    h->buf   = ty_buf_new(arena);
-    return h;
-}
-
-void ty_stdout_resetbuf(TyStdout* h) {
-    if (!h || !h->buf) return;
-    h->buf->len = 0;
-    h->buf->data[0] = '\0';
+    /* Holds nothing: each task prints from its own buffer. */
+    (void)arena;
+    static TyStdout the_stdout;
+    return &the_stdout;
 }
 
 Buf* ty_stdout_getbuf(SlabArena* arena, TyStdout* h) {

@@ -422,6 +422,21 @@ mod tests {
     }
 
     #[test]
+    fn a_loop_frees_its_rounds_only_if_they_can_allocate() {
+        let text = |body: &str| compile(&format!("fn f(n: Int32) -> Int32 {{ return n; }} fn main() -> Int32 {{ let mut s = \"\"; let mut xs = [1]; let n = 5; let mut i = 0; {body} return 0; }}"));
+        let freed = |body: &str| text(body).matches("call void @ty_rounds_free_end(").count();
+        assert_eq!(freed("while i < 9 { i += 1; xs[0] = i * n; }"), 0);
+        assert_eq!(freed("for x in xs { i += x; }"), 0);
+        assert_eq!(freed("while i < 9 { i += f(i); }"), 1);
+        assert_eq!(freed("while i < 9 { while n < i { i += 1; } s = \"a\"; i += 1; }"), 1);
+        assert_eq!(freed("while i < 9 { let ys = xs; xs[0] = i; i += 1; }"), 1, "a copy in each round");
+        let kept = text("while i < 9 { s = \"a\"; i += 1; }");
+        let kept = kept.split("@ty_rounds_free_begin(i8* %t").nth(1).unwrap().split("@ty_rounds_free_end").next().unwrap();
+        assert_eq!(kept.matches("call void @ty_copy_str(").count(), 1);
+        assert!(!kept.contains("@ty_copy_array("), "the loop does not mention `xs`");
+    }
+
+    #[test]
     fn a_channel_is_released_when_its_block_ends_unless_it_may_live_on() {
         let drops = |body: &str| {
             let text = compile(&format!("fn keep(c: ref chan<Int32>) -> Int32 {{ return 0; }} fn main() -> Int32 {{ {body} }}"));

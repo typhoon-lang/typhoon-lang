@@ -91,6 +91,21 @@ impl<'a> IrBuilder<'a> {
         Some(name)
     }
 
+    /// Whether `copy_fn` knows everything a value of this type can point to.
+    pub fn copy_fn_is_complete(&self, ty: &str) -> bool {
+        if let Some(layout) = self.reg.enum_layouts.get(ty) {
+            return layout.variants.values().filter_map(|v| v.payload_ty.as_ref()).all(|t| self.copy_fn_is_complete(t));
+        }
+        match ty.strip_prefix("%struct.") {
+            Some(name) if !name.ends_with('*') => self
+                .reg
+                .struct_fields
+                .get(name)
+                .is_some_and(|fields| fields.iter().all(|(_, t)| self.copy_fn_is_complete(t))),
+            _ => ty != "i8*",
+        }
+    }
+
     /// Bytes per channel slot. Copied messages are followed by a pointer to the
     /// memory they own, except `Buf`: see ty_chan_send_copy in scheduler.c.
     pub fn chan_slot_size(&mut self, elem_ty: &str) -> i64 {

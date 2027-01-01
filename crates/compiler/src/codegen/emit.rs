@@ -4,10 +4,25 @@
 //! and expression kinds (literals, calls, binary ops, field access, etc.)
 
 use crate::ast::*;
-use crate::codegen::ir_builder::{IrBuilder};
+use crate::codegen::ir_builder::IrBuilder;
 use crate::codegen::typeregistry::CHAN_TY;
 use crate::flow::{arms_diverge, expr_diverges};
-use crate::free_names::chan_escapes;
+use crate::free_names::{chan_escapes, free_names, free_names_in};
+
+/// Runtime functions that never allocate.
+const NO_ALLOC: [&str; 9] = [
+    "@ty_safepoint(", "@ty_array_get_ptr(", "@ty_array_set(", "@ty_array_own(", "@ty_str_eq(",
+    "@ty_str_len(", "@ty_str_byte(", "@ty_rounds_", "@llvm.",
+];
+
+/// What a loop needs to free the memory of its rounds.
+struct Rounds {
+    place: String,
+    /// What it can change or replace: (function that walks it, type, address).
+    kept: Vec<(String, String, String)>,
+    /// The lines that do it, in case the loop turns out to allocate nothing.
+    lines: Vec<std::ops::Range<usize>>,
+}
 
 // ── Statement emission ────────────────────────────────────────────────────────
 
@@ -239,6 +254,75 @@ impl<'a> IrBuilder<'a> {
         false
     }
 
+    /// Before a loop: remembers how far the task's memory is. Whatever the loop
+    /// changes it reaches through one of `names`, or through `iterated`.
+    fn rounds_enter(&mut self, names: Vec<String>, iterated: Option<&str>) -> Option<Rounds> {
+        let mut kept = Vec::new();
+        for name in names {
+            let Some(slot) = self.locals.get(&name).cloned() else { continue };
+            let ty = self.locals_type.get(&name)?.clone();
+            if !self.copy_fn_is_complete(&ty) {
+                return None;
+            }
+            if let Some(copy) = self.copy_fn(&ty) {
+                kept.push((copy, ty, slot));
+            }
+        }
+        let from = self.lines.len();
+        if let Some(array) = iterated {
+            let slot = self.tmp();
+            self.emit_alloca(&slot, "%struct.TyArray*");
+            self.emit(format!("  store %struct.TyArray* {}, %struct.TyArray** {}", array, slot));
+            kept.push(("ty_copy_array".to_string(), "%struct.TyArray*".to_string(), slot));
+        }
+        let words = self.tmp();
+        self.emit_alloca(&words, "[6 x i64]"); // TyRounds
+        let place = self.tmp();
+        self.emit(format!("  {} = bitcast [6 x i64]* {} to i8*", place, words));
+        let task = self.emit_task_load();
+        self.emit(format!("  call void @ty_rounds_enter(i8* {}, i8* {})", task, place));
+        Some(Rounds { place, kept, lines: vec![from..self.lines.len()] })
+    }
+
+    /// Between two rounds: frees what they allocated, except what is kept.
+    fn rounds_free(&mut self, rounds: &mut Option<Rounds>) {
+        let Some(rounds) = rounds else { return };
+        let from = self.lines.len();
+        let (free, go_on) = (self.label("rounds_free"), self.label("rounds_go_on"));
+        let (full, is_full) = (self.tmp(), self.tmp());
+        let task = self.emit_task_load();
+        let args = format!("(i8* {}, i8* {})", task, rounds.place);
+        self.emit(format!("  {} = call i32 @ty_rounds_full{}", full, args));
+        self.emit(format!("  {} = icmp ne i32 {}, 0", is_full, full));
+        self.emit(format!("  br i1 {}, label %{}, label %{}", is_full, free, go_on));
+        self.emit(format!("{}:", free));
+        self.emit(format!("  call void @ty_rounds_free_begin{}", args));
+        for (copy, ty, slot) in &rounds.kept {
+            let raw = self.tmp();
+            self.emit(format!("  {} = bitcast {}* {} to i8*", raw, ty, slot));
+            self.emit(format!("  call void @{}(i8* {}, i8* {})", copy, task, raw));
+        }
+        self.emit(format!("  call void @ty_rounds_free_end{}", args));
+        self.emit(format!("  br label %{}", go_on));
+        self.emit(format!("{}:", go_on));
+        rounds.lines.push(from..self.lines.len());
+    }
+
+    /// After a loop: takes all of it out again if no round can allocate.
+    fn rounds_leave(&mut self, rounds: Option<Rounds>) {
+        let Some(rounds) = rounds else { return };
+        let body = &self.lines[rounds.lines.last().unwrap().end..];
+        // `ty_array_own` only copies what `ty_array_share`, a call too, has marked.
+        let allocates = body.iter().any(|line| {
+            line.contains("call ") && !NO_ALLOC.iter().any(|name| line.contains(name))
+        });
+        if !allocates {
+            for lines in rounds.lines.into_iter().rev() {
+                self.lines.drain(lines);
+            }
+        }
+    }
+
     fn emit_loop(&mut self, kind: &Spanned<LoopKindKind>, body: &Block, ret_ty: &str) {
         match &kind.node {
             LoopKindKind::While { condition, .. } => {
@@ -246,8 +330,14 @@ impl<'a> IrBuilder<'a> {
                 let body_lbl = self.label("while_body");
                 let end = self.label("while_end");
                 self.loop_labels.push((start.clone(), end.clone(), self.scoped_chans.len()));
+                let mut names = free_names(body);
+                names.extend(free_names_in(std::slice::from_ref(condition)));
+                names.sort();
+                names.dedup();
+                let mut rounds = self.rounds_enter(names, None);
                 self.emit(format!("  br label %{}", start));
                 self.emit(format!("{}:", start));
+                self.rounds_free(&mut rounds);
                 let cond = self.emit_expr(condition);
                 self.emit(format!(
                     "  br i1 {}, label %{}, label %{}",
@@ -259,6 +349,7 @@ impl<'a> IrBuilder<'a> {
                     self.emit(format!("  br label %{}", start));
                 }
                 self.emit(format!("{}:", end));
+                self.rounds_leave(rounds);
                 self.loop_labels.pop();
             }
             LoopKindKind::For {
@@ -286,8 +377,10 @@ impl<'a> IrBuilder<'a> {
                 // `continue` must still advance the index.
                 let next_lbl = self.label("for_next");
                 self.loop_labels.push((next_lbl.clone(), end.clone(), self.scoped_chans.len()));
+                let mut rounds = self.rounds_enter(free_names(body), Some(&iter_val));
                 self.emit(format!("  br label %{}", start));
                 self.emit(format!("{}:", start));
+                self.rounds_free(&mut rounds);
 
                 let idx = self.tmp();
                 self.emit(format!("  {} = load i64, i64* {}", idx, idx_slot));
@@ -338,19 +431,23 @@ impl<'a> IrBuilder<'a> {
                 self.emit(format!("  store i64 {}, i64* {}", next, idx_slot));
                 self.emit(format!("  br label %{}", start));
                 self.emit(format!("{}:", end));
+                self.rounds_leave(rounds);
                 self.loop_labels.pop();
             }
             LoopKindKind::Block(b) => {
                 let start = self.label("loop_start");
                 let end = self.label("loop_end");
                 self.loop_labels.push((start.clone(), end.clone(), self.scoped_chans.len()));
+                let mut rounds = self.rounds_enter(free_names(b), None);
                 self.emit(format!("  br label %{}", start));
                 self.emit(format!("{}:", start));
+                self.rounds_free(&mut rounds);
                 if !self.emit_block_stmts(b, ret_ty) {
                     self.emit("  call void @ty_safepoint()".to_string());
                     self.emit(format!("  br label %{}", start));
                 }
                 self.emit(format!("{}:", end));
+                self.rounds_leave(rounds);
                 self.loop_labels.pop();
             }
         }

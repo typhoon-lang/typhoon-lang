@@ -508,6 +508,11 @@ char ty_str_byte(TyStr* s, int64_t idx) {
 
 /* ── arrays ───────────────────────────────────────────────────────────────────── */
 
+/* Compiled code reads these fields itself: see ARRAY_FNS in the compiler. */
+typedef char array_fields_are_in_place[
+    offsetof(TyArray, data) == 0 && offsetof(TyArray, len) == 8 && offsetof(TyArray, cap) == 16 &&
+    offsetof(TyArray, elem_size) == 24 && offsetof(TyArray, shared) == 40 ? 1 : -1];
+
 TyArray* ty_array_from_fixed(SlabArena* arena, void* data, int64_t len,
     int64_t elem_size, int64_t elem_align, TyCopyFn copy_elem) {
     if (len < 0) ty_abort();
@@ -884,12 +889,8 @@ void* ty_array_at(TyArray* arr, int64_t idx) {
     return slot;
 }
 
-void ty_array_set(TyArray* arr, int64_t idx, void* elem_bytes) {
-    memcpy(ty_array_at(arr, idx), elem_bytes, (size_t)arr->elem_size);
-}
-
-/* Adds `count` elements from `src`, or from the array itself when src is NULL. */
-static void array_append(SlabArena* arena, TyArray* arr, const void* src, int64_t count) {
+/* Adds room for `count` elements, and returns it. */
+static void* array_grow(SlabArena* arena, TyArray* arr, int64_t count) {
     if (arr->len + count > arr->cap) {
         int64_t new_cap = arr->cap ? arr->cap * 2 : 8;
         if (new_cap < arr->len + count) new_cap = arr->len + count;
@@ -901,19 +902,21 @@ static void array_append(SlabArena* arena, TyArray* arr, const void* src, int64_
         arr->cap = new_cap;
     }
 
-    memcpy((uint8_t*)arr->data + (size_t)(arr->len * arr->elem_size),
-        src ? src : arr->data, (size_t)(count * arr->elem_size));
+    void* room = (uint8_t*)arr->data + (size_t)(arr->len * arr->elem_size);
     arr->len += count;
+    return room;
 }
 
-void ty_array_push(SlabArena* arena, TyArray* arr, void* elem_bytes) {
+void* ty_array_push(SlabArena* arena, TyArray* arr) {
     if (!arr || arr->elem_size <= 0) ty_abort();
-    array_append(arena, arr, elem_bytes, 1);
+    return array_grow(arena, arr, 1);
 }
 
 void ty_array_extend(SlabArena* arena, TyArray* arr, TyArray* other) {
     if (!arr || !other) ty_abort();
     if (other->len == 0) return;
     if (arr->elem_size != other->elem_size) ty_abort();
-    array_append(arena, arr, other == arr ? NULL : other->data, other->len);
+    int64_t count = other->len; /* `other` may be `arr` itself */
+    void* room = array_grow(arena, arr, count);
+    memcpy(room, other->data, (size_t)(count * arr->elem_size));
 }

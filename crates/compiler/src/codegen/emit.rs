@@ -10,9 +10,8 @@ use crate::flow::{arms_diverge, expr_diverges};
 use crate::free_names::{chan_escapes, free_names, free_names_in};
 
 /// Runtime functions that never allocate.
-pub const NO_ALLOC: [&str; 11] = [
-    "@ty_safepoint(", "@ty_array_get_ptr(", "@ty_array_set(", "@ty_array_own(", "@ty_str_eq(",
-    "@ty_array_at(", "@ty_str_len(", "@ty_str_byte(", "@ty_rounds_", "@ty_call_", "@llvm.",
+pub const NO_ALLOC: [&str; 10] = [
+    "@ty_safepoint(", "@array.get_ptr(", "@array.at(", "@array.slot(", "@ty_str_eq(", "@ty_str_len(", "@ty_str_byte(", "@ty_rounds_", "@ty_call_", "@llvm.",
 ];
 
 /// What a loop needs to free the memory of its rounds.
@@ -312,7 +311,7 @@ impl<'a> IrBuilder<'a> {
     pub fn rounds_leave(&mut self, rounds: Option<Rounds>) {
         let Some(rounds) = rounds else { return };
         let body = &self.lines[rounds.lines.last().unwrap().end..];
-        // `ty_array_own` only copies what `ty_array_share`, a call too, has marked.
+        // `array.slot` only copies what `ty_array_share`, a call too, has marked.
         let allocates = body.iter().any(|line| {
             line.contains("call ") && !NO_ALLOC.iter().any(|name| line.contains(name))
         });
@@ -325,6 +324,8 @@ impl<'a> IrBuilder<'a> {
 
     /// At the start of each round and each function. Calls the scheduler only when its
     /// clock has moved on: short ones are common. The last time is the first word of the task.
+    /// The call's block reads the clock again: to pass it on would write it to the stack
+    /// each time.
     pub fn emit_safepoint(&mut self) {
         let (slot, now, last, moved) = (self.tmp(), self.tmp(), self.tmp(), self.tmp());
         let (call, go_on) = (self.label("tick"), self.label("tick_go_on"));
@@ -334,6 +335,9 @@ impl<'a> IrBuilder<'a> {
         self.emit(format!("  {} = icmp ne i32 {}, {}", moved, now, last));
         self.emit(format!("  br i1 {}, label %{}, label %{}", moved, call, go_on));
         self.emit(format!("{}:", call));
+        let (slot, now) = (self.tmp(), self.tmp());
+        self.emit(format!("  {} = bitcast i8* %task to i32*", slot));
+        self.emit(format!("  {} = load atomic i32, i32* @ty_preempt_tick monotonic, align 4", now));
         self.emit(format!("  store i32 {}, i32* {}", now, slot));
         self.emit("  call void @ty_safepoint()".to_string());
         self.emit(format!("  br label %{}", go_on));
@@ -420,7 +424,7 @@ impl<'a> IrBuilder<'a> {
                 if !matches!(pattern.node, PatternKind::Wildcard) {
                     let elem_ptr_i8 = self.tmp();
                     self.emit(format!(
-                        "  {} = call i8* @ty_array_get_ptr(%struct.TyArray* {}, i64 {})",
+                        "  {} = call i8* @array.get_ptr(%struct.TyArray* {}, i64 {})",
                         elem_ptr_i8, iter_val, idx
                     ));
                     let elem_ptr = self.tmp();

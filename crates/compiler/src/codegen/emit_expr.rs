@@ -37,6 +37,12 @@ fn may_assign(expr: &Expression) -> bool {
     }
 }
 
+/// What is added to an array: another one, or a value and its type.
+enum Added {
+    Array(String),
+    Element((String, String)),
+}
+
 /// An array literal with more values than this is filled by several functions.
 /// Unoptimized code gives every temporary its own stack slot, so one function
 /// would need more stack than a task has.
@@ -679,7 +685,7 @@ impl<'a> IrBuilder<'a> {
             self.emit(format!("  {} = sext i32 {} to i64", idx64, idx_val));
             let raw_ptr = self.tmp();
             self.emit(format!(
-                "  {} = call i8* @ty_array_get_ptr(%struct.TyArray* {}, i64 {})",
+                "  {} = call i8* @array.get_ptr(%struct.TyArray* {}, i64 {})",
                 raw_ptr, base_val, idx64
             ));
             return self.emit_some_none_from_i8_ptr(&opt_ty, &elem_ty, &raw_ptr);
@@ -750,7 +756,7 @@ impl<'a> IrBuilder<'a> {
         let index = self.emit_as(index, "i64");
         let ty = self.expr_llvm_type(call);
         let (raw, typed, value) = (self.tmp(), self.tmp(), self.tmp());
-        self.emit(format!("  {raw} = call i8* @ty_array_at(%struct.TyArray* {array}, i64 {index})"));
+        self.emit(format!("  {raw} = call i8* @array.at(%struct.TyArray* {array}, i64 {index})"));
         self.emit(format!("  {typed} = bitcast i8* {raw} to {ty}*"));
         self.emit(format!("  {value} = load {ty}, {ty}* {typed}"));
         value
@@ -1183,7 +1189,6 @@ impl<'a> IrBuilder<'a> {
             self.current_fn_name = Some(name.clone());
             self.mutable_vars = ctx.mutable_vars.clone();
             self.emit("entry:".to_string());
-            self.emit_hidden_param("task");
             for (i, (local, _, ty)) in used.iter().enumerate() {
                 self.locals.insert(local.clone(), format!("%v{}", i));
                 self.locals_type.insert(local.clone(), ty.clone());
@@ -1203,20 +1208,20 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
-    /// Stores `val` in a slot of the array's element type; returns it as i8*.
-    fn emit_array_elem_slot(&mut self, array: &Expression, val: &Expression) -> String {
+    /// `val` as an element of the array, and its type.
+    fn emit_array_elem(&mut self, array: &Expression, val: &Expression) -> (String, String) {
         let val_reg = self.emit_expr(val);
         let val_ty = self.expr_llvm_type(val);
         let elem_ty = self
             .array_elem_llvm_type(array)
             .unwrap_or_else(|| val_ty.clone());
-        let val_reg = self.emit_widen(&val_reg, &val_ty, &elem_ty);
+        (self.emit_widen(&val_reg, &val_ty, &elem_ty), elem_ty)
+    }
+
+    fn emit_array_store(&mut self, raw: &str, (elem, ty): (String, String)) {
         let slot = self.tmp();
-        self.emit_alloca(&slot, &elem_ty);
-        self.emit(format!("  store {} {}, {}* {}", elem_ty, val_reg, elem_ty, slot));
-        let raw = self.tmp();
-        self.emit(format!("  {} = bitcast {}* {} to i8*", raw, elem_ty, slot));
-        raw
+        self.emit(format!("  {slot} = bitcast i8* {raw} to {ty}*"));
+        self.emit(format!("  store {ty} {elem}, {ty}* {slot}"));
     }
 
     /// Arrays are values: `xs + ys`, `xs + z` and `xs[i] = y`. A variable is
@@ -1237,12 +1242,11 @@ impl<'a> IrBuilder<'a> {
                 let idx = self.emit_expr(index);
                 let idx_ty = self.expr_llvm_type(index);
                 let idx = self.emit_widen(&idx, &idx_ty, "i64");
-                let elem = self.emit_array_elem_slot(base, right);
-                let arr = self.emit_array_own(base);
-                self.emit(format!(
-                    "  call void @ty_array_set(%struct.TyArray* {}, i64 {}, i8* {})",
-                    arr, idx, elem
-                ));
+                let elem = self.emit_array_elem(base, right);
+                let (var, _) = self.resolve_lvalue(base);
+                let (tv, raw) = (self.emit_task_load(), self.tmp());
+                self.emit(format!("  {raw} = call i8* @array.slot(i8* {tv}, %struct.TyArray** {var}, i64 {idx})"));
+                self.emit_array_store(&raw, elem);
                 Some("0".to_string())
             }
             // `xs = xs + z` can reuse the memory of `xs`.
@@ -1254,25 +1258,27 @@ impl<'a> IrBuilder<'a> {
                 {
                     // The added value first: it may read the array it is added to.
                     let added = self.emit_array_addend(source, val);
-                    let arr = self.emit_array_own(left);
-                    self.emit_array_grow(&arr, added);
-                    Some(arr)
+                    let (var, _) = self.resolve_lvalue(left);
+                    if let Added::Array(_) = added {
+                        let current = self.emit_borrowed(left);
+                        let arr = self.emit_array_call("ty_array_own", &current);
+                        self.emit(format!("  store {ARRAY} {arr}, {ARRAY}* {var}"));
+                    }
+                    Some(self.emit_array_grow(&var, added))
                 }
                 _ => None,
             },
             (Operator::Add, _) if self.expr_llvm_type(left) == ARRAY => {
                 let source = self.emit_borrowed_before(left, std::slice::from_ref(right));
                 let added = self.emit_array_addend(left, right);
-                let arr = self.emit_array_call("ty_array_copy", &source);
-                self.emit_array_grow(&arr, added);
-                Some(arr)
+                let copy = self.emit_array_copy(&source);
+                Some(self.emit_array_grow(&copy, added))
             }
             (Operator::Spread, _) => {
                 let source = self.emit_borrowed_before(left, std::slice::from_ref(right));
                 let other = self.emit_borrowed(right);
-                let arr = self.emit_array_call("ty_array_copy", &source);
-                self.emit_array_grow(&arr, ("ty_array_extend", format!("%struct.TyArray* {other}")));
-                Some(arr)
+                let copy = self.emit_array_copy(&source);
+                Some(self.emit_array_grow(&copy, Added::Array(other)))
             }
             _ => None,
         }
@@ -1309,13 +1315,13 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
-    /// The array in variable `var`, made safe to change in place.
-    fn emit_array_own(&mut self, var: &Expression) -> String {
-        let (slot, ty) = self.resolve_lvalue(var);
-        let current = self.emit_borrowed(var);
-        let arr = self.emit_array_call("ty_array_own", &current);
-        self.emit(format!("  store {} {}, {}* {}", ty, arr, ty, slot));
-        arr
+    /// A variable with a copy of the array.
+    fn emit_array_copy(&mut self, source: &str) -> String {
+        let arr = self.emit_array_call("ty_array_copy", source);
+        let var = self.tmp();
+        self.emit_alloca(&var, "%struct.TyArray*");
+        self.emit(format!("  store %struct.TyArray* {arr}, %struct.TyArray** {var}"));
+        var
     }
 
     fn emit_array_call(&mut self, func: &str, arr: &str) -> String {
@@ -1328,25 +1334,34 @@ impl<'a> IrBuilder<'a> {
         out
     }
 
-    /// The right side of `array + val`: the runtime function that adds it, and
-    /// its argument.
-    fn emit_array_addend(&mut self, array: &Expression, val: &Expression) -> (&'static str, String) {
+    /// The right side of `array + val`.
+    fn emit_array_addend(&mut self, array: &Expression, val: &Expression) -> Added {
         let depth = |ty: Option<&InferType>| ty.map_or(0, InferType::array_depth);
         let val_depth = depth(self.inferred_expr_type(val));
         if val_depth > 0 && val_depth >= depth(self.inferred_expr_type(array)) {
-            let other = self.emit_borrowed(val);
-            ("ty_array_extend", format!("%struct.TyArray* {}", other))
+            Added::Array(self.emit_borrowed(val))
         } else {
-            ("ty_array_push", format!("i8* {}", self.emit_array_elem_slot(array, val)))
+            Added::Element(self.emit_array_elem(array, val))
         }
     }
 
-    fn emit_array_grow(&mut self, arr: &str, (func, added): (&str, String)) {
-        let tv = self.emit_task_load();
-        self.emit(format!(
-            "  call void @{}(i8* {}, %struct.TyArray* {}, {})",
-            func, tv, arr, added
-        ));
+    /// Adds to the array in `var`, and returns the array.
+    fn emit_array_grow(&mut self, var: &str, added: Added) -> String {
+        let (tv, arr) = (self.emit_task_load(), self.tmp());
+        let load = format!("  {arr} = load %struct.TyArray*, %struct.TyArray** {var}");
+        match added {
+            Added::Array(other) => {
+                self.emit(load);
+                self.emit(format!("  call void @ty_array_extend(i8* {tv}, %struct.TyArray* {arr}, %struct.TyArray* {other})"));
+            }
+            Added::Element(elem) => {
+                let raw = self.tmp();
+                self.emit(format!("  {raw} = call i8* @array.push(i8* {tv}, %struct.TyArray** {var})"));
+                self.emit_array_store(&raw, elem);
+                self.emit(load);
+            }
+        }
+        arr
     }
 
     fn emit_array_len(&mut self, base_val: &str) -> String {
@@ -1614,42 +1629,22 @@ impl<'a> IrBuilder<'a> {
         cur
     }
 
+    /// Some(what `ptr_i8` points to), or None if it is null. Without a branch: all of an
+    /// Option that is made before one is written to the stack.
     fn emit_some_none_from_i8_ptr(&mut self, opt_ty: &str, elem_ty: &str, ptr_i8: &str) -> String {
-        let cond = self.tmp();
-        self.emit(format!("  {} = icmp ne i8* {}, null", cond, ptr_i8));
-        let some_lbl = self.label("opt_some");
-        let none_lbl = self.label("opt_none");
-        let merge_lbl = self.label("opt_merge");
-        self.emit(format!(
-            "  br i1 {}, label %{}, label %{}",
-            cond, some_lbl, none_lbl
-        ));
-
-        self.emit(format!("{}:", some_lbl));
-        let typed_ptr = self.tmp();
-        self.emit(format!(
-            "  {} = bitcast i8* {} to {}*",
-            typed_ptr, ptr_i8, elem_ty
-        ));
-        let loaded = self.tmp();
-        self.emit(format!(
-            "  {} = load {}, {}* {}",
-            loaded, elem_ty, elem_ty, typed_ptr
-        ));
-        let some_val = self.emit_enum_value(opt_ty, "Some", Some((elem_ty, &loaded)));
-        self.emit(format!("  br label %{}", merge_lbl));
-
-        self.emit(format!("{}:", none_lbl));
-        let none_val = self.emit_enum_value(opt_ty, "None", None);
-        self.emit(format!("  br label %{}", merge_lbl));
-
-        self.emit(format!("{}:", merge_lbl));
-        let phi = self.tmp();
-        self.emit(format!(
-            "  {} = phi {} [ {}, %{} ], [ {}, %{} ]",
-            phi, opt_ty, some_val, some_lbl, none_val, none_lbl
-        ));
-        phi
+        let (found, typed, nothing, from, loaded) = (self.tmp(), self.tmp(), self.tmp(), self.tmp(), self.tmp());
+        self.emit_alloca(&nothing, elem_ty); // read for a None, where nobody looks at it
+        self.emit(format!("  {found} = icmp ne i8* {ptr_i8}, null"));
+        self.emit(format!("  {typed} = bitcast i8* {ptr_i8} to {elem_ty}*"));
+        self.emit(format!("  {from} = select i1 {found}, {elem_ty}* {typed}, {elem_ty}* {nothing}"));
+        self.emit(format!("  {loaded} = load {elem_ty}, {elem_ty}* {from}"));
+        let some = self.emit_enum_value(opt_ty, "Some", Some((elem_ty, &loaded)));
+        let layout = &self.reg.enum_layouts[opt_ty];
+        let (ty, yes, no) = (layout.tag_ty.clone(), layout.variants["Some"].tag_value, layout.variants["None"].tag_value);
+        let (tag, option) = (self.tmp(), self.tmp());
+        self.emit(format!("  {tag} = select i1 {found}, {ty} {yes}, {ty} {no}"));
+        self.emit(format!("  {option} = insertvalue {opt_ty} {some}, {ty} {tag}, 0"));
+        option
     }
 
     fn emit_adt_constructor(

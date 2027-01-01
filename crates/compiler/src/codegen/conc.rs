@@ -95,7 +95,6 @@ impl<'a> IrBuilder<'a> {
         self.current_fn_name = Some(tramp_name.to_string());
         self.next_tmp = ctx.next_tmp;
         self.emit("entry:".to_string());
-        self.emit_hidden_param("task");
         self.emit_hidden_param("arg");
         // !! Remove the parent-locals copy here entirely.
         // Free variables must be captured via emit_conc_closure, not by
@@ -180,7 +179,6 @@ impl<'a> IrBuilder<'a> {
         self.current_fn_name = Some(tramp_name.to_string());
         self.next_tmp = ctx.next_tmp;
         self.emit("entry:".to_string());
-        self.emit_hidden_param("task");
         self.emit_hidden_param("arg");
 
         let arg_slot = self.locals["%arg"].clone();

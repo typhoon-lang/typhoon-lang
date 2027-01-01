@@ -18,7 +18,6 @@ impl<'a> IrBuilder<'a> {
     ) -> String {
         self.reset_for_function(&name.name, ret_ty);
         self.emit("entry:".to_string());
-        self.emit_hidden_param("task");
         for p in params {
             let ty = held(self.lower_type(&p.type_annotation));
             self.emit_function_param(p.name.name.clone(), ty);

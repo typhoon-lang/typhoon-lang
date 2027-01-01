@@ -3,9 +3,91 @@
 //! Handles AST-to-LLVM type lowering, enum layout computation, and type utilities.
 
 use crate::ast::*;
-use crate::codegen::typeregistry::{held, TypeRegistry, EnumDef, EnumVariantDef};
+use crate::codegen::typeregistry::{held, TypeRegistry, EnumDef, EnumVariantDef, STACK_PROBE};
 use crate::codegen::ir_builder::IrBuilder;
 use crate::codegen::{is_no_task_intrinsic, ty_type_name, annotation_ns_for_decl, annotation_ns_for_symbol};
+
+/// What a program does to its arrays all the time. `alwaysinline` works without
+/// optimisation too. Each calls the runtime only if the array is shared or full, or has
+/// no such element. The fields are those of TyArray in ty_mem.h.
+///
+/// A value that is used after a branch goes through the stack, and a processor that
+/// learns late where a write goes can run the rounds of a loop one by one, 4 times
+/// slower. So `push` writes the length first of all, before its branch, two conditions are made one (`and` becomes two branches), and `var` is
+/// written only after a copy.
+const ARRAY_FNS: &str = r#"define i8* @array.elem(%struct.TyArray* %arr, i64 %i) ${
+  %data.at = getelementptr inbounds %struct.TyArray, %struct.TyArray* %arr, i32 0, i32 0
+  %data = load i8*, i8** %data.at
+  %size.at = getelementptr inbounds %struct.TyArray, %struct.TyArray* %arr, i32 0, i32 3
+  %size = load i64, i64* %size.at
+  %offset = mul i64 %i, %size
+  %elem = getelementptr i8, i8* %data, i64 %offset
+  ret i8* %elem
+}
+define i8* @array.get_ptr(%struct.TyArray* %arr, i64 %i) ${
+  %len.at = getelementptr inbounds %struct.TyArray, %struct.TyArray* %arr, i32 0, i32 1
+  %len = load i64, i64* %len.at
+  %elem = call i8* @array.elem(%struct.TyArray* %arr, i64 %i)
+  %ok = icmp ult i64 %i, %len
+  %found = select i1 %ok, i8* %elem, i8* null
+  ret i8* %found
+}
+define i8* @array.at(%struct.TyArray* %arr, i64 %i) ${
+  %elem = call i8* @array.get_ptr(%struct.TyArray* %arr, i64 %i)
+  %ok = icmp ne i8* %elem, null
+  br i1 %ok, label %in, label %out
+in:
+  ret i8* %elem
+out:
+  %never = call i8* @ty_array_at(%struct.TyArray* %arr, i64 %i)
+  ret i8* %never
+}
+define i8* @array.slot(i8* %task, %struct.TyArray** %var, i64 %i) ${
+  %arr = load %struct.TyArray*, %struct.TyArray** %var
+  %len.at = getelementptr inbounds %struct.TyArray, %struct.TyArray* %arr, i32 0, i32 1
+  %len = load i64, i64* %len.at
+  %shared.at = getelementptr inbounds %struct.TyArray, %struct.TyArray* %arr, i32 0, i32 5
+  %shared = load atomic i32, i32* %shared.at monotonic, align 4
+  %mine = icmp eq i32 %shared, 0
+  %usable = select i1 %mine, i64 %len, i64 0
+  %ok = icmp ult i64 %i, %usable
+  br i1 %ok, label %in, label %slow
+slow:
+  %old = load %struct.TyArray*, %struct.TyArray** %var
+  %own = call %struct.TyArray* @ty_array_own(i8* %task, %struct.TyArray* %old)
+  store %struct.TyArray* %own, %struct.TyArray** %var
+  %checked = call i8* @ty_array_at(%struct.TyArray* %own, i64 %i)
+  br label %in
+in:
+  %now = load %struct.TyArray*, %struct.TyArray** %var
+  %elem = call i8* @array.elem(%struct.TyArray* %now, i64 %i)
+  ret i8* %elem
+}
+define i8* @array.push(i8* %task, %struct.TyArray** %var) ${
+  %arr = load %struct.TyArray*, %struct.TyArray** %var
+  %len.at = getelementptr inbounds %struct.TyArray, %struct.TyArray* %arr, i32 0, i32 1
+  %len = load i64, i64* %len.at
+  %cap.at = getelementptr inbounds %struct.TyArray, %struct.TyArray* %arr, i32 0, i32 2
+  %cap = load i64, i64* %cap.at
+  %shared.at = getelementptr inbounds %struct.TyArray, %struct.TyArray* %arr, i32 0, i32 5
+  %shared = load atomic i32, i32* %shared.at monotonic, align 4
+  %mine = icmp eq i32 %shared, 0
+  %usable = select i1 %mine, i64 %cap, i64 0
+  %ok = icmp slt i64 %len, %usable
+  %one = zext i1 %ok to i64
+  %more = add i64 %len, %one
+  store i64 %more, i64* %len.at
+  %elem = call i8* @array.elem(%struct.TyArray* %arr, i64 %len)
+  br i1 %ok, label %add, label %slow
+add:
+  ret i8* %elem
+slow:
+  %old = load %struct.TyArray*, %struct.TyArray** %var
+  %own = call %struct.TyArray* @ty_array_own(i8* %task, %struct.TyArray* %old)
+  store %struct.TyArray* %own, %struct.TyArray** %var
+  %new = call i8* @ty_array_push(i8* %task, %struct.TyArray* %own)
+  ret i8* %new
+}"#;
 
 impl<'a> IrBuilder<'a> {
     // ── Type collection ───────────────────────────────────────────────────────
@@ -16,7 +98,7 @@ impl<'a> IrBuilder<'a> {
 
         self.reg.push_type_decl(
             "TyArray",
-            "%struct.TyArray = type { i8*, i64, i64, i64, i64 }".to_string(),
+            "%struct.TyArray = type { i8*, i64, i64, i64, i64, i32 }".to_string(),
         );
 
         self.reg
@@ -104,14 +186,12 @@ impl<'a> IrBuilder<'a> {
             "declare void @ty_copy_handle    (i8*, i8*)",
             "declare void @ty_chan_drop      (i8*, %struct.Chan*)",
             "declare %struct.TyArray* @ty_array_from_fixed (i8*, i8*, i64, i64, i64, void (i8*, i8*)*)",
-            "declare void             @ty_array_push       (i8*, %struct.TyArray*, i8*)",
+            "declare i8*              @ty_array_push       (i8*, %struct.TyArray*)",
             "declare %struct.TyArray* @ty_array_share      (%struct.TyArray*)",
             "declare %struct.TyArray* @ty_array_copy       (i8*, %struct.TyArray*)",
             "declare %struct.TyArray* @ty_array_slice      (i8*, %struct.TyArray*, i64, i64)",
             "declare %struct.TyArray* @ty_array_own        (i8*, %struct.TyArray*)",
             "declare void             @ty_array_extend     (i8*, %struct.TyArray*, %struct.TyArray*)",
-            "declare void             @ty_array_set        (%struct.TyArray*, i64, i8*)",
-            "declare i8*              @ty_array_get_ptr    (%struct.TyArray*, i64)",
             "declare i8*              @ty_array_at         (%struct.TyArray*, i64)",
             "declare i32  @ty_str_eq       (%struct.Str*, %struct.Str*)",
             "declare %struct.Str* @ty_str_join  (i8*, %struct.Str*, %struct.Str*)",
@@ -136,9 +216,9 @@ impl<'a> IrBuilder<'a> {
                 .to_string();
             self.reg.push_declare(&sym, d.to_string());
         }
+        self.reg.extra_preamble.push(ARRAY_FNS.replace("$", &format!("alwaysinline {STACK_PROBE}")));
 
         let sigs: &[(&str, &str, &[&str])] = &[
-            ("ty_array_push", "void", &["%struct.TyArray*", "i8*"]),
             ("ty_spawn", "i8*", &["i8*", "i8*"]),
             ("ty_spawn_closure", "i8*", &["i8*", "i8*", "i64"]),
             ("ty_yield", "void", &[]),

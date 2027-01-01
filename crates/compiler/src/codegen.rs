@@ -79,8 +79,7 @@ pub fn array_elem_type_from_str(array_ty: &str) -> String {
 pub fn is_no_task_intrinsic(name: &str) -> bool {
     matches!(
         name,
-        "ty_array_get_ptr"
-            | "ty_yield"
+        "ty_yield"
             | "ty_chan_close"
             | "slab_arena_new"
             | "ty_sys_write"
@@ -333,7 +332,7 @@ mod tests {
         );
         let defines: Vec<_> = text.lines().filter(|l| l.starts_with("define ")).collect();
         assert!(defines.iter().any(|l| l.contains("@__ty_conc_tramp_")));
-        assert!(defines.iter().all(|l| l.ends_with(") \"probe-stack\"=\"inline-asm\" {")));
+        assert!(defines.iter().all(|l| l.ends_with(" \"probe-stack\"=\"inline-asm\" {")));
     }
 
     /// Calling the runtime each time made a function call twice as slow.
@@ -344,8 +343,11 @@ mod tests {
         let lines: Vec<_> = body.lines().collect();
         let calls: Vec<_> = (0..lines.len()).filter(|&i| lines[i].contains("@ty_safepoint(")).collect();
         assert_eq!(calls.len(), 1, "{body}");
-        assert!(lines[calls[0] - 2].starts_with("tick_"), "{body}");
-        assert!(body.contains("bitcast i8* %task to i32*"), "{body}");
+        let block = lines[..calls[0]].iter().rposition(|l| l.ends_with(':')).unwrap();
+        assert!(lines[block].starts_with("tick_"), "{body}");
+        let block = lines[block..calls[0]].join("\n");
+        assert!(block.contains("bitcast i8* %task to i32*"), "{body}");
+        assert!(block.contains("@ty_preempt_tick"), "kept on the stack for a rare call: {body}");
     }
 
     #[test]
@@ -477,12 +479,21 @@ mod tests {
     #[test]
     fn arrays_change_in_place_only_through_their_own_variable() {
         let text = compile("fn main() -> Int32 { let mut xs = [1]; xs = xs + 2; xs[0] = 9; return 0; }");
-        assert!(text.contains("call void @ty_array_set("));
-        assert_eq!(text.matches("= call %struct.TyArray* @ty_array_own(").count(), 2);
+        assert!(text.contains("= call i8* @array.push(i8* %t"));
+        assert!(text.contains("= call i8* @array.slot(i8* %t"));
         assert!(!text.contains("= call %struct.TyArray* @ty_array_copy("));
 
         let text = compile("fn main() -> Int32 { let mut xs = [1]; let ys = xs + 2; return 0; }");
         assert!(text.contains("= call %struct.TyArray* @ty_array_copy("));
+    }
+
+    #[test]
+    fn appending_writes_the_length_before_anything_else() {
+        let text = compile("fn main() -> Int32 { let mut xs = [1]; xs += 2; return 0; }");
+        let push = text.split("define i8* @array.push(").nth(1).unwrap();
+        let first = push.lines().find(|l| l.contains("store ") || l.contains("br ")).unwrap();
+        assert!(first.contains("store i64 %more, i64* %len.at"), "4 times slower: {push}");
+        assert!(!text.contains("store i8* %task"), "a parameter needs no copy on the stack");
     }
 
     #[test]
@@ -538,8 +549,8 @@ mod tests {
     #[test]
     fn lowers_array_push_and_index_to_runtime_calls() {
         let text = compile("enum Option<T> { Some(T) None } fn main() -> Int32 { let mut xs: Array<Int32> = [1,2]; xs = xs + 3; let v: Option<Int32> = xs[0]; return 0; }");
-        assert!(text.contains("@ty_array_push"));
-        assert!(text.contains("@ty_array_get_ptr"));
+        assert!(text.contains("= call i8* @array.push(i8* %t"));
+        assert!(text.contains("= call i8* @array.get_ptr(%struct.TyArray* %t"));
     }
 
     #[test]

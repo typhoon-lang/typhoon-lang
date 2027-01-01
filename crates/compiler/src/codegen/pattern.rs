@@ -105,7 +105,7 @@ impl<'a> IrBuilder<'a> {
                 self.emit(format!("  {at} = sub i64 {len}, {}", items.len() - i));
             }
             let (raw, typed, held) = (self.tmp(), self.tmp(), self.tmp());
-            self.emit(format!("  {raw} = call i8* @ty_array_at({ty} {val}, i64 {at})"));
+            self.emit(format!("  {raw} = call i8* @array.at({ty} {val}, i64 {at})"));
             self.emit(format!("  {typed} = bitcast i8* {raw} to {elem_ty}*"));
             self.emit(format!("  {held} = load {elem_ty}, {elem_ty}* {typed}"));
             self.emit_pattern(item, &held, &elem_ty, fail);

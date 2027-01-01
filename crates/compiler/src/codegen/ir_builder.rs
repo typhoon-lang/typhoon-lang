@@ -188,15 +188,9 @@ impl<'a> IrBuilder<'a> {
         all.join("\n")
     }
 
-    /// Load task from its alloca slot.
+    /// The task's memory: a parameter of every function.
     pub fn emit_task_load(&mut self) -> String {
-        if let Some(slot) = self.locals.get("%task").cloned() {
-            let t = self.tmp();
-            self.emit(format!("  {} = load i8*, i8** {}", t, slot));
-            t
-        } else {
-            "%task".to_string()
-        }
+        "%task".to_string()
     }
 
     // ── Captured variable analysis ────────────────────────────────────────────
@@ -773,7 +767,6 @@ impl<'a> IrBuilder<'a> {
         self.emit("entry:".to_string());
         self.emit_safepoint();
         // Bind task and arg params (arg is unused but must be accepted).
-        self.emit_hidden_param("task");
         self.emit_hidden_param("arg");
 
         // User params (main normally has none, but handle them anyway).

@@ -36,6 +36,8 @@ def own(body, want=0):
     return c(OWN_VALUES + body, want, OWN_DECLARATIONS)
 
 
+AT = "fn at(xs: [Int32], i: Int32) -> Int32 { let Some(x) = xs[i] else { return -1; }; return x; }"
+
 CASES = {
     'Some(6) vs 5': c('match some(5) { Some(6) => { return 1; } Some(n) => { return 0; } None => { return 2; } } return 3;'),
     'if let Some(6)': c('if let Some(6) = some(5) { return 1; } return 0;'),
@@ -384,6 +386,20 @@ CASES |= {
     'element += evaluates its index once': c('let c = chan<Int32>(); conc { c.send(1); c.send(0); } let mut xs = [1, 2]; xs[next(c)] += 5; let Some(a) = xs[1] else { return 1; }; return a - 7;',0,'fn next(c: ref chan<Int32>) -> Int32 { let Some(n) = c.recv() else { return 99; }; return n; }'),
     'element += in element +=': c('let mut xs = [1, 2]; let mut ys = [1, 2]; xs[g(0)] += { ys[g(1)] += 7; 2 }; let Some(a) = xs[0] else { return 1; }; let Some(b) = ys[1] else { return 1; }; return a * 10 + b - 39;',0,'fn g(n: Int32) -> Int32 { n }'),
     'element += outside': c('let mut xs = [1, 2]; xs[2] += 5; return 0;', TRAP),
+    # compiled code does these itself unless the array is shared or full
+    'append leaves the copy, with room': c('let mut xs = [1]; xs += 2; xs += 3; let mut ys = xs; xs += 4; ys += 5; ys += 6; return xs.len() as Int32 * 1000 + ys.len() as Int32 * 100 + at(xs, 3) * 10 + at(ys, 3) - 4545;',0,AT),
+    'append to a shared array twice': c('let mut xs = [1]; xs += 2; xs += 3; let ys = xs; xs += 4; xs += 5; return ys.len() as Int32 * 10 + xs.len() as Int32 - 35;'),
+    'set leaves both copies': c('let mut xs = [1, 2]; let mut ys = xs; let zs = xs; xs[0] = 5; ys[0] = 7; return at(xs, 0) * 100 + at(ys, 0) * 10 + at(zs, 0) - 571;',0,AT),
+    'append grows many times': c('let mut ps: [Row] = []; let mut i = 0; while i < 1000 { ps += Row { a: i as Int64, b: i, c: true }; i += 1; } i = 0; for p in ps { if p.a != i as Int64 || p.b != i || !p.c { return 1; } i += 1; } return i - 1000;',0,'struct Row { a: Int64, b: Int32, c: Bool }'),
+    'append of itself': c('let mut xs = [1, 2, 3]; xs += xs; xs += xs; return xs.len() as Int32 * 10 + at(xs, 11) - 123;',0,AT),
+    'append in a copy': c('let xs = [1, 2]; let ys = xs + 3; let zs = xs + 4; return xs.len() as Int32 * 100 + at(ys, 2) * 10 + at(zs, 2) - 234;',0,AT),
+    'set the last one': c('let mut xs = [1, 2]; xs[1] = 9; return at(xs, 1) - 9;',0,AT),
+    'set past the end, with room': c('let mut xs = [1]; xs += 2; xs += 3; xs[3] = 5; return 0;', TRAP),
+    'set below 0': c('let mut xs = [1, 2]; xs[0 - 1] = 5; return 0;', TRAP),
+    'set past the end of a shared array': c('let mut xs = [1, 2]; let ys = xs; xs[2] = 5; return 0;', TRAP),
+    'read around the ends': c('let mut xs = [1]; xs += 2; xs += 3; return at(xs, 0 - 1) + at(xs, 3) + at(xs, 1000000) + at(xs, 2);',0,AT),
+    'read an empty array': c('let xs: [Int32] = []; return at(xs, 0) + 1;',0,AT),
+    'read around the ends, large elements': c('let xs = [Wide { a: 1, b: 2, c: 3, d: 4 }]; if let Some(p) = xs[1] { return 1; } let Some(p) = xs[0] else { return 2; }; return p.d as Int32 - 4;',0,'struct Wide { a: Int64, b: Int64, c: Int64, d: Int64 }'),
     'element += of a let': c('let xs = [1, 2]; xs[0] += 5; return 0;','reject'),
     'element += of the wrong type': c('let mut xs = [1, 2]; xs[0] += "a"; return 0;','reject'),
     'element += too wide': c('let mut xs = [1, 2]; xs[0] += big(); return 0;','reject'),

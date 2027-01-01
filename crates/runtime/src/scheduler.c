@@ -221,6 +221,7 @@ typedef struct GlobalQueue {
     TyMutex lock;
     TyCoro* head;
     TyCoro* tail;
+    _Atomic(int) count; /* mostly 0, which every worker looks at all the time */
 } GlobalQueue;
 
 static Worker workers[MAX_WORKERS];
@@ -312,8 +313,9 @@ static void coro_trampoline(uint32_t hi, uint32_t lo) {
  *
  * The TyCoro is inside a page that the stack and the arena also use, so a small
  * task touches one page. On Windows a fiber brings its own stack.
- * A worker keeps a few slots to itself; the rest go back to their block, and a
- * block with no tasks left is unmapped. */
+ * A worker keeps a few slots to itself, and passes them on in batches: one worker
+ * often starts the tasks that others end. What is too many for that goes back to its
+ * block and the system, and a block with no tasks left is unmapped. */
 #define BLOCK_SLOTS 64
 #define SLOT_ARENA_SIZE (14 * 1024) /* at least: a slot is whole pages */
 #ifdef TY_WINDOWS
@@ -323,6 +325,10 @@ static void coro_trampoline(uint32_t hi, uint32_t lo) {
 #endif
 #define SLOT_SIZE ((SLOT_CORO_OFFSET + SLOT_ARENA_SIZE + GUARD_PAGE_SIZE - 1) & ~(GUARD_PAGE_SIZE - 1))
 #define SLOT_CACHE 64
+#define SLOT_BATCH (SLOT_CACHE / 2)
+/* shortcut: these keep the memory that their last tasks used, 16 KB for most but 72 MB
+ * in all after 512 deep recursions; discard the deep ones if that is ever too much. */
+#define WARM_SLOTS 512
 
 typedef struct SlotBlock {
     struct SlotBlock* next; /* among those with a free slot */
@@ -334,6 +340,8 @@ typedef struct SlotBlock {
 
 static TyMutex blocks_lock;
 static SlotBlock* open_blocks;
+static TyCoro* warm_slots[WARM_SLOTS]; /* under blocks_lock too */
+static int warm_count;
 static struct { TyCoro* co[SLOT_CACHE]; int count; } slot_cache[MAX_WORKERS];
 
 static SlotBlock* block_new(void) {
@@ -366,23 +374,35 @@ static void block_unlink(SlotBlock* b) {
     if (b->next) b->next->prev = b->prev;
 }
 
-static TyCoro* slot_alloc(void) {
-    Worker* w = current_worker();
-    if (w && slot_cache[w->id].count > 0) {
-        TyCoro* co = slot_cache[w->id].co[--slot_cache[w->id].count];
-        slot_unpoison((char*)co - SLOT_CORO_OFFSET, SLOT_SIZE);
-        return co;
-    }
-    ty_mutex_lock(&blocks_lock);
+/* With blocks_lock. The slot is poisoned. */
+static TyCoro* slot_take(void) {
+    if (warm_count > 0) return warm_slots[--warm_count];
     if (!open_blocks) block_link(block_new());
     SlotBlock* b = open_blocks;
     char* base = b->mem + b->free_slots[--b->free_count] * SLOT_SIZE;
     if (b->free_count == 0) block_unlink(b);
-    ty_mutex_unlock(&blocks_lock);
-    slot_unpoison(base, SLOT_SIZE);
     TyCoro* co = (TyCoro*)(base + SLOT_CORO_OFFSET);
+    slot_unpoison(base, SLOT_SIZE);
     co->block = b;
     co->stack_base = base;
+    slot_poison(base, SLOT_SIZE);
+    return co;
+}
+
+static TyCoro* slot_alloc(void) {
+    Worker* w = current_worker();
+    TyCoro* co;
+    if (w && slot_cache[w->id].count > 0) {
+        co = slot_cache[w->id].co[--slot_cache[w->id].count];
+    } else {
+        ty_mutex_lock(&blocks_lock);
+        co = slot_take();
+        /* Only warm ones: a new slot costs nothing until a task uses it. */
+        while (w && warm_count > 0 && slot_cache[w->id].count < SLOT_BATCH)
+            slot_cache[w->id].co[slot_cache[w->id].count++] = slot_take();
+        ty_mutex_unlock(&blocks_lock);
+    }
+    slot_unpoison((char*)co - SLOT_CORO_OFFSET, SLOT_SIZE);
     return co;
 }
 
@@ -390,6 +410,12 @@ static void slot_free(TyCoro* co) {
     Worker* w = current_worker();
     SlotBlock* b = co->block;
     char* base = co->stack_base;
+    if (w && slot_cache[w->id].count == SLOT_CACHE) {
+        ty_mutex_lock(&blocks_lock);
+        while (warm_count < WARM_SLOTS && slot_cache[w->id].count > SLOT_BATCH)
+            warm_slots[warm_count++] = slot_cache[w->id].co[--slot_cache[w->id].count];
+        ty_mutex_unlock(&blocks_lock);
+    }
     if (w && slot_cache[w->id].count < SLOT_CACHE) {
         slot_cache[w->id].co[slot_cache[w->id].count++] = co;
         slot_poison(base, SLOT_SIZE);
@@ -479,15 +505,22 @@ static void global_queue_push(TyCoro* co) {
     if (global_queue.tail) global_queue.tail->sched_next = co;
     else                   global_queue.head = co;
     global_queue.tail = co;
+    atomic_fetch_add_explicit(&global_queue.count, 1, memory_order_seq_cst);
     ty_mutex_unlock(&global_queue.lock);
 }
 
+static int global_queue_has_work(void) {
+    return atomic_load_explicit(&global_queue.count, memory_order_seq_cst) > 0;
+}
+
 static TyCoro* global_queue_pop(void) {
+    if (!global_queue_has_work()) return NULL;
     ty_mutex_lock(&global_queue.lock);
     TyCoro* co = global_queue.head;
     if (co) {
         global_queue.head = co->sched_next;
         if (!global_queue.head) global_queue.tail = NULL;
+        atomic_fetch_sub_explicit(&global_queue.count, 1, memory_order_seq_cst);
     }
     ty_mutex_unlock(&global_queue.lock);
     return co;
@@ -580,13 +613,6 @@ static void idle_notify(void) {
     if (atomic_load_explicit(&idle.count, memory_order_seq_cst) > 0 &&
         atomic_load_explicit(&idle.searching, memory_order_seq_cst) == 0)
         idle_wake_one();
-}
-
-static int global_queue_has_work(void) {
-    ty_mutex_lock(&global_queue.lock);
-    int some = global_queue.head != NULL;
-    ty_mutex_unlock(&global_queue.lock);
-    return some;
 }
 
 static int any_queue_has_work(void) {
@@ -708,13 +734,17 @@ void ty_io_wake_coro(void* coro, int64_t result) {
     sched_enqueue_wake((TyCoro*)coro);
 }
 
+static void poll_io(void) {
+    if (atomic_load_explicit(&io_waits, memory_order_relaxed) > 0) (void)ty_io_poll();
+}
+
 static TyCoro* sched_next_coro(Worker* w) {
     TyCoro* co;
 
     /* 0. Every 64th pick, poll IO and serve the global queue first, so a busy
      *    local deque or a yield loop cannot starve either. */
     if ((++w->sched_tick & 63u) == 0) {
-        (void)ty_io_poll();
+        poll_io();
         co = global_queue_pop();
         if (co) return co;
     }
@@ -755,7 +785,7 @@ void ty_safepoint(void) {
     if (ticks == 0) return; /* another task may have used this tick */
     w->tick_seen = now;
 
-    (void)ty_io_poll(); /* bounds IO latency while every worker is busy */
+    poll_io(); /* bounds IO latency while every worker is busy */
 
     w->ticks_used += ticks;
     if (w->ticks_used >= PREEMPT_BUDGET) ty_yield();
@@ -895,6 +925,7 @@ void ty_sched_init(void) {
     ty_mutex_init(&global_queue.lock);
     global_queue.head = NULL;
     global_queue.tail = NULL;
+    atomic_init(&global_queue.count, 0);
     ty_mutex_init(&blocks_lock);
     ty_mutex_init(&all_chans_lock);
     all_chans_head = NULL;

@@ -31,10 +31,10 @@ static void receive_all(void* task, void* arg) {
         int at = ty_chan_select(task, open, left, 1);
         CHECK(at >= 0 && at < left);
         int status = ty_chan_try_recv(task, open[at], &value);
-        if (status == 1) { atomic_fetch_add(&sum, value); atomic_fetch_add(&got, 1); }
+        if (status == 1) { atomic_fetch_add_explicit(&sum, value, memory_order_seq_cst); atomic_fetch_add_explicit(&got, 1, memory_order_seq_cst); }
         if (status == -1) open[at] = open[--left];
     }
-    atomic_fetch_add(&ended, 1);
+    atomic_fetch_add_explicit(&ended, 1, memory_order_seq_cst);
 }
 
 static void without_waiting(void* task, void* arg) {
@@ -56,16 +56,16 @@ int main(void) {
     ty_spawn(NULL, without_waiting, NULL);
     ty_sched_run();
     for (int round = 0; round < ROUNDS; round++) {
-        atomic_store(&sum, 0);
-        atomic_store(&got, 0);
-        atomic_store(&ended, 0);
+        atomic_store_explicit(&sum, 0, memory_order_seq_cst);
+        atomic_store_explicit(&got, 0, memory_order_seq_cst);
+        atomic_store_explicit(&ended, 0, memory_order_seq_cst);
         for (int i = 0; i < CHANS; i++) chans[i] = ty_chan_new(sizeof(int), (size_t)i * 2);
         for (int i = 0; i < READERS; i++) ty_spawn(NULL, receive_all, NULL);
         for (int i = 0; i < CHANS; i++) ty_spawn(NULL, send_all, chans[i]);
         ty_sched_run();
-        CHECK(atomic_load(&ended) == READERS);
-        CHECK(atomic_load(&got) == CHANS * VALUES);
-        CHECK(atomic_load(&sum) == (long)CHANS * VALUES * (VALUES + 1) / 2);
+        CHECK(atomic_load_explicit(&ended, memory_order_seq_cst) == READERS);
+        CHECK(atomic_load_explicit(&got, memory_order_seq_cst) == CHANS * VALUES);
+        CHECK(atomic_load_explicit(&sum, memory_order_seq_cst) == (long)CHANS * VALUES * (VALUES + 1) / 2);
         for (int i = 0; i < CHANS; i++) ty_chan_release(chans[i]);
     }
     ty_sched_shutdown();

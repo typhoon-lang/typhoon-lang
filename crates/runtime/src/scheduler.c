@@ -1232,7 +1232,7 @@ int ty_chan_try_recv(struct SlabArena* arena, struct TyChan* ch, void* out) {
 
 /* Parks until one of the channels may be ready. Not part of ty_chan_select(), where the
  * compiler would keep the address of a thread-local variable from before the switch. */
-__attribute__((noinline)) static void select_park(SlabArena* arena, struct TyChan** chans, int count) {
+TY_NOINLINE static void select_park(SlabArena* arena, struct TyChan** chans, int count) {
     if (atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire)) coro_exit(); /* as in chan_park() */
     Worker* w = current_worker();
     TyCoro* me = w->current;
@@ -1266,7 +1266,7 @@ __attribute__((noinline)) static void select_park(SlabArena* arena, struct TyCha
     slab_free(arena, select.watchers, size_to_class(size));
 }
 
-__attribute__((noinline)) static int select_ready(struct TyChan** chans, int count) {
+TY_NOINLINE static int select_ready(struct TyChan** chans, int count) {
     int first = (int)(ty_rand() % (uint32_t)count); /* so that a busy channel cannot hide the others */
     for (int i = 0; i < count; i++) {
         int at = (first + i) % count;

@@ -26,6 +26,7 @@
  *     atomic_compare_exchange_weak_explicit(obj,exp,des,succ,fail)
  *     atomic_fetch_add_explicit(obj, val, order)
  *     atomic_fetch_sub_explicit(obj, val, order)
+ *     atomic_exchange_explicit(obj, val, order)   (32-bit only)
  *
  *   memory_order values used
  *   ─────────────────────────
@@ -172,6 +173,12 @@ ty__fetch_add64(volatile long long* obj, long long val, memory_order order) {
 /* ── atomic_fetch_sub_explicit ──────────────────────────────────────────── */
 #define atomic_fetch_sub_explicit(obj, val, order) \
     atomic_fetch_add_explicit(obj, -(val), order)
+
+/* ── atomic_exchange_explicit ───────────────────────────────────────────── */
+/* shortcut: 32-bit objects only, anything else does not compile. Add the 64-bit one when needed. */
+#define atomic_exchange_explicit(obj, val, order)                           \
+    ( (void)sizeof(char[ sizeof(*(obj)) == 4 ? 1 : -1 ]), (void)(order),    \
+      _InterlockedExchange((volatile long*)(obj), (long)(val)) )
 
 /* ── CAS helpers ────────────────────────────────────────────────────────── */
 /*

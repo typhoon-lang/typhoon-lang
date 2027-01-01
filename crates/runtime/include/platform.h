@@ -133,6 +133,7 @@ static inline int ty_fd_close(ty_fd_t fd) { return close(fd); }
 
 /* ── thread-local ────────────────────────────────────────────────────────── */
 #define TY_THREAD_LOCAL __thread
+#define TY_NOINLINE __attribute__((noinline))
 
 /* ── threads ─────────────────────────────────────────────────────────────── */
 typedef pthread_t TyThread;
@@ -361,6 +362,7 @@ static inline int ty_fd_close(ty_fd_t fd) {
 
 /* ── thread-local ────────────────────────────────────────────────────────── */
 #define TY_THREAD_LOCAL __declspec(thread)
+#define TY_NOINLINE __declspec(noinline)
 
 /* ── threads ─────────────────────────────────────────────────────────────── */
 typedef HANDLE TyThread;

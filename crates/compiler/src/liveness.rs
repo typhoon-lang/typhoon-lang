@@ -6,10 +6,17 @@ use crate::span::Span;
 use crate::type_inference::InferType;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-#[derive(Clone, Debug)]
-pub struct DropInfo {
-    pub name: String,
-    pub is_heap: bool,
+/// What the code generator needs to free the memory of loops and recursion.
+#[derive(Clone, Debug, Default)]
+pub struct Ownership {
+    /// For the body of each loop: the variables from outside that no round can change, not
+    /// even through a method. "" is the array that `for` goes through.
+    pub steady: HashMap<NodeId, HashSet<String>>,
+    /// For each function: whether a parameter is owned, so that methods can change it.
+    pub owned_params: HashMap<String, Vec<bool>>,
+    /// For the body of each `conc`: the parts of each variable from outside that it names,
+    /// as `h.read`. Another task may have the rest.
+    pub named: HashMap<NodeId, BTreeSet<String>>,
 }
 
 type Checked = Result<(), String>;
@@ -129,7 +136,9 @@ pub struct LiveAnalyzer<'a> {
     /// What would have taken one value out of an array.
     from_array: Option<Gone>,
     in_task: bool,
-    drops: HashMap<NodeId, Vec<DropInfo>>,
+    /// `None` in a generic function: its types are not known.
+    steady: Option<HashMap<NodeId, HashSet<String>>>,
+    found: Ownership,
 }
 
 const OWNED: [&str; 6] = ["Buf", "Socket", "Listener", "ReadSocket", "WriteSocket", "File"];
@@ -159,15 +168,12 @@ impl<'a> LiveAnalyzer<'a> {
             named: vec![],
             from_array: None,
             in_task: false,
-            drops: HashMap::new(),
+            steady: None,
+            found: Ownership::default(),
         }
     }
 
-    pub fn drops(&self) -> Vec<String> {
-        self.drops.values().flatten().map(|d| d.name.clone()).collect()
-    }
-
-    pub fn analyze_module(&mut self, module: &Module) -> Result<&HashMap<NodeId, Vec<DropInfo>>, Vec<String>> {
+    pub fn analyze_module(&mut self, module: &Module) -> Result<&Ownership, Vec<String>> {
         self.find_owned_types(module);
         for decl in &module.declarations {
             match &decl.node {
@@ -186,8 +192,9 @@ impl<'a> LiveAnalyzer<'a> {
             let mut errors = vec![];
             let before = self.takes.clone();
             for decl in &module.declarations {
-                let DeclarationKind::Function { name, params, body, .. } = &decl.node else { continue };
+                let DeclarationKind::Function { name, params, body, generics, .. } = &decl.node else { continue };
                 self.in_task = false;
+                self.steady = generics.is_empty().then(HashMap::new);
                 self.state = State { scopes: vec![vec![]], dead: false };
                 self.param_takes = vec![Parts::new(); params.len()];
                 self.params.clear();
@@ -196,7 +203,13 @@ impl<'a> LiveAnalyzer<'a> {
                     let id = self.add(&p.name.name, false, owned, None);
                     self.params.push(id);
                 }
-                if let Err(e) = self.block(body, true) {
+                let checked = self.block(body, true);
+                if let Some(steady) = self.steady.take() {
+                    self.found.steady.extend(steady);
+                    let owned = params.iter().map(|p| self.owned_type(&p.type_annotation)).collect();
+                    self.found.owned_params.insert(name.name.clone(), owned);
+                }
+                if let Err(e) = checked {
                     errors.push(e);
                     (self.breaks, self.continues, self.walked) = (vec![], vec![], vec![]);
                 }
@@ -208,7 +221,7 @@ impl<'a> LiveAnalyzer<'a> {
                 }
             }
             if self.takes == before {
-                return if errors.is_empty() { Ok(&self.drops) } else { Err(errors) };
+                return if errors.is_empty() { Ok(&self.found) } else { Err(errors) };
             }
         }
     }
@@ -788,10 +801,7 @@ impl<'a> LiveAnalyzer<'a> {
         self.state.scopes.push(vec![]);
         block.statements.iter().try_for_each(|s| self.statement(s))?;
         block.trailing_expression.iter().try_for_each(|e| self.expr(e, take))?;
-        let scope = self.state.scopes.pop().unwrap_or_default();
-        // Memory goes with the task: nothing to free here.
-        let live = scope.into_iter().filter(|b| b.moved.is_empty() && !b.mutable);
-        self.drops.insert(block.block_id, live.map(|b| DropInfo { name: b.name, is_heap: false }).collect());
+        self.state.scopes.pop();
         Ok(())
     }
 
@@ -875,6 +885,9 @@ impl<'a> LiveAnalyzer<'a> {
         self.in_task = around;
         let (named, read): (BTreeSet<_>, BTreeSet<_>) = std::mem::take(&mut self.named).into_iter().partition(|(_, owned)| *owned);
         let named: BTreeSet<Place> = named.into_iter().map(|(place, _)| place).collect();
+        let parts = named.iter().chain(read.iter().map(|(place, _)| place));
+        let parts = parts.filter_map(|p| Some(join_path(&self.by_id(p.var)?.name, &p.part))).collect();
+        self.found.named.insert(body.block_id, parts);
         (self.named, self.breaks, self.continues, self.walked) = outer;
         self.state = outside;
         checked?;
@@ -901,10 +914,17 @@ impl<'a> LiveAnalyzer<'a> {
     fn loop_(&mut self, kind: &LoopKind, body: &Block) -> Checked {
         match &kind.node {
             LoopKindKind::For { pattern, iterator, .. } => {
-                let place = self.place(iterator).filter(|_| self.is_owned(iterator));
+                let named = self.place(iterator);
+                let place = named.clone().filter(|_| self.is_owned(iterator));
                 self.expr(iterator, place.is_none())?;
                 let Some(place) = place else {
-                    return self.rounds(None, Some(pattern), &None, body);
+                    let changes = |s: &Self| named.as_ref().and_then(|p| s.by_id(p.var)).map(|b| b.changes);
+                    let before = changes(self);
+                    self.rounds(None, Some(pattern), &None, body)?;
+                    if let (true, Some(steady)) = (before.is_some() && changes(self) == before, &mut self.steady) {
+                        steady.entry(body.block_id).or_default().insert(String::new());
+                    }
+                    return Ok(());
                 };
                 // The loop takes the array only if its body takes what is in it.
                 let element = Some(Place { var: place.var, part: join_path(&place.part, ELEMENT) });
@@ -986,6 +1006,14 @@ impl<'a> LiveAnalyzer<'a> {
                 self.state = merge(ends, head.scopes.len());
                 for (mine, round) in self.state.scopes.iter_mut().flatten().zip(next.scopes.iter().flatten()) {
                     mine.changes = mine.changes.max(round.changes);
+                }
+                if let Some(steady) = &mut self.steady {
+                    let mut names = HashMap::new(); // an inner variable hides an outer one
+                    for (then, now) in first.scopes.iter().flatten().zip(next.scopes.iter().flatten()) {
+                        names.insert(&then.name, !then.owned && then.changes == now.changes);
+                    }
+                    let names = names.into_iter().filter(|(_, steady)| *steady).map(|(name, _)| name.clone());
+                    steady.insert(body.block_id, names.collect());
                 }
                 return Ok(());
             }
@@ -1069,14 +1097,14 @@ mod tests {
     // Methods are functions by now, see desugar.rs.
     const HEAD: &str = "namespace main\nstruct File { id: Int32 }\nstruct H { f: File, n: Int32 }\nextern \"C\" { fn __ty_rt__File__close(self: File) }\nfn __ty_method__File__close(self: File) { __ty_rt__File__close(self); }\nfn end(f: File) -> Int32 { f.close(); return 1; }\nfn look(f: File) -> Int32 { return f.id; }\n";
 
-    fn check(params: &str, body: &str) -> (Vec<String>, Vec<String>) {
+    fn check(params: &str, body: &str) -> (Vec<String>, Ownership) {
         let source = format!("{HEAD}fn t({params}) -> Int32 {{ {body} return 0; }}");
         let module = Parser::new(Lexer::new(source).tokenize()).parse_module().unwrap();
         let mut checker = TypeChecker::new();
         checker.check_module(&module, &HashMap::new()).unwrap_or_else(|e| panic!("{body}: {e:?}"));
         let mut analyzer = LiveAnalyzer::with_types(checker.types());
         let errors = analyzer.analyze_module(&module).err().unwrap_or_default();
-        (errors, analyzer.drops())
+        (errors, analyzer.found)
     }
 
     fn errors(params: &str, body: &str) -> Vec<String> {
@@ -1138,7 +1166,21 @@ mod tests {
     }
 
     #[test]
-    fn what_nobody_uses_is_dropped() {
-        assert!(check("count: Int32", "let spare = 1;").1.iter().any(|m| m.contains("spare")));
+    fn steady_is_what_no_round_changes() {
+        let steady = |params: &str, body: &str| {
+            let (errors, found) = check(params, body);
+            assert_eq!(errors, Vec::<String>::new(), "{body}");
+            let mut names: Vec<_> = found.steady.into_values().flatten().collect();
+            names.sort();
+            names.join(" ")
+        };
+        let xs = "b: Bool, n: Int32, xs: [Int32]";
+        assert_eq!(steady(xs, "let mut ys = xs; while b { ys += n; }"), "b n xs");
+        assert_eq!(steady(xs, "let mut ys = xs; while b { ys[0] = n; }"), "b n xs");
+        assert_eq!(steady(xs, "let mut ys = xs; while b { if b { ys += n; continue; } }"), "b n xs");
+        assert_eq!(steady(xs, "for x in xs { n; }"), " b n xs");
+        assert_eq!(steady(xs, "let mut ys = xs; for y in ys { ys += n; }"), "b n xs");
+        assert_eq!(steady("b: Bool, f: File", "while b { look(f); }"), "b");
+        assert_eq!(steady("b: Bool, f: File", "let fs = [f]; while b { b; }"), "b");
     }
 }

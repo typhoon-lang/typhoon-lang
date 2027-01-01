@@ -116,7 +116,7 @@ static void small_accept_loop_coro(void* arena, void* arg) {
     TyListener* listener = (TyListener*)arg;
     for (int i = 0; i < 8; i++) {
         TyResult_Socket_i32 accept_res;
-        __ty_rt__Listener__accept(arena, listener, &accept_res);
+        __ty_rt__Listener__accept(NULL, listener, &accept_res); /* the task that serves it closes it */
         if (accept_res.tag != 0) {
             fprintf(stderr, "small accept %d failed\n", i);
             continue;
@@ -207,7 +207,7 @@ static void scale_accept_loop_coro(void* arena, void* arg) {
     TyListener* listener = (TyListener*)arg;
     for (int i = 0; i < N_CORO; i++) {
         TyResult_Socket_i32 accept_res;
-        __ty_rt__Listener__accept(arena, listener, &accept_res);
+        __ty_rt__Listener__accept(NULL, listener, &accept_res); /* the task that serves it closes it */
         if (accept_res.tag != 0) continue;
         ConnSpawnArgs* spawn_args = (ConnSpawnArgs*)malloc(sizeof(ConnSpawnArgs));
         spawn_args->sock = (TySocket*)accept_res.value;

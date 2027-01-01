@@ -45,9 +45,28 @@ void ty_rounds_enter(SlabArena* arena, TyRounds* r);
 int  ty_rounds_full(SlabArena* arena, TyRounds* r); /* worth freeing now? */
 void ty_rounds_free_begin(SlabArena* arena, TyRounds* r);
 void ty_rounds_free_end(SlabArena* arena, TyRounds* r);
+/* The same for a call of a function that can reach itself: 7 words in recursion.rs. */
+typedef struct TyCall {
+    TyRounds rounds;
+    size_t outer;
+} TyCall;
+
+int  ty_call_wanted(SlabArena* arena); /* should the next call free what it allocates? */
+void ty_call_enter(SlabArena* arena, TyCall* c);
+int  ty_call_full(SlabArena* arena, TyCall* c); /* on return: worth freeing now? */
+void ty_call_free_end(SlabArena* arena, TyCall* c); /* after ty_rounds_free_begin */
+
 /* For the TyCopyFn of something registered with slab_arena_on_free. Returns 1 if
  * the value is being kept, not copied; then `ptr` is not freed with the round. */
 int  slab_arena_keep(SlabArena* arena, void* ptr);
+
+/* A file or socket starts with this. `close` ends its use at once; the handle itself
+ * stays until `release`, so that no other file takes its place while a name for it is
+ * left. Without an arena nobody else closes it. */
+typedef struct TyHandle { struct OnFree* owner; } TyHandle;
+void ty_handle_own(SlabArena* arena, void (*release)(void*), void* handle);
+void ty_handle_disown(void* handle);
+void ty_copy_handle(SlabArena* arena, void* slot); /* a TyCopyFn */
 
 /* Helper: map allocation size to runtime size class (exported for scheduler) */
 int32_t    size_to_class(size_t size);

@@ -7,6 +7,14 @@ mod exec;
 mod link;
 
 fn main() {
+    // Every level of an expression takes stack, and on Windows `main` has 1 MB of it.
+    let compiler = std::thread::Builder::new().stack_size(64 << 20).spawn(run).expect("cannot start a thread");
+    if compiler.join().is_err() {
+        std::process::exit(101); // it has said why
+    }
+}
+
+fn run() {
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 3 {

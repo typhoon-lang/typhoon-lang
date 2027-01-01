@@ -7,18 +7,20 @@ impl Buf {
         return ty_buf_into_str(self);
     }
     fn push_int(self: Buf, n: Int64) {
-        let mut nm = n
-        if nm == 0 as Int64 {
-            ty_buf_push_byte(self, 48 as Int8)
-            return
-        }
-        let neg = nm < 0 as Int64
-        if neg {
+        // Every number fits below zero, the smallest one not above it.
+        let mut left = n
+        if n < 0 as Int64 {
             ty_buf_push_byte(self, 45 as Int8)
-            let v = 0 as Int64 - nm
-            self.__push_int_inner(v)
         } else {
-            self.__push_int_inner(nm)
+            left = 0 as Int64 - n
+        }
+        let mut unit = 1 as Int64
+        while left / unit <= 0 as Int64 - 10 as Int64 {
+            unit = unit * 10 as Int64
+        }
+        while unit > 0 as Int64 {
+            ty_buf_push_byte(self, (48 as Int64 - left / unit % 10 as Int64) as Int8)
+            unit = unit / 10 as Int64
         }
     }
     fn push_byte(self: Buf, c: Int8) {
@@ -32,16 +34,6 @@ impl Buf {
     }
     fn at(self: Buf, i: Int64) -> Int8 {
         return ty_buf_byte(self, i);
-    }
-    fn __push_int_inner(self: Buf, n: Int64) {
-        let mut nm = n
-        if nm == 0 as Int64 {
-            return
-        }
-        let d = (nm % 10 as Int64) as Int8
-        let rest = nm / 10 as Int64
-        self.__push_int_inner(rest)
-        ty_buf_push_byte(self, d + 48 as Int8)
     }
 }
 

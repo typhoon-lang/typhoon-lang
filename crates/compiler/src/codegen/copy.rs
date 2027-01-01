@@ -5,8 +5,7 @@ use super::typeregistry::{IrFunction, CHAN_TY};
 /// when it finishes, so the other task must not keep pointers into it.
 impl<'a> IrBuilder<'a> {
     /// The `TyCopyFn` for values of this LLVM type, generated on first use.
-    /// `None` when nothing in the value points into task memory: numbers, and
-    /// handles that are meant to be shared (`ref`, sockets, files).
+    /// `None` when nothing in the value points into task memory: numbers and `ref`.
     pub fn copy_fn(&mut self, ty: &str) -> Option<String> {
         match ty {
             "%struct.Str*" => return Some("ty_copy_str".to_string()),
@@ -14,6 +13,10 @@ impl<'a> IrBuilder<'a> {
             "%struct.TyArray*" => return Some("ty_copy_array".to_string()),
             // Not copied but shared: the other task then keeps it alive too.
             CHAN_TY => return Some("ty_copy_chan".to_string()),
+            // Not copied either: the other task becomes the owner, who closes it in the end.
+            "%struct.File*" | "%struct.Socket*" | "%struct.Listener*" | "%struct.ReadSocket*" | "%struct.WriteSocket*" => {
+                return Some("ty_copy_handle".to_string())
+            }
             _ => {}
         }
         if let Some(layout) = self.reg.enum_layouts.get(ty) {

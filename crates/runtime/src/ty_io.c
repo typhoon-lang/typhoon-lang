@@ -63,6 +63,7 @@ struct TyStdin {
  * ════════════════════════════════════════════════════════════════════════════ */
 
 struct TyFile {
+    TyHandle handle;
     int fd;
     int closed; /* debug guard, same pattern as Socket__close (Task 0.3) */
 #ifdef _WIN32
@@ -162,9 +163,15 @@ static int ty_mode_to_flags(TyMode mode) {
 }
 #endif
 
+static void release_file(void* file) {
+    TyFile* f = (TyFile*)file;
+    f->handle.owner = NULL;
+    if (f->closed) g_file_pool_free(f);
+    else __ty_rt__File__close(NULL, f);
+}
+
 void __ty_rt__fs__open(void* task, TyStr* path, TyMode mode,
     TyResult_File_i32* out) {
-    (void)task;
     if (!out) return;
     out->tag = 1;
     out->ok = NULL;
@@ -229,6 +236,7 @@ void __ty_rt__fs__open(void* task, TyStr* path, TyMode mode,
     }
     f->fd = fd;
     f->closed = 0;
+    ty_handle_own((SlabArena*)task, release_file, f);
 #ifdef _WIN32
     f->pos = 0;
 #endif
@@ -242,6 +250,7 @@ void __ty_rt__File__close(void* task, TyFile* self) {
     (void)task;
     if (!self) return;
     TY_ASSERT(!self->closed, "File__close called twice — liveness checker bug");
+    if (self->closed) return;
     self->closed = 1;
 
     if (self->fd >= 0) {
@@ -252,7 +261,7 @@ void __ty_rt__File__close(void* task, TyFile* self) {
 #endif
         self->fd = -1;
     }
-    g_file_pool_free(self);
+    if (!self->handle.owner) g_file_pool_free(self);
 }
 
 /*
@@ -632,21 +641,12 @@ TyStr* ty_stdin_read_line(SlabArena* arena, TyStdin* h) {
 
 int64_t ty_sys_write(int fd, const char* buf, size_t len) {
     if (len == 0) return 0;
+    /* Not _write(): it turns every \n into \r\n. */
     if (fd == 1 || fd == 2) {
-        HANDLE h = (fd == 1) ? GetStdHandle(STD_OUTPUT_HANDLE) : GetStdHandle(STD_ERROR_HANDLE);
-        if (h == INVALID_HANDLE_VALUE) return -1;
-        DWORD mode = 0;
-        if (!GetConsoleMode(h, &mode)) {
-            int n = _write(fd, buf, (unsigned int)len);
-            return (int64_t)n;
-        }
-        DWORD written = 0;
-        BOOL ok = WriteConsoleA(h, buf, (DWORD)len, &written, NULL);
-        return ok ? (int64_t)written : -1;
-    }
-    if (fd == 0) {
-        int n = _write(fd, buf, (unsigned int)len);
-        return (int64_t)n;
+        HANDLE con = GetStdHandle(fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+        DWORD mode = 0, written = 0;
+        if (GetConsoleMode(con, &mode))
+            return WriteConsoleA(con, buf, (DWORD)len, &written, NULL) ? (int64_t)written : -1;
     }
     /* fd here is a CRT file descriptor from _open() (File I/O is the
      * only non-console caller of this function on Windows — ty_net.c's

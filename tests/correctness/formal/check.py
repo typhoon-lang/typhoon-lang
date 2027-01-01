@@ -15,10 +15,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# Model: its constants, the constants that each switch a bug on, liveness property.
+# Model, and perhaps which size of it: its constants, the constants that each switch a bug on, liveness property.
 MODELS = {
     "Park": ("Workers = {w1, w2, w3}\nRounds = 3", ["EnqueueEarly"], "Ends"),
-    "Idle": ("Main = m\nWorkers = {w1}\nProducers = {p1, p2}\nNobody = nobody", ["SkipLastLook", "LeaveSearching"], "AllDone"),
+    "Idle": ("Main = m\nWorkers = {w1}\nProducers = {p1, p2}\nNobody = nobody", ["SkipLastLook", "SkipLeft", "LeaveSearching"], None),
+    "Idle small": ("Main = m\nWorkers = {w1}\nProducers = {p1}\nNobody = nobody", ["WakerCounts"], "AllDone"),
     "Channel": ("Tasks = {t1, t2, t3, t4}\nMaxSends = 3", ["CountLate"], None),
     "Queue": ("Senders = {s1, s2}\nReceivers = {r1, r2}\nEach = 2\nCap = 1", ["NoMoveUp"], "Ends"),
     "Deque": ("Thieves = {t1, t2}\nItems = 4\nCap = 2", ["NoFence"], None),
@@ -29,11 +30,13 @@ MODELS = {
 
 def check(job: tuple[str, str | None]) -> bool:
     name, bug = job
-    constants, switches, live = MODELS[name]
+    constants, _, live = MODELS[name]
+    spec = name.split()[0]
+    switches = [s for model in MODELS if model.split()[0] == spec for s in MODELS[model][1]]
     with tempfile.TemporaryDirectory(prefix="ty-tla-") as tmp:
-        cfg = Path(tmp) / f"{name}.cfg"
+        cfg = Path(tmp) / f"{spec}.cfg"
         cfg.write_text(f"SPECIFICATION Spec\nCONSTANTS\n{constants}\n" + "".join(f"{s} = {str(s == bug).upper()}\n" for s in switches) + "INVARIANT Safe\n" + (f"PROPERTY {live}\n" if live else ""))
-        cmd = ["java", "-XX:+UseParallelGC", "-jar", os.environ["TLA_JAR"], "-deadlock", "-workers", "2", "-metadir", tmp, "-config", str(cfg), str(HERE / f"{name}.tla")]
+        cmd = ["java", "-XX:+UseParallelGC", "-jar", os.environ["TLA_JAR"], "-deadlock", "-workers", "2", "-metadir", tmp, "-config", str(cfg), str(HERE / f"{spec}.tla")]
         done = subprocess.run(cmd, capture_output=True, text=True, cwd=tmp)
     # 0: no error. 12: an invariant is violated. 13: a liveness property is.
     good = done.returncode in ((12, 13) if bug else (0,))

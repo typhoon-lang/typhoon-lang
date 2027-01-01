@@ -7,6 +7,7 @@ mod typeregistry;
 mod ir_builder;
 mod conc;
 mod copy;
+mod recursion;
 mod types;
 mod emit_stmt;
 mod emit_expr;
@@ -34,7 +35,7 @@ impl Codegen {
         module: &Module,
         types: &HashMap<NodeId, InferType>,
         specializations: &HashMap<(String, Vec<InferType>), String>,
-        drop_map: &HashMap<NodeId, Vec<DropInfo>>,
+        ownership: &Ownership,
         original_ns_by_symbol: &HashMap<String, String>,
         enum_variants: &HashMap<String, (String, Vec<TypeVarId>, Option<InferType>)>,
     ) -> IrModule {
@@ -42,7 +43,7 @@ impl Codegen {
             module,
             types,
             specializations,
-            drop_map,
+            ownership,
             original_ns_by_symbol,
             enum_variants,
         )
@@ -64,21 +65,6 @@ pub fn int_suffix_to_llvm(suffix: &str) -> &'static str {
         "i16" => "i16",
         "i64" => "i64",
         _ => "i32",
-    }
-}
-
-pub fn get_size_class(size: i64) -> u32 {
-    match size {
-        0..=8 => 0,
-        9..=16 => 1,
-        17..=32 => 2,
-        33..=64 => 3,
-        65..=128 => 4,
-        129..=256 => 5,
-        257..=512 => 6,
-        513..=1024 => 7,
-        // shortcut: the runtime gives 2048 bytes here, use slab_alloc_sized for more.
-        _ => 8,
     }
 }
 
@@ -297,7 +283,7 @@ pub use crate::ast::{NodeId, Spanned, Declaration, DeclarationKind, Parameter, T
 pub use crate::codegen::typeregistry::{EnumDef, EnumVariantDef, EnumVariantLayout, IrModule};
 pub use crate::span::Span;
 pub use crate::type_inference::InferType;
-pub use crate::liveness::DropInfo;
+pub use crate::liveness::Ownership;
 use std::collections::HashMap;
 
 #[cfg(test)]
@@ -322,15 +308,12 @@ mod tests {
             .check_module(&module, &std::collections::HashMap::new())
             .unwrap();
         let mut liveness = crate::liveness::LiveAnalyzer::with_types(checker.types());
-        let drop_map = liveness
-            .analyze_module(&module)
-            .unwrap_or(&std::collections::HashMap::new())
-            .clone();
+        let ownership = liveness.analyze_module(&module).cloned().unwrap_or_default();
         Codegen::lower_module(
             &module,
             checker.types(),
             &checker.specializations,
-            &drop_map,
+            &ownership,
             &std::collections::HashMap::new(),
             &checker.registry.enum_variants,
         )

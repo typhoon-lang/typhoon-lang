@@ -70,6 +70,7 @@
  * exposing TyFile in the public ty_io.h while still allowing the IOCP
  * backend to access the file position field. */
 struct TyFile {
+    TyHandle handle;
     int fd;
     int closed;
 #ifdef _WIN32

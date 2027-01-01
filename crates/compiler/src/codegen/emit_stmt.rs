@@ -17,7 +17,6 @@ impl<'a> IrBuilder<'a> {
     ) -> String {
         self.reset_for_function(&name.name, ret_ty);
         self.emit("entry:".to_string());
-        self.emit("  call void @ty_safepoint()".to_string());
         self.emit_hidden_param("task");
         for p in params {
             let ty = self
@@ -26,7 +25,7 @@ impl<'a> IrBuilder<'a> {
             self.emit_function_param(p.name.name.clone(), ty);
         }
 
-        self.emit_body(body, ret_ty);
+        self.emit_body_again(&name.name, params, body, ret_ty);
         self.finish_function_ir()
     }
 

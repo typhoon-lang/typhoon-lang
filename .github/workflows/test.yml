@@ -184,6 +184,11 @@ jobs:
         run: |
           python3 tests/correctness/language/run.py
           TY_BIN=target/release/tyc python3 tests/correctness/language/run.py
+      - name: Random programs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          TY_BIN=target/debug/tyc python3 tests/correctness/language/random_programs.py 0 200
+          TY_BIN=target/release/tyc python3 tests/correctness/language/random_programs.py 200 400
       - name: Fuzz every combination of syntax
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: ./target/debug/typhoon-fuzz combine | grep -v '^resolve_module'

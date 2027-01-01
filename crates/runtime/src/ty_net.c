@@ -256,8 +256,37 @@ static void ty_sock_prepare(ty_sock_t s) {
 #endif
 }
 
+/* What the owner does in the end, whether somebody closed it or not. */
+static void release_listener(void* handle) {
+    TyListener* h = (TyListener*)handle;
+    h->handle.owner = NULL;
+    if (h->closed) g_listener_pool_free(h);
+    else __ty_rt__Listener__close(NULL, h);
+}
+
+static void release_socket(void* handle) {
+    TySocket* h = (TySocket*)handle;
+    h->handle.owner = NULL;
+    if (h->closed) g_socket_pool_free(h);
+    else __ty_rt__Socket__close(NULL, h);
+}
+
+static void release_read_half(void* handle) {
+    TyReadSocket* h = (TyReadSocket*)handle;
+    h->handle.owner = NULL;
+    if (h->closed) g_read_pool_free(h);
+    else __ty_rt__ReadSocket__close(NULL, h);
+}
+
+static void release_write_half(void* handle) {
+    TyWriteSocket* h = (TyWriteSocket*)handle;
+    h->handle.owner = NULL;
+    if (h->closed) g_write_pool_free(h);
+    else __ty_rt__WriteSocket__close(NULL, h);
+}
+
 /* Wrap a connected socket. Takes ownership of `s`; NULL if out of memory. */
-static TySocket* socket_new(ty_sock_t s) {
+static TySocket* socket_new(void* task, ty_sock_t s) {
     TySocket* sock = g_socket_pool_alloc();
     if (!sock) {
         ty_sock_close(s);
@@ -270,6 +299,7 @@ static TySocket* socket_new(ty_sock_t s) {
     Worker* w = ty_sched_current_worker();
     sock->fds = w ? &w->fd_set : NULL;
     if (sock->fds) ty_fdset_add(sock->fds, (ty_fd_t)s);
+    ty_handle_own((SlabArena*)task, release_socket, sock);
     return sock;
 }
 
@@ -433,9 +463,11 @@ void __ty_rt__Network__listen(void* task, TyNetwork* self, TyStr* addr, TyResult
         return;
     }
     listener->sock = s;
+    listener->closed = 0;
     Worker* w = ty_sched_current_worker();
     listener->fds = w ? &w->fd_set : NULL;
     if (listener->fds) ty_fdset_add(listener->fds, (ty_fd_t)s);
+    ty_handle_own((SlabArena*)task, release_listener, listener);
 
     result.tag = 0;
     result.value = listener;
@@ -516,7 +548,7 @@ void __ty_rt__Network__dial(void* task, TyNetwork* self, TyStr* addr, TyResult_S
     }
 #endif
 
-    accept_done(out, socket_new(s));
+    accept_done(out, socket_new(task, s));
 }
 
 void __ty_rt__Listener__accept(void* task, TyListener* self, TyResult_Socket_i32* out) {
@@ -551,7 +583,7 @@ void __ty_rt__Listener__accept(void* task, TyListener* self, TyResult_Socket_i32
             ty_io_submit(&op); /* parks; the backend calls accept() */
             int64_t got = ty_io_take_result(coro);
             if (got >= 0) {
-                accept_done(out, socket_new((ty_sock_t)got));
+                accept_done(out, socket_new(task, (ty_sock_t)got));
                 return;
             }
 #if defined(_WIN32)
@@ -639,7 +671,7 @@ void __ty_rt__Listener__accept(void* task, TyListener* self, TyResult_Socket_i32
     }
 #undef TY_ACCEPT_SYNC_TIMEOUT_MS
 
-    accept_done(out, socket_new(c));
+    accept_done(out, socket_new(task, c));
 }
 
 /* ── Socket.split() ───────────────────────────────────────────────────────────
@@ -657,8 +689,8 @@ void __ty_rt__Listener__accept(void* task, TyListener* self, TyResult_Socket_i32
  * LLVM call does not pass. codegen/types.rs applies the same rule.
  */
 void __ty_rt__Socket__split(void* task, TySocket* self, TySplitResult* out) {
-    (void)task;
     atomic_store_explicit(&self->half_count, 2, memory_order_relaxed);
+    ty_handle_disown(self); /* the last half closes it */
 
     TyReadSocket* r = g_read_pool_alloc();
     TyWriteSocket* w = g_write_pool_alloc();
@@ -666,6 +698,8 @@ void __ty_rt__Socket__split(void* task, TySocket* self, TySplitResult* out) {
     r->closed = 0;
     w->sock = self;
     w->closed = 0;
+    ty_handle_own((SlabArena*)task, release_read_half, r);
+    ty_handle_own((SlabArena*)task, release_write_half, w);
 
     out->read = r;
     out->write = w;
@@ -678,6 +712,7 @@ void __ty_rt__ReadSocket__close(void* task, TyReadSocket* self) {
     (void)task;
     if (!self) return;
     TY_ASSERT(!self->closed, "ReadSocket__close called twice — liveness checker bug");
+    if (self->closed) return;
     self->closed = 1;
 
     TySocket* sock = self->sock;
@@ -685,13 +720,14 @@ void __ty_rt__ReadSocket__close(void* task, TyReadSocket* self) {
     if (sock && atomic_fetch_sub_explicit(&sock->half_count, 1, memory_order_acq_rel) == 1) {
         __ty_rt__Socket__close(task, sock);
     }
-    g_read_pool_free(self);
+    if (!self->handle.owner) g_read_pool_free(self);
 }
 
 void __ty_rt__WriteSocket__close(void* task, TyWriteSocket* self) {
     (void)task;
     if (!self) return;
     TY_ASSERT(!self->closed, "WriteSocket__close called twice — liveness checker bug");
+    if (self->closed) return;
     self->closed = 1;
 
     TySocket* sock = self->sock;
@@ -702,7 +738,7 @@ void __ty_rt__WriteSocket__close(void* task, TyWriteSocket* self) {
     if (sock && atomic_fetch_sub_explicit(&sock->half_count, 1, memory_order_acq_rel) == 1) {
         __ty_rt__Socket__close(task, sock);
     }
-    g_write_pool_free(self);
+    if (!self->handle.owner) g_write_pool_free(self);
 }
 
 /* `Err(0)` means that the other side closed. Only what arrived takes memory in
@@ -863,6 +899,9 @@ void __ty_rt__Listener__close(void* task, TyListener* self) {
     (void)task;
     if (!self) return;
 
+    if (self->closed) return;
+    self->closed = 1;
+
     /* Phase 4: remove from per-worker fd set and close. */
     ty_sock_t fd_to_close = self->sock;
     self->sock = TY_SOCK_INVALID;
@@ -872,7 +911,7 @@ void __ty_rt__Listener__close(void* task, TyListener* self) {
         ty_sock_force_shutdown(fd_to_close);
         ty_sock_close(fd_to_close);
     }
-    g_listener_pool_free(self);
+    if (!self->handle.owner) g_listener_pool_free(self);
 }
 
 void __ty_rt__Socket__close(void* task, TySocket* self) {
@@ -881,10 +920,11 @@ void __ty_rt__Socket__close(void* task, TySocket* self) {
 
     /* ── Debug guard: catch double-close from liveness checker bugs ── */
     TY_ASSERT(!self->closed, "Socket__close called twice — liveness checker bug");
+    if (self->closed) return;
     self->closed = 1;
     /* Not the current worker's set: we may have moved since socket_new(). */
     if (self->fds) ty_fdset_remove(self->fds, (ty_fd_t)self->sock);
     ty_sock_close(self->sock);
     self->sock = TY_SOCK_INVALID;
-    g_socket_pool_free(self);
+    if (!self->handle.owner) g_socket_pool_free(self);
 }

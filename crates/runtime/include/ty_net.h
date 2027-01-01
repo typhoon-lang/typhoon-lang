@@ -25,8 +25,9 @@ typedef int ty_sock_t;
 typedef struct TyNetwork { uint32_t _tag; } TyNetwork;
 struct TyFdSet;
 
-typedef struct TyListener { ty_sock_t sock; struct TyFdSet* fds; } TyListener;
+typedef struct TyListener { TyHandle handle; ty_sock_t sock; int closed; struct TyFdSet* fds; } TyListener;
 typedef struct TySocket {
+    TyHandle handle;
     ty_sock_t sock;
     int closed;
     /* Number of live halves sharing this socket's fd. 1 for a plain,
@@ -36,8 +37,8 @@ typedef struct TySocket {
     _Atomic(int) half_count;
     struct TyFdSet* fds;   /* the set that tracks this fd, or NULL */
 } TySocket;
-typedef struct TyReadSocket  { TySocket* sock; int closed; } TyReadSocket;
-typedef struct TyWriteSocket { TySocket* sock; int closed; } TyWriteSocket;
+typedef struct TyReadSocket  { TyHandle handle; TySocket* sock; int closed; } TyReadSocket;
+typedef struct TyWriteSocket { TyHandle handle; TySocket* sock; int closed; } TyWriteSocket;
 
 // Field layout mirrors what the compiler derives from `enum Result<T, E> { Ok(T), Err(E) }`
 // in result.ty: tag is field 0, then one payload slot per variant in

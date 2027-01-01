@@ -155,6 +155,10 @@ fn merge_ir_text(ir_file: &str, stdlib_ll: &PathBuf, merged_path: &str) -> std::
     let mut i = 0;
     while i < stdlib_lines.len() {
         let line = stdlib_lines[i].trim_start();
+        if line.contains(" = external global ") {
+            i += 1; // user IR always has it
+            continue;
+        }
         // Drop `declare` lines from stdlib — they are already present in user IR
         // (codegen emits them) and duplicates cause llvm errors.
         if line.starts_with("declare ") {
@@ -317,6 +321,7 @@ pub fn link_ir(ir_file: &str, output: &str) {
         cmd.arg("-fms-runtime-lib=static");
         cmd.arg("-Wl,/NODEFAULTLIB:LIBCMTD");
         cmd.arg("-lWs2_32");
+        cmd.arg("--rtlib=compiler-rt"); // has the functions for Float16
     } else {
         cmd.arg("-lm")
             .arg("-lpthread")

@@ -110,21 +110,25 @@ void ty_io_submit(const TyIoOp* op) {
     }
 #endif
 
+    ty_io_waits_add(1);
     ty_coro_set_blocked();
     if (!be->readiness_based) {
         /* io_uring, IOCP: the operation may complete, and this coroutine resume
          * on another worker, at any moment after the submit. So the scheduler
          * submits, once our context is saved (worker_resume_coro). */
         ty_io_park_coro_deferred((SlabArena*)ty_current_arena(), be, (TyIoOp*)op);
+        ty_io_waits_add(-1);
         return;
     }
     int rc = be->submit(be, op);
     if (rc < 0) {
+        ty_io_waits_add(-1);
         ty_coro_set_running(); /* nothing will wake us: we never parked */
         ty_coro_set_io_result(op->coro, rc);
         return;
     }
     ty_coro_block_and_yield();
+    ty_io_waits_add(-1); /* not the one who wakes us: see all_tasks_wait() */
 }
 
 /* ── poll ─────────────────────────────────────────────────────────────────── */

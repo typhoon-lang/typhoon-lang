@@ -105,7 +105,9 @@ static void answer_and_close(void* t, TySocket* s) {
 static const int chunk_sizes[] = { 16, 100, 1000, 4096 };
 static const int capacities[] = { 0, 1, 3, 64 };
 typedef struct { TySplitResult h; struct TyChan* ch; int chunk; int give_up; } Stream;
-static void copy_stream(SlabArena* arena, void* slot) { ty_copy_chan(arena, &((Stream*)slot)->ch); }
+/* Each task becomes the owner of its half. */
+static void copy_reader(SlabArena* arena, void* slot) { ty_copy_chan(arena, &((Stream*)slot)->ch); ty_copy_handle(arena, &((Stream*)slot)->h.read); }
+static void copy_writer(SlabArena* arena, void* slot) { ty_copy_chan(arena, &((Stream*)slot)->ch); ty_copy_handle(arena, &((Stream*)slot)->h.write); }
 static void read_stream(void* t, void* arg) {
     Stream* st = (Stream*)arg;
     TyResult_Buf_i32 got;
@@ -151,8 +153,8 @@ static void start_stream(void* t, TySocket* s, int give_up) {
     st.ch = ty_chan_new_in(t, sizeof(Buf*), capacities[(int)cap]);
     st.chunk = chunk_sizes[(int)size];
     st.give_up = give_up;
-    ty_spawn_closure(t, read_stream, &st, sizeof(st), copy_stream);
-    ty_spawn_closure(t, write_stream, &st, sizeof(st), copy_stream);
+    ty_spawn_closure(t, read_stream, &st, sizeof(st), copy_reader);
+    ty_spawn_closure(t, write_stream, &st, sizeof(st), copy_writer);
 }
 /* 'b': one large write to a client that is not reading yet. */
 static void write_big(void* t, TySocket* s) {
@@ -307,7 +309,7 @@ static void server(void* t, void* thread) {
     int total = ANSWERS + 2 + idle_n + 2 * streams + GONE;
     for (int i = 0; i < total; i++) {
         TyResult_Socket_i32 s;
-        __ty_rt__Listener__accept(t, l.value, &s);
+        __ty_rt__Listener__accept(NULL, l.value, &s); /* `serve` closes it */
         CHECK(s.tag == 0);
         ty_spawn(t, serve, s.value);
     }

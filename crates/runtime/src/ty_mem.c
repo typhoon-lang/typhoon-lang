@@ -159,7 +159,8 @@ typedef struct OnFree {
     struct OnFree* next;
     void (*fn)(void*);
     void* ptr;
-    int   kept; /* see "loop rounds" */
+    int   kept;   /* see "loop rounds" */
+    int   handle; /* `ptr` is a TyHandle */
 } OnFree;
 
 typedef struct Moving Moving;
@@ -175,6 +176,8 @@ typedef struct SlabArena {
     size_t        page_size;
     size_t        grown;  /* bytes in oversized blocks and in all pages but the current */
     Moving*       moving; /* set while a loop frees its rounds */
+    size_t        call_limit;   /* see ty_call_wanted */
+    size_t        return_limit; /* see ty_call_full */
     Buf*          out;    /* what this task is printing */
 } SlabArena;
 
@@ -214,6 +217,7 @@ static SlabArena* arena_init(BumpPage* pg, size_t page_size) {
     arena->page_size = page_size;
     arena->grown = 0;
     arena->moving = NULL;
+    arena->call_limit = arena->return_limit = 0;
     arena->out = NULL;
     for (int i = 0; i < NUM_SIZE_CLASSES; i++)
         arena->free_lists[i] = NULL;
@@ -242,8 +246,41 @@ void slab_arena_on_free(SlabArena* arena, void (*fn)(void*), void* ptr) {
     f->next = arena->on_free;
     f->fn = fn;
     f->ptr = ptr;
-    f->kept = 0;
+    f->kept = f->handle = 0;
     arena->on_free = f;
+}
+
+/* ── files and sockets ────────────────────────────────────────────────────────
+ * One that nobody closed is closed when its owner lets go of it: a task that ends,
+ * a loop round, or a message that nobody received. */
+
+/* Counts as this much memory, so that a loop lets go of them before a system that
+ * allows 256 open files runs out. */
+#define HANDLE_BYTES 4096
+
+void ty_handle_own(SlabArena* arena, void (*release)(void*), void* handle) {
+    TyHandle* h = (TyHandle*)handle;
+    h->owner = NULL;
+    if (!arena) return;
+    slab_arena_on_free(arena, release, h);
+    arena->on_free->handle = 1;
+    arena->grown += HANDLE_BYTES;
+    h->owner = arena->on_free;
+}
+
+void ty_handle_disown(void* handle) {
+    TyHandle* h = (TyHandle*)handle;
+    if (h->owner) *h->owner = (OnFree){ .next = h->owner->next };
+    h->owner = NULL;
+}
+
+/* There is only one of each, so the other task or the message becomes its owner. */
+void ty_copy_handle(SlabArena* arena, void* slot) {
+    TyHandle* h = *(TyHandle**)slot;
+    if (!h || slab_arena_keep(arena, h) || !h->owner) return;
+    void (*release)(void*) = h->owner->fn;
+    ty_handle_disown(h);
+    ty_handle_own(arena, release, h);
 }
 
 int slab_arena_cancel(SlabArena* arena, void (*fn)(void*), void* ptr) {
@@ -268,7 +305,8 @@ void slab_arena_free(SlabArena* arena) {
     if (!arena) return;
 
     if (arena->out) ty_out_write(arena->out);
-    for (OnFree* f = arena->on_free; f; f = f->next) f->fn(f->ptr);
+    for (OnFree* f = arena->on_free; f; f = f->next)
+        if (f->fn) f->fn(f->ptr);
 
     /* No cookie is 0, so any pointer still in use fails its next check. */
     arena->generation = 0;
@@ -751,7 +789,7 @@ typedef struct NewRange {
 
 struct Moving {
     NewRange* ranges; /* sorted */
-    size_t n_ranges;
+    size_t n_ranges, last_range;
     OnFree** on_free; /* sorted by ptr */
     size_t n_on_free;
     BumpPage* pages;
@@ -778,6 +816,30 @@ int ty_rounds_full(SlabArena* arena, TyRounds* r) {
     return arena_used(arena) >= r->limit;
 }
 
+/* Every call that frees takes some stack, so most calls of a deep recursion do not:
+ * only one after each CALL_STEP that was allocated. */
+#ifdef TY_DEBUG_ENABLED
+#define CALL_STEP 256
+#else
+#define CALL_STEP (TY_ROUNDS_MIN / 4)
+#endif
+
+int ty_call_wanted(SlabArena* arena) {
+    return arena_used(arena) >= arena->call_limit;
+}
+
+void ty_call_enter(SlabArena* arena, TyCall* c) {
+    ty_rounds_enter(arena, &c->rounds);
+    c->outer = arena->call_limit;
+    arena->call_limit = arena_used(arena) + CALL_STEP;
+}
+
+/* `return_limit`: a large result is not moved again by each caller that returns it. */
+int ty_call_full(SlabArena* arena, TyCall* c) {
+    arena->call_limit = c->outer;
+    return ty_rounds_full(arena, &c->rounds) && arena_used(arena) >= arena->return_limit;
+}
+
 static int by_start(const void* a, const void* b) {
     const uint8_t *x = ((const NewRange*)a)->start, *y = ((const NewRange*)b)->start;
     return (x > y) - (x < y);
@@ -793,13 +855,13 @@ void ty_rounds_free_begin(SlabArena* arena, TyRounds* r) {
     size_t n = 1, held = 0;
     for (BumpPage* pg = arena->current_page; pg != entry; pg = pg->next) n++;
     for (OversizedHdr* o = arena->oversized; o != r->oversized; o = o->next) n++;
-    for (OnFree* f = arena->on_free; f != r->on_free; f = f->next) held++;
+    for (OnFree* f = arena->on_free; f != r->on_free; f = f->next) held += f->fn != NULL;
 
     Moving* m = (Moving*)malloc(sizeof(Moving) + n * sizeof(NewRange) + held * sizeof(OnFree*));
     if (!m) ty_abort();
     m->ranges = (NewRange*)(m + 1);
     m->on_free = (OnFree**)(m->ranges + n);
-    m->n_ranges = m->n_on_free = m->work = 0;
+    m->n_ranges = m->last_range = m->n_on_free = m->work = 0;
     m->first = m->last = NULL;
 
     m->pages = arena->current_page;
@@ -808,7 +870,8 @@ void ty_rounds_free_begin(SlabArena* arena, TyRounds* r) {
     m->oversized = arena->oversized;
     for (OversizedHdr* o = m->oversized; o != r->oversized; o = o->next)
         m->ranges[m->n_ranges++] = (NewRange){ (uint8_t*)o, (uint8_t*)o + o->total_size, o };
-    for (OnFree* f = arena->on_free; f != r->on_free; f = f->next) m->on_free[m->n_on_free++] = f;
+    for (OnFree* f = arena->on_free; f != r->on_free; f = f->next)
+        if (f->fn) m->on_free[m->n_on_free++] = f;
 
     /* What is kept goes behind `start` in the first page, or into a new page if
      * the last time or the first rounds left something there. */
@@ -830,19 +893,22 @@ void ty_rounds_free_begin(SlabArena* arena, TyRounds* r) {
 /* The place of `ptr` from now on. Moves its first `used` bytes if it is new. */
 static void* keep(SlabArena* arena, void* ptr, size_t size, size_t used, size_t align) {
     Moving* m = arena->moving;
-    size_t lo = 0, hi = m->n_ranges;
-    while (lo < hi) {
-        size_t mid = (lo + hi) / 2;
+    size_t lo = 0, hi = m->n_ranges, mid = m->last_range; /* neighbours are common */
+    for (; lo < hi; mid = (lo + hi) / 2) {
         if ((uint8_t*)ptr < m->ranges[mid].start) hi = mid;
         else if ((uint8_t*)ptr >= m->ranges[mid].end) lo = mid + 1;
         else {
+            m->last_range = mid;
             if (m->ranges[mid].big) {
                 m->ranges[mid].big->kept = 1;
                 return ptr;
             }
             SlotCookie* cookie = cookie_of(ptr);
             if (cookie->generation == arena->generation) {
-                void* fresh = arena_alloc(arena, size, align);
+                int32_t cls = size_to_class(size); /* not arena_alloc(): it clears the memory */
+                void* fresh = cls < NUM_SIZE_CLASSES
+                    ? arena_bump_raw(arena, (size_t)SIZE_CLASS_BYTES[cls], align < 8 ? 8 : align)
+                    : arena_alloc(arena, size, align);
                 memcpy(fresh, ptr, used);
                 m->work += size;
                 cookie->generation = (uint64_t)(uintptr_t)fresh;
@@ -893,7 +959,8 @@ int slab_arena_keep(SlabArena* arena, void* ptr) {
     return 1;
 }
 
-void ty_rounds_free_end(SlabArena* arena, TyRounds* r) {
+/* Returns how much work it was, in bytes. */
+static size_t free_end(SlabArena* arena, TyRounds* r) {
     Moving* m = arena->moving;
     BumpPage* entry = (BumpPage*)r->page;
     if (arena->out) keep_buf(arena, &arena->out);
@@ -910,13 +977,16 @@ void ty_rounds_free_end(SlabArena* arena, TyRounds* r) {
     }
     arena->moving = NULL;
 
+    size_t handles = 0;
     for (size_t i = 0; i < m->n_on_free; i++) {
         OnFree* f = m->on_free[i];
-        if (f->kept) slab_arena_on_free(arena, f->fn, f->ptr);
-        else f->fn(f->ptr);
+        if (!f->kept) f->fn(f->ptr);
+        else if (f->handle) ty_handle_own(arena, f->fn, f->ptr), handles++;
+        else slab_arena_on_free(arena, f->fn, f->ptr);
     }
+    m->work += handles * HANDLE_BYTES;
 
-    arena->grown = r->grown;
+    arena->grown = r->grown + handles * HANDLE_BYTES;
     for (OversizedHdr *o = m->oversized, *next; o != r->oversized; o = next) {
         next = o->next;
         if (o->kept) {
@@ -950,8 +1020,20 @@ void ty_rounds_free_end(SlabArena* arena, TyRounds* r) {
         arena->grown += (size_t)(pg->bump_ptr - (uint8_t*)pg);
     }
     /* In proportion to the work, or a loop that keeps much would do little else. */
-    r->limit = arena_used(arena) + (2 * m->work > TY_ROUNDS_MIN ? 2 * m->work : TY_ROUNDS_MIN);
+    size_t work = m->work;
+    r->limit = arena_used(arena) + (2 * work > TY_ROUNDS_MIN ? 2 * work : TY_ROUNDS_MIN);
     free(m);
+    return work;
+}
+
+void ty_rounds_free_end(SlabArena* arena, TyRounds* r) {
+    free_end(arena, r);
+    if (arena->return_limit > arena_used(arena)) arena->return_limit = arena_used(arena);
+}
+
+void ty_call_free_end(SlabArena* arena, TyCall* c) {
+    size_t work = free_end(arena, &c->rounds);
+    arena->return_limit = arena_used(arena) + 2 * work;
 }
 
 TyArray* ty_array_own(SlabArena* arena, TyArray* arr) {

@@ -309,7 +309,7 @@ static _Atomic(int) active_coros;
 /* Monotonically-incrementing tick driven by preempt_tick().
  * Each worker compares against its own last-seen value to detect a new tick
  * and decrement its safepoint budget, replacing the old broadcast-flag model. */
-static _Atomic(uint32_t) preempt_global_tick;
+_Atomic(uint32_t) ty_preempt_tick; /* compiled loops look at it too */
 static TyCtx worker_host_ctx[MAX_WORKERS];
 /* B2: per-worker safepoint budget state (only touched by the owning worker). */
 static int  worker_preempt_budget[MAX_WORKERS];
@@ -764,6 +764,8 @@ static long deque_size_snapshot(WSDeque* dq) {
  * while there is one. A searcher that finds work wakes the next (idle_leave); one
  * that finds none stops searching before its own last look. So work added while
  * it searched is seen either way. */
+static _Atomic(int) io_waits; /* tasks that wait for I/O */
+
 static struct {
     TyMutex lock;
     TyCond cond;
@@ -775,6 +777,7 @@ static struct {
     _Atomic(int) seq;
     _Atomic(int) searching;
     _Atomic(int) unpolled;   /* there is a backend, and no poller */
+    _Atomic(int) left;       /* how often a worker stopped being idle */
 } idle;
 
 static void idle_init(TyIoBackend* be) {
@@ -787,6 +790,8 @@ static void idle_init(TyIoBackend* be) {
     atomic_init(&idle.seq, 0);
     atomic_init(&idle.searching, 0);
     atomic_init(&idle.unpolled, be != NULL);
+    atomic_init(&idle.left, 0);
+    atomic_init(&io_waits, 0);
 }
 
 /* Call with idle.lock held, and `searching` already raised for the poller. */
@@ -869,6 +874,39 @@ static void idle_leave(Worker* w) {
         idle_wake_one();
 }
 
+void ty_io_waits_add(int n) { atomic_fetch_add_explicit(&io_waits, n, memory_order_seq_cst); }
+
+extern void ty_program_end(int32_t code); /* ty_io.c */
+
+/* Whether no task can ever run again. Only a worker that is not idle adds work, and
+ * the I/O that a task waits for. If all were idle at the first look and none has left
+ * since, nothing changed in between, and what we saw holds for good. A task counts as
+ * waiting for I/O until it runs again: its worker then looks here later. */
+static int all_tasks_wait(void) {
+    int left = atomic_load_explicit(&idle.left, memory_order_seq_cst);
+    return atomic_load_explicit(&idle.count, memory_order_seq_cst) == num_workers
+        && atomic_load_explicit(&io_waits, memory_order_seq_cst) == 0
+        && !any_queue_has_work()
+        && atomic_load_explicit(&active_coros, memory_order_seq_cst) > 0
+        && !atomic_load_explicit(&sched_shutdown_flag, memory_order_seq_cst)
+        && atomic_load_explicit(&idle.left, memory_order_seq_cst) == left;
+}
+
+static void report_deadlock(void) {
+    static _Atomic(int) reported;
+    if (atomic_exchange_explicit(&reported, 1, memory_order_seq_cst)) return;
+    int receive = 0, send = 0;
+    ty_mutex_lock(&all_chans_lock);
+    for (struct TyChan* ch = all_chans_head; ch; ch = ch->all_next) {
+        for (WaitNode* n = ch->recv_q; n; n = n->next) receive++;
+        for (WaitNode* n = ch->send_q; n; n = n->next) send++;
+    }
+    ty_mutex_unlock(&all_chans_lock);
+    fprintf(stderr, "deadlock: all tasks are waiting, %d to receive and %d to send, and none is left to "
+        "wake them. The usual cause is a channel that nobody closes.\n", receive, send);
+    ty_program_end(2);
+}
+
 /* Block until there may be work, or `*stop` is `stop_at`. */
 static void idle_wait(Worker* w, _Atomic(int)* stop, int stop_at) {
     idle_stop_searching(w);
@@ -877,6 +915,7 @@ static void idle_wait(Worker* w, _Atomic(int)* stop, int stop_at) {
     atomic_thread_fence(memory_order_seq_cst);
     if (atomic_load_explicit(stop, memory_order_seq_cst) != stop_at && !any_queue_has_work()) {
         TY_CHAOS_POINT();
+        if (all_tasks_wait()) report_deadlock();
         ty_mutex_lock(&idle.lock);
         if (atomic_load_explicit(&idle.seq, memory_order_seq_cst) != seq) {
             /* something happened meanwhile: look again */
@@ -902,7 +941,9 @@ static void idle_wait(Worker* w, _Atomic(int)* stop, int stop_at) {
         }
         ty_mutex_unlock(&idle.lock);
     }
+    /* In this order, and before taking work: see all_tasks_wait(). */
     atomic_fetch_sub_explicit(&idle.count, 1, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&idle.left, 1, memory_order_seq_cst);
 }
 
 /* A Chase-Lev deque has one producer, its owner, so only ever push onto the
@@ -1001,7 +1042,7 @@ static TyCoro* sched_next_coro(Worker* w) {
  * decrements its own budget; when budget reaches zero the coroutine yields.
  * This keeps the signal handler O(1) and makes preemption auditable/deterministic. */
 static void preempt_tick(void) {
-    atomic_fetch_add_explicit(&preempt_global_tick, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&ty_preempt_tick, 1, memory_order_relaxed);
 }
 
 void ty_safepoint(void) {
@@ -1011,7 +1052,7 @@ void ty_safepoint(void) {
     int wid = w->id;
 
     /* Consume any new ticks that arrived since we last checked. */
-    uint32_t global = atomic_load_explicit(&preempt_global_tick, memory_order_relaxed);
+    uint32_t global = atomic_load_explicit(&ty_preempt_tick, memory_order_relaxed);
 
     uint32_t delta  = global - worker_preempt_tick_seen[wid];
     if (delta == 0) return; /* every loop iteration comes here: keep it cheap */
@@ -1045,7 +1086,7 @@ static void worker_resume_coro(Worker* w, TyCoro* co) {
     /* each coroutine starts with a fresh preemption budget. */
     worker_preempt_budget[w->id]    = PREEMPT_BUDGET;
     worker_preempt_tick_seen[w->id] =
-        atomic_load_explicit(&preempt_global_tick, memory_order_relaxed);
+        atomic_load_explicit(&ty_preempt_tick, memory_order_relaxed);
 
     ctx_switch(&w->sched_ctx, &co->ctx, 0);
 
@@ -1298,7 +1339,7 @@ void ty_sched_shutdown(void) {
 void ty_sched_init(void) {
     atomic_init(&sched_shutdown_flag, 0);
     atomic_init(&active_coros, 0);
-    atomic_init(&preempt_global_tick, 0);
+    atomic_init(&ty_preempt_tick, 0);
     atomic_init(&dbg_spawned, 0);
     atomic_init(&dbg_freed, 0);
     atomic_init(&dbg_blocked, 0);

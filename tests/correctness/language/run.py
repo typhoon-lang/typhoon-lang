@@ -16,7 +16,12 @@ CASES = {name: (PROLOGUE, *case) for name, case in CASES.items()}
 CASES |= {f"attack: {name}": (ownership.PROLOGUE, *case) for name, case in ownership.CASES.items()}
 CASES |= {f"stays: {name}": (memory.PROLOGUE, body, 0, *more) for name, (body, *more) in memory.STAYS.items()}
 CASES |= {f"grows: {name}": (memory.PROLOGUE, body, 0, *more) for name, (body, *more) in memory.GROWS.items()}
+CASES |= {f"closes: {name}": (memory.PROLOGUE, body, 0, *more) for name, (body, *more) in memory.CLOSES.items()}
 MAX_MB = 40  # for the programs in memory.GROWS
+
+if os.name != "nt":
+    import resource
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))  # as on a Mac
 
 TYC = os.path.abspath(os.environ.get("TY_BIN", "target/debug/tyc"))
 
@@ -51,7 +56,7 @@ def run(folder, number, prologue, body, want, declarations="", stdin=b"", check=
     path = os.path.join(folder, f"c{number}").replace("\\", "/")
     for file in "f", "g":
         body = body.replace(f"@{file.upper()}", f'let Ok({file}) = open("{path}{file}.txt", 4) else {{ return 99; }};')
-    declarations = declarations.replace("@P", f"{path}p.txt")
+    body, declarations = (code.replace("@P", f"{path}p.txt") for code in (body, declarations))
     with open(source, "w") as f:
         f.write(f"{prologue}{declarations}\nfn main() -> Int32 {{\n{body}\n}}\n")
     try:

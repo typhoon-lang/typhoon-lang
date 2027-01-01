@@ -291,6 +291,8 @@ while true {
 
 So a server can run for years in one task. There is nothing to write for it, and no rule to follow. To find what stays, the runtime follows only the variables that the loop mentions, never the whole slab, and only once the rounds have allocated at least 64 KB and twice as much as it had to follow the last time. A loop that allocates nothing does not do any of this. Other tasks are not involved.
 
+**Recursion.** A call of a function that can call itself is a region too: when it returns, its result stays and the rest of what it allocated is released. A call of itself that is the last thing a function does becomes a loop, and needs no stack. This too costs nothing until there is enough to release.
+
 There is **no global heap contention**. Tasks never share slab memory except through channel transfer or `ref T`.
 
 ### Generation Tagging (Stale Pointer Detection)
@@ -900,6 +902,10 @@ fn sum(nums: [Int32]) -> Int32 {
 
 A function may still call methods that change what it gets, such as adding to a `Buf`. The caller sees that, and still has the `Buf`.
 
+### Closing
+
+`close` ends the use of a file, socket or listener at once. One that nobody closed is closed when its owner lets go of it: at the latest when the owning task ends, and in a loop or recursion when it is released with what the rounds allocated (§4), perhaps some rounds later. One in a message that nobody receives, or that is sent to a closed channel, is closed too. So nothing stays open for ever, but call `close` when somebody waits for it.
+
 ### Shared Handles
 
 Channels and other `ref` values, `Stdout`, `Stdin` and `Network` may be used through any number of names and in any number of tasks. `ref T` holds only values. One `print` or `println` is written at once and whole, and one `read_line` gives one whole line to one task.
@@ -925,7 +931,7 @@ conc { log.write("started") }
 
 **Isolation.** Two tasks never share anything that can change. A task cannot assign to a variable from outside: it has its own copy, and sends a result on a channel. A task that waits for a variable to change, as in `while !stop {}`, therefore never ends.
 
-What a task allocates is freed when the task ends, and what a loop allocates between its rounds (§4). A task that recurses instead of looping keeps everything until it ends.
+What a task allocates is freed when the task ends, what a loop allocates between its rounds, or when a recursive call returns. Files and sockets that nobody closed are closed at the same time (§10).
 
 Coroutines are **stackful** — each has its own 128 KB stack, of which only the pages it touches take up memory, below which a guard page turns an overflow into an error message. Stacks and the start of each task's slab are allocated in blocks of 64 tasks. They are multiplexed onto a fixed pool of OS threads by the M:N scheduler (one thread per hardware core by default).
 
@@ -967,6 +973,12 @@ while true {
 ```
 
 A channel, with any messages still in it, is freed when nothing uses it any more. Its users are the tasks that created, captured or received it, each until it ends, and the messages that hold it. A channel created with `let` and only sent to, received from or captured by `conc` in its block stops being used by that task at the end of the block, so a loop can create one per iteration. Channels that hold each other in unread messages are not freed until the program ends.
+
+**Deadlock.** When every task waits for a channel, none can ever go on. The program then says so and ends with exit code 2, like Go. It does not while a task waits for a file or a connection.
+
+```
+deadlock: all tasks are waiting, 1 to receive and 0 to send, and none is left to wake them. The usual cause is a channel that nobody closes.
+```
 
 ### Select
 

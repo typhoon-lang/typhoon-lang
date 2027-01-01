@@ -19,7 +19,8 @@ Build first: `cargo build && cargo build -p typhoon-stdlib && cargo build --rele
   on one listener (`Accept`), and when a socket is closed (`Socket`).
   `TLA_JAR=tla2tools.jar python3 tests/correctness/formal/check.py` tries every order.
   It needs Java 11 or later; without one, run it in a container of the `eclipse-temurin`
-  image that also has Python. Each model must also find the bugs that are switched on in it.
+  image that also has Python. `Idle` also covers how the runtime finds out that all tasks wait
+  for each other. Each model must also find the bugs that are switched on in it.
   A model describes the C code, it is not made from it: change both together.
 - `correctness/samples/`: whole programs with a known result.
   `python3 script/run_ty_samples.py tests/correctness/samples/NAME/main.ty`
@@ -29,7 +30,11 @@ Build first: `cargo build && cargo build -p typhoon-stdlib && cargo build --rele
   `ownership.py` holds the programs that tried to break the ownership rules (spec section 10).
   `memory.py` holds long loops that must not need more and more memory, and values that must
   survive while a loop frees its rounds (spec section 4). A debug build frees them as often as
-  it can and overwrites or unmaps what it freed, so a lost pointer shows.
+  it can and overwrites or unmaps what it freed, so a lost pointer shows. It also holds
+  files and sockets that nobody closes. Ports are below 32768: Linux gives the others to
+  outgoing connections.
+  `random_programs.py FIRST END` writes programs of loops, recursion and values that live
+  across rounds, one per seed, and works out in Python what each must print.
 - Unit and stress tests stay in the crates that build them:
   `cargo test -p typhoon-compiler` and `cargo test -p typhoon-runtime -- --test-threads=1`
   (sources in `crates/runtime/test/`).

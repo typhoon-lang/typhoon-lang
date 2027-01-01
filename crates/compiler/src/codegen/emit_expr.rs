@@ -1168,7 +1168,7 @@ impl<'a> IrBuilder<'a> {
     }
 
     /// Borrows `expr`, unless evaluating `later` could change it first.
-    fn emit_borrowed_before(&mut self, expr: &Expression, later: &[Expression]) -> String {
+    pub fn emit_borrowed_before(&mut self, expr: &Expression, later: &[Expression]) -> String {
         if later.iter().any(may_assign) {
             self.emit_expr(expr)
         } else {

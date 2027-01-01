@@ -3,6 +3,8 @@
 (* idle_leave(), idle_notify(), idle_wake_one() and idle_wake_all() in         *)
 (* crates/runtime/src/scheduler.c, and the loops around them: run_sched_loop() *)
 (* and shutdown_sched_loop() for Main, worker_sched_loop() for the others.     *)
+(* Also how the last worker to become idle finds out that the remaining tasks  *)
+(* wait for each other: all_tasks_wait().                                      *)
 (*                                                                             *)
 (* Left out: weak memory. Every step here is seen by all at once; the C code   *)
 (* uses seq_cst operations and fences to get that. All queues are one, and     *)
@@ -15,12 +17,18 @@ CONSTANTS
     Producers,      \* each adds one task, or brings the I/O that one waits for
     Nobody,
     SkipLastLook,   \* TRUE brings a bug in: sleep without the second look
+    SkipLeft,       \* TRUE brings a bug in: do not look whether a worker left meanwhile
+    WakerCounts,    \* TRUE brings a bug in: who wakes a task takes it out of `ioWaits`, later
     LeaveSearching  \* TRUE brings a bug back: Main leaves the loop without idle_leave()
 
 VARIABLES
     work,       \* tasks in the queues
     ready,      \* finished I/O that nobody has seen yet
     active,     \* tasks that have not ended, active_coros
+    stuck,      \* of those, how many wait for each other
+    ioWaits,    \* tasks that wait for I/O
+    sawLeave,   \* per worker, somebody stopped being idle since it read `left`
+    reported,   \* somebody said that all tasks wait
     down,       \* sched_shutdown_flag
     count, seq, searching, tokens, poller, interrupted,     \* as in `idle`
     kick,       \* the interrupt has reached the backend, and nobody has read it
@@ -30,16 +38,18 @@ VARIABLES
     back,       \* per thread, what it does after waking somebody
     pc          \* per thread
 
-vars == <<work, ready, active, down, count, seq, searching, tokens, poller, interrupted,
+vars == <<work, ready, active, stuck, ioWaits, sawLeave, reported, down, count, seq, searching, tokens, poller, interrupted,
           kick, asleep, isSearcher, seen, back, pc>>
-queues == <<work, ready, active, down>>
+stuckVars == <<stuck, ioWaits, sawLeave, reported>>
+queues == <<work, ready, active, down, stuckVars>>
 pool == <<count, seq, searching, tokens, poller, interrupted, kick, asleep>>
 mine == <<isSearcher, seen, back>>
 Pool == Workers \cup {Main}
 All == Pool \cup Producers
 
 Init ==
-    /\ work = 0 /\ ready = 0 /\ active = 0 /\ down = FALSE
+    /\ work = 0 /\ ready = 0 /\ stuck \in {0, 1} /\ active = stuck /\ down = FALSE
+    /\ ioWaits = Cardinality(Producers) /\ sawLeave = [w \in Pool |-> FALSE] /\ reported = FALSE
     /\ count = 0 /\ seq = 0 /\ searching = 0 /\ tokens = 0
     /\ poller = Nobody /\ interrupted = FALSE /\ kick = FALSE /\ asleep = {}
     /\ isSearcher = [w \in Pool |-> FALSE] /\ seen = [w \in Pool |-> 0]
@@ -55,11 +65,18 @@ StopSearching(w) ==
     /\ isSearcher' = [isSearcher EXCEPT ![w] = FALSE]
 
 ------------------------------------------------------------ (* producers *)
+\* What a task waits for outside the program. Its task counts in `ioWaits` until it
+\* runs: the poller puts it in a queue, or another thread does.
+Added == IF WakerCounts THEN "countLate" ELSE "done"
 Add(p) ==
     /\ pc[p] = "add" /\ ~down /\ active' = active + 1
-    /\ \/ work' = work + 1 /\ UNCHANGED ready /\ Call(p, "readCount", "done")
-       \/ ready' = ready + 1 /\ UNCHANGED <<work, back>> /\ Goto(p, "done")
-    /\ UNCHANGED <<down, pool, isSearcher, seen>>
+    /\ \/ work' = work + 1 /\ UNCHANGED ready /\ Call(p, "readCount", Added)
+       \/ ready' = ready + 1 /\ UNCHANGED <<work, back>> /\ Goto(p, Added)
+    /\ UNCHANGED <<stuckVars, down, pool, isSearcher, seen>>
+
+CountLate(p) ==
+    /\ pc[p] = "countLate" /\ ioWaits' = ioWaits - 1 /\ Goto(p, "done")
+    /\ UNCHANGED <<work, ready, active, stuck, sawLeave, reported, down, pool, mine>>
 
 ------------------------------------------------- (* waking, by anybody *)
 ReadCount(x) ==
@@ -101,7 +118,7 @@ Look(w) ==
             ELSE Take(w) \/ (work = 0 /\ UNCHANGED <<work, back>> /\ Goto(w, "announce"))
        ELSE \/ Take(w)
             \/ (work = 0 \/ down) /\ UNCHANGED <<work, back>> /\ Goto(w, IF down THEN "stop" ELSE "announce")
-    /\ UNCHANGED <<ready, active, down, pool, isSearcher, seen>>
+    /\ UNCHANGED <<ready, active, stuckVars, down, pool, isSearcher, seen>>
 
 Leave(w) ==
     /\ pc[w] = "leave" /\ StopSearching(w) /\ Goto(w, "leaveCount")
@@ -117,10 +134,14 @@ LeaveLook(w) ==
     /\ IF poller = Nobody \/ work > 0 THEN Goto(w, "claim") ELSE Return(w)
     /\ UNCHANGED <<queues, pool, mine>>
 
+Resume(w) ==    \* the tasks that shutdown wakes did not wait for I/O
+    /\ pc[w] = "run" /\ ioWaits' = (IF down \/ WakerCounts THEN ioWaits ELSE ioWaits - 1) /\ Goto(w, "end")
+    /\ UNCHANGED <<work, ready, active, stuck, sawLeave, reported, down, pool, mine>>
+
 Run(w) ==       \* the task ends; the last one tells everybody
-    /\ pc[w] = "run" /\ active' = active - 1
+    /\ pc[w] = "end" /\ active' = active - 1
     /\ IF active = 1 THEN Call(w, "wakeAll", "look") ELSE Goto(w, "look") /\ UNCHANGED back
-    /\ UNCHANGED <<work, ready, down, pool, isSearcher, seen>>
+    /\ UNCHANGED <<work, ready, stuckVars, down, pool, isSearcher, seen>>
 
 Announce(w) ==
     /\ pc[w] = "announce" /\ StopSearching(w) /\ Goto(w, "countIn")
@@ -137,8 +158,27 @@ ReadSeq(w) ==
 LastLook(w) ==
     /\ pc[w] = "lastLook"
     /\ Goto(w, IF (IF w = Main THEN active = 0 ELSE down) \/ (work > 0 /\ ~SkipLastLook)
-               THEN "countOut" ELSE "lock")
+               THEN "countOut" ELSE "readLeft")
     /\ UNCHANGED <<queues, pool, mine>>
+
+\* all_tasks_wait(): one look at a time, and others can act in between.
+ReadLeft(w) ==
+    /\ pc[w] = "readLeft" /\ sawLeave' = [sawLeave EXCEPT ![w] = FALSE] /\ Goto(w, "allIdle")
+    /\ UNCHANGED <<work, ready, active, stuck, ioWaits, reported, down, pool, mine>>
+
+Check(w, here, holds, next) ==
+    /\ pc[w] = here /\ Goto(w, IF holds THEN next ELSE "lock")
+    /\ sawLeave' = [sawLeave EXCEPT ![w] = @ /\ holds /\ next # "report"] \* not needed any more
+    /\ UNCHANGED <<work, ready, active, stuck, ioWaits, reported, down, pool, mine>>
+AllTasksWait(w) ==
+    \/ Check(w, "allIdle", count = Cardinality(Pool), "noIo")
+    \/ Check(w, "noIo", ioWaits = 0, "noWork")
+    \/ Check(w, "noWork", work = 0 /\ active > 0 /\ ~down, "nobodyLeft")
+    \/ Check(w, "nobodyLeft", ~sawLeave[w] \/ SkipLeft, "report")
+
+Report(w) ==
+    /\ pc[w] = "report" /\ reported' = TRUE /\ Goto(w, "lock")
+    /\ UNCHANGED <<work, ready, active, stuck, ioWaits, sawLeave, down, pool, mine>>
 
 Sleep(w) ==     \* with the lock held
     /\ pc[w] = "lock"
@@ -160,15 +200,21 @@ Poll(w) ==      \* blocked in the backend until there is something
     /\ pc[w] = "polling" /\ (ready > 0 \/ kick)
     /\ kick' = FALSE /\ work' = work + ready /\ ready' = 0
     /\ IF ready > 0 THEN Call(w, "readCount", "polled") ELSE Goto(w, "polled") /\ UNCHANGED back
-    /\ UNCHANGED <<active, down, count, seq, searching, tokens, poller, interrupted, asleep, isSearcher, seen>>
+    /\ UNCHANGED <<active, stuckVars, down, count, seq, searching, tokens, poller, interrupted, asleep, isSearcher, seen>>
 
 Polled(w) ==    \* with the lock held
     /\ pc[w] = "polled" /\ poller' = Nobody /\ interrupted' = FALSE
     /\ isSearcher' = [isSearcher EXCEPT ![w] = interrupted] /\ Goto(w, "countOut")
     /\ UNCHANGED <<queues, count, seq, searching, tokens, kick, asleep, seen, back>>
 
+Checking == {"allIdle", "noIo", "noWork", "nobodyLeft"}
+Left(w) ==
+    /\ pc[w] = "left" /\ Goto(w, "look")
+    /\ sawLeave' = [x \in Pool |-> sawLeave[x] \/ pc[x] \in Checking]
+    /\ UNCHANGED <<work, ready, active, stuck, ioWaits, reported, down, pool, mine>>
+
 CountOut(w) ==
-    /\ pc[w] = "countOut" /\ count' = count - 1 /\ Goto(w, "look")
+    /\ pc[w] = "countOut" /\ count' = count - 1 /\ Goto(w, "left")
     /\ UNCHANGED <<queues, seq, searching, tokens, poller, interrupted, kick, asleep, mine>>
 
 Stop(w) ==      \* out of the loop
@@ -189,13 +235,15 @@ RunAgain ==
 Shutdown ==
     /\ pc[Main] = "away" /\ ~down /\ \A p \in Producers : pc[p] = "done"
     /\ down' = TRUE /\ Call(Main, "wakeAll", "look")
-    /\ UNCHANGED <<work, ready, active, pool, isSearcher, seen>>
+    /\ work' = work + stuck /\ stuck' = 0 \* it closes every channel
+    /\ UNCHANGED <<ready, active, ioWaits, sawLeave, reported, pool, isSearcher, seen>>
 
 Step(x) ==
     \/ ReadCount(x) \/ Claim(x) \/ Wake(x)
-    \/ x \in Producers /\ Add(x)
-    \/ x \in Pool /\ (\/ Look(x) \/ Leave(x) \/ LeaveCount(x) \/ LeaveLook(x) \/ Run(x)
+    \/ x \in Producers /\ (Add(x) \/ CountLate(x))
+    \/ x \in Pool /\ (\/ Look(x) \/ Leave(x) \/ LeaveCount(x) \/ LeaveLook(x) \/ Resume(x) \/ Run(x)
                       \/ Announce(x) \/ CountIn(x) \/ ReadSeq(x) \/ LastLook(x) \/ Sleep(x)
+                      \/ ReadLeft(x) \/ AllTasksWait(x) \/ Report(x) \/ Left(x)
                       \/ Awake(x) \/ Poll(x) \/ Polled(x) \/ CountOut(x) \/ Stop(x) \/ Stopped(x) \/ WakeAll(x))
 Next == RunAgain \/ Shutdown \/ \E x \in All : Step(x)
 \* Main need not come back, nor shut down: the others must manage without it.
@@ -209,10 +257,15 @@ NoForgottenWork ==
        /\ pc[Main] = "away" \/ Asleep(Main)
        /\ \A p \in Producers : pc[p] = "done")
 CountsAreRight ==
-    /\ count \in 0..Cardinality(Pool) /\ tokens \in 0..Cardinality(asleep) /\ active >= work + ready
+    /\ count \in 0..Cardinality(Pool) /\ tokens \in 0..Cardinality(asleep) /\ active >= work + ready + stuck
     /\ poller = Nobody => ~interrupted
-Safe == NoForgottenWork /\ CountsAreRight
+\* When somebody says so, no other task is left, and none can come.
+ReportIsTrue == reported => stuck = active /\ \A p \in Producers : pc[p] # "add"
+Safe == NoForgottenWork /\ CountsAreRight /\ ReportIsTrue
 
 \* All work is done in the end, and shutdown always gets to its end.
-AllDone == <>[](active = 0) /\ (down ~> \A w \in Pool : pc[w] = "gone")
+\* Tasks that wait for each other are reported, if Main is there too.
+AllDone ==
+    /\ <>[](active = stuck) /\ (down ~> \A w \in Pool : pc[w] = "gone")
+    /\ (stuck = 1 /\ pc[Main] = "look") ~> (reported \/ down)
 =============================================================================

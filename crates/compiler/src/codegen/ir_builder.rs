@@ -7,7 +7,7 @@ use crate::ast::*;
 use crate::codegen::typeregistry::CHAN_TY;
 use crate::codegen::{IrFunction, IrModule, TypeRegistry, is_main, build_fn_annotations, annotation_ns_for_symbol, link_symbol_name};
 use crate::free_names::free_names;
-use crate::liveness::DropInfo;
+use crate::liveness::Ownership;
 use crate::span::Span;
 use crate::type_inference::{InferType, TypeVarId};
 use std::collections::{HashMap, HashSet};
@@ -54,7 +54,9 @@ pub struct IrBuilder<'a> {
 
     // External state
     pub types: Option<*const HashMap<NodeId, InferType>>,
-    pub drop_map: &'a HashMap<NodeId, Vec<DropInfo>>,
+    pub ownership: &'a Ownership,
+    /// How the current function calls itself again at its end.
+    pub again: Option<Again>,
     pub original_ns_by_symbol: &'a HashMap<String, String>,
     pub enum_variants: &'a HashMap<String, (String, Vec<TypeVarId>, Option<InferType>)>,
 
@@ -62,9 +64,17 @@ pub struct IrBuilder<'a> {
     pub conc_functions: Vec<IrFunction>,
 }
 
+/// A function that calls itself at its end goes back to its start instead.
+pub struct Again {
+    pub start: String,
+    /// (address, type) of each parameter.
+    pub params: Vec<(String, String)>,
+    pub used: bool,
+}
+
 impl<'a> IrBuilder<'a> {
     pub fn new(
-        drop_map: &'a HashMap<NodeId, Vec<DropInfo>>,
+        ownership: &'a Ownership,
         original_ns_by_symbol: &'a HashMap<String, String>,
         enum_variants: &'a HashMap<String, (String, Vec<TypeVarId>, Option<InferType>)>,
     ) -> Self {
@@ -82,7 +92,8 @@ impl<'a> IrBuilder<'a> {
             reg: TypeRegistry::new(),
             adt_structs: HashMap::new(),
             types: None,
-            drop_map,
+            ownership,
+            again: None,
             original_ns_by_symbol,
             enum_variants,
             conc_functions: Vec::new(),
@@ -606,11 +617,11 @@ impl<'a> IrBuilder<'a> {
         module: &Module,
         types: &HashMap<NodeId, InferType>,
         specializations: &HashMap<(String, Vec<InferType>), String>,
-        drop_map: &HashMap<NodeId, Vec<DropInfo>>,
+        ownership: &'a Ownership,
         original_ns_by_symbol: &HashMap<String, String>,
         enum_variants: &'a HashMap<String, (String, Vec<TypeVarId>, Option<InferType>)>,
     ) -> IrModule {
-        let mut b = IrBuilder::new(drop_map, original_ns_by_symbol, enum_variants);
+        let mut b = IrBuilder::new(ownership, original_ns_by_symbol, enum_variants);
         b.types = Some(types as *const _);
         b.collect_types(module);
 
@@ -730,6 +741,7 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
+    b.free_on_return(&mut all_functions);
     all_functions.extend(b.conc_functions.drain(..));
     IrModule {
         functions: all_functions,

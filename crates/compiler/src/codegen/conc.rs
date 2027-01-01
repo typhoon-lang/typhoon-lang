@@ -6,7 +6,6 @@
 use crate::ast::*;
 use crate::codegen::copy::copy_arg;
 use crate::codegen::typeregistry::IrFunction;
-use crate::codegen::get_size_class;
 use crate::codegen::ir_builder::IrBuilder;
 
 impl<'a> IrBuilder<'a> {
@@ -60,6 +59,29 @@ impl<'a> IrBuilder<'a> {
             ));
         }
         self.conc_functions.push(tramp_ir.0);
+    }
+
+    /// The task does not get the fields that its body never names: a socket in one may
+    /// belong to another task.
+    fn clear_unnamed(&mut self, body: &Block, path: &str, ty: &str, ptr: &str) {
+        let Some(named) = self.ownership.named.get(&body.block_id) else { return };
+        let inside = format!("{path}.");
+        if named.contains(path) || !named.iter().any(|p| p.starts_with(&inside)) {
+            return;
+        }
+        let Some(fields) = ty.strip_prefix("%struct.").and_then(|name| self.reg.struct_fields.get(name)) else { return };
+        for (i, (field, field_ty)) in fields.clone().iter().enumerate() {
+            let field_path = format!("{path}.{field}");
+            let inside = format!("{field_path}.");
+            let used = named.iter().any(|p| *p == field_path || p.starts_with(&inside));
+            let gep = self.tmp();
+            self.emit(format!("  {gep} = getelementptr inbounds {ty}, {ty}* {ptr}, i32 0, i32 {i}"));
+            if used {
+                self.clear_unnamed(body, &field_path, field_ty, &gep);
+            } else {
+                self.emit(format!("  store {field_ty} zeroinitializer, {field_ty}* {gep}"));
+            }
+        }
     }
 
     /// Returns (IrFunction, optional (closure_i8_ptr, closure_size, copy_fn)).
@@ -130,7 +152,7 @@ impl<'a> IrBuilder<'a> {
             closure_slot, raw_ptr, closure_ty
         ));
 
-        for (idx, (_, slot, ty)) in captured.iter().enumerate() {
+        for (idx, (name, slot, ty)) in captured.iter().enumerate() {
             let gep = self.tmp();
             self.emit(format!(
                 "  {} = getelementptr inbounds {}, {}* {}, i32 0, i32 {}",
@@ -139,6 +161,7 @@ impl<'a> IrBuilder<'a> {
             let loaded = self.tmp();
             self.emit(format!("  {} = load {}, {}* {}", loaded, ty, ty, slot));
             self.emit(format!("  store {} {}, {}* {}", ty, loaded, ty, gep));
+            self.clear_unnamed(body, name, ty, &gep);
         }
 
         let parts = closure_field_tys
@@ -204,40 +227,5 @@ impl<'a> IrBuilder<'a> {
         self.restore_context(ctx);
         self.next_tmp = saved_tmp;
         (ir, Some((closure_i8, closure_size, copy)))
-    }
-
-    // ── Drop helpers ──────────────────────────────────────────────────────────
-
-    /// Emit a `slab_free` call for the named local, if it was slab-allocated.
-    pub fn emit_slab_free(&mut self, name: &str) {
-        let Some(typed_ptr) = self.locals.get(name).cloned() else {
-            return;
-        };
-        let ty = self
-            .locals_type
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| "i32".to_string());
-
-        // Only free if this was heap-allocated (pointer to struct / not a plain alloca slot)
-        if !ty.ends_with('*') {
-            return;
-        }
-
-        let size = self.reg.llvm_const_sizeof(&ty);
-        let class_id = get_size_class(size);
-
-        let raw = self.tmp();
-        self.emit(format!(
-            "  {} = bitcast {}* {} to i8*",
-            raw,
-            ty.trim_end_matches('*'),
-            typed_ptr
-        ));
-        let tv = self.emit_task_load();
-        self.emit(format!(
-            "  call void @slab_free(i8* {}, i8* {}, i32 {})",
-            tv, raw, class_id
-        ));
     }
 }

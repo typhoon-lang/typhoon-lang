@@ -50,7 +50,8 @@ line there. `mutate` damages real programs. The compiler may refuse them but not
 ## Performance
 
 `perf/RESULTS.md` has the last full run. The compiler does not optimise Typhoon code yet
-(clang gets no `-O`), and Rust uses threads, as its standard library has no tasks. CI
+(clang gets no `-O`). Rust is there twice: with threads, as its standard library has no
+tasks, and with the tasks of tokio, where a program uses any. CI
 measures too, on the page of each run, but no time fails it: its computers are shared, so
 compare languages within a run, not one run with another.
 

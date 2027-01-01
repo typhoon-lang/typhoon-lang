@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Typhoon with Go and Rust: python3 tests/perf/run.py [--quick]
+"""Compare Typhoon with Go and Rust, without and with tokio: python3 tests/perf/run.py [--quick]
 
 Every workload is the same program in each language, and each checks its own
 answer. Typhoon has no clock, so programs are timed from outside, and the time of
@@ -22,6 +22,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+TOKIO = HERE / "tokio"
 EXE = ".exe" if os.name == "nt" else ""
 # Workload: what one step is, and how many steps the program takes.
 WORK = {
@@ -42,16 +43,20 @@ LANGUAGES = {
     "Typhoon": lambda src, out: [tyc(), "build", f"{src}.ty", out],
     "Go": lambda src, out: ["go", "build", "-o", out, f"{src}.go"],
     "Rust": lambda src, out: ["rustc", "-O", "-o", out, f"{src}.rs"],
+    "Rust, tokio": lambda src, out: ["cargo", "build", "--release", "--manifest-path", str(TOKIO / "Cargo.toml"), "--bin", src.name],
 }
 
 
 def build(job: tuple[str, str], out: Path) -> None:
     lang, name = job
     # The Typhoon compiler looks for its standard library in the current directory.
-    cmd = LANGUAGES[lang](HERE / name, str(out / f"{name}-{lang}{EXE}"))
+    cmd_out = str(out / f"{name}-{lang}{EXE}")
+    cmd = LANGUAGES[lang](HERE / name, cmd_out)
     done = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, errors="replace")
     if done.returncode:
         sys.exit(f"cannot build {name} in {lang}:\n{done.stderr[-2000:]}")
+    if lang == "Rust, tokio":
+        shutil.copy(TOKIO / "target" / "release" / f"{name}{EXE}", cmd_out)
 
 
 def run_once(exe: str) -> float:
@@ -87,14 +92,16 @@ def human(ns: float) -> str:
 def main() -> None:
     quick = "--quick" in sys.argv[1:]
     rounds, echo_rounds, seconds = (1, 1, 0.2) if quick else (5, 3, 1.0)
-    langs = [lang for lang, tool in (("Typhoon", tyc()), ("Go", "go"), ("Rust", "rustc")) if shutil.which(tool)]
+    langs = [lang for lang, tool in (("Typhoon", tyc()), ("Go", "go"), ("Rust", "rustc"), ("Rust, tokio", "cargo")) if shutil.which(tool)]
     if "Typhoon" not in langs:
         sys.exit("build the compiler first: cargo build --release -p typhoon-cli && cargo build -p typhoon-stdlib")
-    if len(langs) < 3:
-        print("not installed, left out:", *({"Go", "Rust"} - set(langs)), file=sys.stderr)
+    if len(langs) < len(LANGUAGES):
+        print("not installed, left out:", *(set(LANGUAGES) - set(langs)), file=sys.stderr)
     with tempfile.TemporaryDirectory(prefix="ty-perf-") as tmp:
         out = Path(tmp)
-        jobs = [(lang, name) for name in ["startup", *WORK, "echo"] for lang in langs]
+        jobs = [(lang, name) for name in ["startup", *WORK, "echo"] for lang in langs
+                # Without tasks it would be the same program as in Rust.
+                if lang != "Rust, tokio" or (TOKIO / "src" / "bin" / f"{name}.rs").exists()]
         if "Go" in langs:
             jobs.append(("Go", "load"))
         with ThreadPoolExecutor(4) as pool:
@@ -115,6 +122,9 @@ def main() -> None:
         for name, (step, count) in WORK.items():
             cells = []
             for lang in langs:
+                if (lang, name) not in times:
+                    cells.append("")
+                    continue
                 per = [max(t - mid[lang, "startup"], 0) / count * 1e9 for t in times[lang, name]]
                 cells.append(f"{human(statistics.median(per))} ({human(min(per))} to {human(max(per))})")
             print(f"| {step} | " + " | ".join(cells) + " |")

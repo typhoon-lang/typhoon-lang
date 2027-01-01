@@ -1,0 +1,12 @@
+# The programs that use tasks, in Rust with tokio. Not part of the workspace, so
+# that building Typhoon does not need tokio.
+[workspace]
+
+[package]
+name = "perf-tokio"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tokio = { version = "1.55", features = ["rt-multi-thread", "net", "sync", "io-util"] }

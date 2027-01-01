@@ -5,7 +5,7 @@
 (* on x86: `delayed` holds them.                                               *)
 (*                                                                             *)
 (* Left out: ARM, where they may also arrive out of order, and freeing the old *)
-(* arrays. The C code does that only after 64 of them, which is never.         *)
+(* arrays: the C code never does.                                              *)
 EXTENDS Integers, Sequences
 
 CONSTANTS

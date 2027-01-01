@@ -200,7 +200,6 @@ static void test_read_half_order(void) {
 
   ty_chan_close(ctx.ready_chan);
   ty_sched_shutdown();
-  ty_net_shutdown();
   printf("[phase2] read half byte-order reassembly — PASS\n");
 }
 
@@ -317,7 +316,6 @@ static void test_read_half_backpressure(void) {
 
   ty_chan_close(ctx.ready_chan);
   ty_sched_shutdown();
-  ty_net_shutdown();
   printf("[phase2] read half backpressure, no data loss (%d chunks, %lld bytes) — PASS\n",
       ctx.chunks_received, (long long)ctx.total_bytes_received);
 }

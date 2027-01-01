@@ -17,7 +17,6 @@ endif()
 # 2. DEFINE THE LIBRARY
 add_library(runtime STATIC
   src/ty_ctx.S
-  src/io_driver.c
   src/ty_io_backend.c
   src/ty_io_iocp.c
   src/ty_io_kqueue.c
@@ -68,28 +67,21 @@ if(BUILD_TESTS)
     test/test_linux_killed_listener.c
     test/test_linux_uring_failed_submit.c
     test/test_memory_lifetime.c
+    test/test_net_basics.c
     test/test_net_stress.c
-    test/test_phase2_accept_write_close.c
     test/test_phase2_coroutine_loopback.c
     test/test_phase2_read_half.c
-    test/test_phase2_listener_close.c
     test/test_phase2_write_read_roundtrip.c
     test/test_phase3_buf_growth_10k.c
     test/test_phase3_file_chunked_read.c
     test/test_phase3_file_iocp_coroutine.c
     test/test_phase3_file_lifecycle.c
     test/test_phase3_large_sprintf.c
-    test/test_phase4_fdset_100_sockets_asan.c
-    test/test_phase4_fdset_live_worker.c
-    test/test_phase4_fdset.c
     test/test_phase4_linux_1000_coroutines.c
     test/test_phase4_macos_coroutine_loopback.c
-    test/test_phase4_mock_io.c
-    test/test_phase4_net_fdset.c
     test/test_sched_races.c
     test/test_shared_waits.c
     test/test_stack_overflow.c
-    test/test_task03_double_close.c
   )
 
   foreach(test_src ${C_TEST_SOURCES})

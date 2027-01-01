@@ -9,7 +9,7 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#include "ty_io_uring.h"
+#include "ty_io_backend.h"
 
 #define CHECK(c) do { if (!(c)) { \
     fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
@@ -52,7 +52,7 @@ static TyIoOp read_op(int fd, char* buf) {
 }
 
 int main(void) {
-    TyUringBackend* b = ty_uring_backend_new();
+    TyIoBackend* b = ty_io_backend_new();
     if (!b) { printf("io_uring failed submit SKIP (no io_uring)\n"); return 0; }
 
     int refused[2], ok[2];
@@ -62,13 +62,13 @@ int main(void) {
     TyIoOp r = read_op(refused[0], &rbuf), k = read_op(ok[0], &kbuf);
 
     refuse_next = 1;
-    CHECK(b->base.submit(&b->base, &r) == -EAGAIN);
-    CHECK(b->base.submit(&b->base, &k) == 0);
-    for (int i = 0; i < 100000 && !wakes; i++) b->base.poll(&b->base, on_wake, 0);
+    CHECK(b->submit(b, &r) == -EAGAIN);
+    CHECK(b->submit(b, &k) == 0);
+    for (int i = 0; i < 100000 && !wakes; i++) b->poll(b, on_wake, 0);
 
     CHECK(wakes == 1 && woken[0] == &kbuf);
     CHECK(kbuf == 'k' && rbuf == 0);
-    ty_uring_backend_destroy(b);
+    ty_io_backend_destroy(b);
     printf("io_uring failed submit PASS\n");
     return 0;
 }

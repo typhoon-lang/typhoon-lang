@@ -67,6 +67,7 @@
 #include <sys/wait.h>
 #endif
 
+#include "scheduler.h"
 #include "ty_io.h" /* real header: gives us SlabArena, Buf, TyFile (opaque),
                        TyStdout, TyStdin, ty_stdout_*, ty_sys_read/write */
 
@@ -195,7 +196,8 @@ static void test_double_close_asserts(SlabArena* arena) {
 #endif
 }
 
-int main(void) {
+static void run(void* task, void* arg) {
+    (void)task; (void)arg;
     SlabArena* arena = slab_arena_new();
     assert(arena && "slab_arena_new() failed");
 
@@ -205,5 +207,12 @@ int main(void) {
 
     slab_arena_free(arena);
     printf("all phase 3.1 file-lifecycle tests passed\n");
+}
+
+int main(void) {
+    ty_sched_init();
+    ty_spawn(NULL, run, NULL);
+    ty_sched_run();
+    ty_sched_shutdown();
     return 0;
 }

@@ -1,23 +1,4 @@
-/*
- * test_phase4_net_fdset.c — Verify per-worker TyFdSet tracking in ty_net
- *
- * Tests that __ty_rt__Network__listen and __ty_rt__Listener__accept register
- * fds in the current worker's TyFdSet, and that __ty_rt__Listener__close
- * and __ty_rt__Socket__close remove them.
- *
- * Note: these tests run without the full scheduler (no worker threads),
- * so ty_sched_current_worker() returns NULL. The ty_net functions handle
- * this gracefully (they check for NULL worker before calling ty_fdset_add).
- * We verify the networking operations themselves succeed and the fd
- * lifecycle (create -> close) works without the global registry.
- *
- * FIX (test-suite defect found in review): __ty_rt__Network__listen,
- * __ty_rt__Listener__accept, and __ty_rt__Socket__write are void-return
- * functions that write through an out-pointer argument (see ty_net.c),
- * not by-value Result returns. Network__listen also takes a TyStr* fat
- * pointer rather than a raw C string. Every call site below was updated
- * to match.
- */
+/* Opening, accepting, writing and closing, one thing at a time in one task. */
 
 #include "ty_net.h"
 #include "ty_mem.h"
@@ -116,7 +97,6 @@ static void test_listen_close(void) {
   /* Close listener — should not crash, no global registry to walk */
   __ty_rt__Listener__close(NULL, l.value);
 
-  ty_net_shutdown();
   printf("[phase4] net listen/close — PASS\n");
 }
 
@@ -167,7 +147,6 @@ static void test_accept_close(void) {
   close(c);
 #endif
 
-  ty_net_shutdown();
   printf("[phase4] net accept/close — PASS\n");
 }
 
@@ -183,7 +162,6 @@ static void test_listen_invalid_addr(void) {
   TyResult_Listener_i32 l2 = net_listen(net, ":");
   assert(l2.tag == 1);
 
-  ty_net_shutdown();
   printf("[phase4] net listen invalid addr — PASS\n");
 }
 
@@ -200,7 +178,6 @@ static void test_sequential_listen_close(void) {
     __ty_rt__Listener__close(NULL, l.value);
   }
 
-  ty_net_shutdown();
   printf("[phase4] net sequential listen/close (10 cycles) — PASS\n");
 }
 
@@ -248,18 +225,26 @@ static void test_socket_write_close(void) {
   close(c);
 #endif
 
-  ty_net_shutdown();
   printf("[phase4] net socket write/close — PASS\n");
 }
 
 /* ── main ─────────────────────────────────────────────────────────────────── */
 
-int main(void) {
+static void run(void* task, void* arg) {
+    (void)task; (void)arg;
   test_listen_close();
   test_accept_close();
   test_listen_invalid_addr();
   test_sequential_listen_close();
   test_socket_write_close();
-  printf("[phase4] All net fdset tests PASSED\n");
-  return 0;
+  printf("All basic net tests PASSED\n");
+}
+
+int main(void) {
+    ty_sched_init();
+    ty_net_init();
+    ty_spawn(NULL, run, NULL);
+    ty_sched_run();
+    ty_sched_shutdown();
+    return 0;
 }

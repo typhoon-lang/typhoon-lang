@@ -1,32 +1,7 @@
-/*
- * test_phase2_write_read_roundtrip.c — closes a real gap in
- * test_phase2_accept_write_close.c, not a new checklist item on its own.
- *
- * test_phase2_accept_write_close.c calls __ty_rt__Socket__write and only
- * checks wr.tag == 0 — it never confirms the peer actually received the
- * right bytes. This test does: server writes via the confirmed
- * __ty_rt__Socket__write (proven working — this exact call, with this
- * exact signature, already compiles and passes in
- * test_phase2_accept_write_close.c and test_phase4_net_fdset.c), and the
- * client verifies via a plain OS-level recv() on its own raw socket.
- *
- * Deliberately does NOT attempt to call any Typhoon-side read function
- * (__ty_rt__Socket__read or __ty_rt__ReadSocket__read). The redesign doc
- * itself is inconsistent about which of those two names is real — Task
- * 2.3's checklist claims __ty_rt__Socket__read, Task 2.5's claims
- * __ty_rt__ReadSocket__read (a different function, taking a different
- * type) — and net.ty only exposes ReadSocket-based reading via
- * split()/into_chan(), never a direct Socket.read. Without ty_net.h I
- * can't tell which claim is right, or whether both exist, so this test
- * verifies correctness from the client side instead of guessing a
- * runtime-side read signature that might not compile.
- *
- * Still entirely sync-fallback-path (task == NULL everywhere), same as
- * the existing Phase 2 tests — does not exercise the coroutine
- * suspend/resume path Task 2.3's actual checklist item asks about.
- */
+/* What Socket__write sends arrives: read by a plain client. */
 
 #include "ty_net.h"
+#include "scheduler.h"
 #include "ty_mem.h"
 #include <assert.h>
 #include <stdint.h>
@@ -99,15 +74,13 @@ static void test_write_verified_by_client_recv(void) {
   char buf[256] = {0};
   int received = recv(c, buf, (int)sizeof(buf), 0);
   assert(received == msg_len &&
-    "client should receive exactly what the server wrote — this is the "
-    "check test_phase2_accept_write_close.c never did");
+    "the client receives exactly what the server wrote");
   assert(memcmp(buf, msg, (size_t)msg_len) == 0 &&
     "received bytes should exactly match what Socket__write sent");
 
   __ty_rt__Socket__close(NULL, accepted.value);
   __ty_rt__Listener__close(NULL, l.value);
   close_test_sock(c);
-  ty_net_shutdown();
   printf("[phase2] write/read roundtrip byte verification — PASS\n");
 }
 
@@ -170,15 +143,23 @@ static void test_multiple_writes_arrive_in_order(void) {
   __ty_rt__Socket__close(NULL, accepted.value);
   __ty_rt__Listener__close(NULL, l.value);
   close_test_sock(c);
-  ty_net_shutdown();
   printf("[phase2] multiple writes arrive in order — PASS\n");
 }
 
 /* ── main ─────────────────────────────────────────────────────────────── */
 
-int main(void) {
+static void run(void* task, void* arg) {
+    (void)task; (void)arg;
   test_write_verified_by_client_recv();
   test_multiple_writes_arrive_in_order();
   printf("[phase2] All write/read roundtrip tests PASSED\n");
-  return 0;
+}
+
+int main(void) {
+    ty_sched_init();
+    ty_net_init();
+    ty_spawn(NULL, run, NULL);
+    ty_sched_run();
+    ty_sched_shutdown();
+    return 0;
 }

@@ -6,7 +6,6 @@
  * To hunt for new races, configure CMake with -DTY_CHAOS=ON and
  * -DTY_SANITIZER=thread or address.
  */
-#include "io_driver.h"
 #include "scheduler.h"
 #include "ty_mem.h"
 #include "ty_net.h"
@@ -214,7 +213,6 @@ int main(int argc, char** argv) {
     ty_spawn(NULL, root, NULL);
     ty_sched_run();
     ty_sched_shutdown();
-    ty_net_shutdown();
 #if !defined(_WIN32)
     if (!getenv("TY_WORKERS")) {
         puts("again with TY_WORKERS=1");

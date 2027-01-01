@@ -26,17 +26,6 @@
 /* ── x86-64 ──────────────────────────────────────────────────────────── */
 #if defined(__x86_64__) || defined(__amd64__)
 
-.data
-.globl SYM(ty__entry_rsp)
-SYM_ALIAS(ty__entry_rsp)
-SYM(ty__entry_rsp):
-    .quad 0
-
-.globl SYM(ty__entry_top)
-SYM_ALIAS(ty__entry_top)
-SYM(ty__entry_top):
-    .quad 0
-
 .text
 
 /*

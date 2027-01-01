@@ -1,25 +1,13 @@
 /*
- * ty_mem.c — Typhoon memory system
+ * ty_mem.c — the memory of a task, and what lives in it: Buf, Str and arrays
  *
- * Memory layout
- * ─────────────
- *   SlabArena  (TyTask)
- *   ├── bump pages  : linked list of mmap'd pages, bump_ptr walks forward
- *   ├── free lists  : NUM_SIZE_CLASSES singly-linked lists of recycled slots
- *   └── oversized   : linked list of large mmap pages, released at arena_free
+ *   SlabArena
+ *   ├── bump pages  : linked list, newest first; bump_ptr walks forward
+ *   ├── free lists  : slots given back, one list per size class
+ *   └── oversized   : blocks over 1024 bytes, each with pages of its own
  *
- * A loop gives back what its rounds allocated before the task ends: see "loop
- * rounds" below.
- *
- * Size classes (index → max object bytes)
- *   0 →   8      4 →  128
- *   1 →  16      5 →  256
- *   2 →  32      6 →  512
- *   3 →  64      7 → 1024
- *   ≥8 → oversized: dedicated mmap page tracked for bulk-release
- *
- * Buf / TyArray use arena_alloc / arena_realloc / arena_free_slot exclusively.
- * No malloc / realloc / free anywhere in this file.
+ * All of it is released when the task ends. A loop gives back what its rounds
+ * allocated before that: see "loop rounds" below.
  */
 
 #include <stdint.h>
@@ -29,11 +17,8 @@
 #include <math.h>
 #include <stdio.h>
 #include "platform.h"
+#include "ty_io.h"
 #include "ty_mem.h"
-
-#ifndef _MSC_VER
-#include <unistd.h>
-#endif
 
 /* ── configuration ────────────────────────────────────────────────────────────
  */
@@ -89,29 +74,10 @@ int32_t size_to_class(size_t size) {
     return NUM_SIZE_CLASSES; /* oversized */
 }
 
-/* ── virtual memory ───────────────────────────────────────────────────────────
- */
-
 static void* vm_reserve(size_t size) {
-#ifdef _WIN32
-    void* p = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* p = ty_vm_alloc(size);
     if (!p) ty_abort();
     return p;
-#else
-    void* p = mmap(NULL, size, PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) ty_abort();
-    return p;
-#endif
-}
-
-static void vm_release(void* ptr, size_t size) {
-#ifdef _WIN32
-    (void)size;
-    VirtualFree(ptr, 0, MEM_RELEASE);
-#else
-    munmap(ptr, size);
-#endif
 }
 
 /* ── bump page ────────────────────────────────────────────────────────────────
@@ -121,7 +87,6 @@ typedef struct BumpPage {
     struct BumpPage* next;
     uint8_t*         bump_ptr;
     uint8_t*         end;
-    /* mmap data follows immediately after this header */
 } BumpPage;
 
 static BumpPage* bump_page_new(size_t capacity, int small) {
@@ -182,27 +147,12 @@ typedef struct SlabArena {
     Buf*          out;    /* what this task is printing */
 } SlabArena;
 
-/* ── forward declarations ─────────────────────────────────────────────────────
- */
-
-extern void ty_out_write(void* buf);
-
 static void* arena_alloc(SlabArena* arena, size_t size, size_t align);
-static void arena_free_slot(SlabArena* arena, void* ptr, size_t size);
-static void* arena_realloc(SlabArena* arena, void* ptr,
-                           size_t old_size, size_t new_size, size_t align);
 
 /* ── arena lifecycle ──────────────────────────────────────────────────────────
  */
 
-/*
- * slab_arena_new — called once by main(); the returned pointer is the
- * "task" token threaded through every compiled function as the hidden
- * first i8* argument.
- *
- * The SlabArena header is carved from the start of the first bump page
- * so no allocation outside the arena is ever needed.
- */
+/* The SlabArena itself is at the start of its first page. */
 static SlabArena* arena_init(BumpPage* pg, size_t page_size) {
     static _Atomic(uint64_t) last_generation; /* 0 = uninitialized / freed */
     uint8_t* ptr = align_up(pg->bump_ptr, 16);
@@ -289,19 +239,12 @@ int slab_arena_cancel(SlabArena* arena, void (*fn)(void*), void* ptr) {
         OnFree* f = *p;
         if (f->fn != fn || f->ptr != ptr) continue;
         *p = f->next;
-        arena_free_slot(arena, f, sizeof(OnFree));
+        slab_free(arena, f, size_to_class(sizeof(OnFree)));
         return 1;
     }
     return 0;
 }
 
-/*
- * slab_arena_free — release the entire arena in three passes:
- *   1. everything registered with slab_arena_on_free
- *   2. all dedicated oversized pages
- *   3. all bump pages (the first page holds the SlabArena header)
- * Individual slab_free calls before this are optional.
- */
 void slab_arena_free(SlabArena* arena) {
     if (!arena) return;
 
@@ -312,22 +255,18 @@ void slab_arena_free(SlabArena* arena) {
     /* No cookie is 0, so any pointer still in use fails its next check. */
     arena->generation = 0;
 
-    OversizedHdr* oh = arena->oversized;
-    while (oh) {
-        OversizedHdr* next = oh->next;
-        size_t sz = oh->total_size;
-        vm_release(oh, sz);
-        oh = next;
+    for (OversizedHdr *o = arena->oversized, *next; o; o = next) {
+        next = o->next;
+        ty_vm_free(o, o->total_size);
     }
 
-    if (arena->spare) vm_release(arena->spare, (size_t)(arena->spare->end - (uint8_t*)arena->spare));
+    if (arena->spare) ty_vm_free(arena->spare, (size_t)(arena->spare->end - (uint8_t*)arena->spare));
     BumpPage* first = arena->first_page;
     BumpPage* pg = arena->current_page;
     while (pg != first) { /* the oldest page: the caller's, or NULL after ours */
-        BumpPage* prev = pg->next;
-        size_t sz = (size_t)(pg->end - (uint8_t*)pg);
-        vm_release(pg, sz);
-        pg = prev;
+        BumpPage* next = pg->next;
+        ty_vm_free(pg, (size_t)(pg->end - (uint8_t*)pg));
+        pg = next;
     }
 }
 
@@ -362,155 +301,66 @@ static void* arena_bump_raw(SlabArena* arena, size_t size, size_t align) {
     return bump_take(np, arena->generation, size, align);
 }
 
+static void* class_alloc(SlabArena* arena, int32_t cls, size_t align) {
+    size_t slot = (size_t)SIZE_CLASS_BYTES[cls];
+    void* p = arena->free_lists[cls];
+    if (p) arena->free_lists[cls] = ((FreeNode*)p)->next;
+    else p = arena_bump_raw(arena, slot, align);
+    return memset(p, 0, slot);
+}
+
 static void* arena_alloc(SlabArena* arena, size_t size, size_t align) {
     if (!arena) ty_abort();
-    if (size == 0) size = 1;
-    if (align == 0) align = 1;
-
-    void* ptr = NULL;
     int32_t cls = size_to_class(size);
+    if (cls < NUM_SIZE_CLASSES) return class_alloc(arena, cls, align < 8 ? 8 : align);
 
-    if (cls < NUM_SIZE_CLASSES) {
-        FreeNode* head = arena->free_lists[cls];
-        if (head) {
-            arena->free_lists[cls] = head->next;
-            ptr = (void*)head;
-            /* Free-list slot already has a valid cookie from original allocation.
-             * Just verify it matches current generation (should always match for
-             * same-arena allocations). */
-        } else {
-            size_t slot = (size_t)SIZE_CLASS_BYTES[cls];
-            size_t al = align < 8 ? 8 : align;
-            ptr = arena_bump_raw(arena, slot, al);
-        }
-        if (ptr)
-            memset(ptr, 0, (cls < NUM_SIZE_CLASSES) ? (size_t)SIZE_CLASS_BYTES[cls] : size);
-    } else {
-        /* oversized: dedicated mmap page with cookie */
-        size_t total = sizeof(OversizedHdr) + COOKIE_SIZE + size;
-        size_t pgsz = (total + 4095) & ~(size_t)4095;
-        OversizedHdr* hdr = (OversizedHdr*)vm_reserve(pgsz);
-        hdr->total_size = pgsz;
-        hdr->kept = 0;
-        arena->grown += pgsz;
-        hdr->next = arena->oversized;
-        arena->oversized = hdr;
-        /* Place cookie after OversizedHdr, before user data */
-        SlotCookie* cookie = (SlotCookie*)((uint8_t*)(hdr + 1));
-        cookie->generation = arena->generation;
-        ptr = user_of(cookie);
-    }
-
-    return ptr;
+    size_t total = (sizeof(OversizedHdr) + COOKIE_SIZE + size + 4095) & ~(size_t)4095;
+    OversizedHdr* hdr = (OversizedHdr*)vm_reserve(total);
+    hdr->total_size = total;
+    hdr->kept = 0;
+    hdr->next = arena->oversized;
+    arena->oversized = hdr;
+    arena->grown += total;
+    SlotCookie* cookie = (SlotCookie*)(hdr + 1);
+    cookie->generation = arena->generation;
+    return user_of(cookie);
 }
 
-static void arena_free_slot(SlabArena* arena, void* ptr, size_t size) {
-    if (!arena || !ptr) return;
-    int32_t cls = size_to_class(size);
-    if (cls >= NUM_SIZE_CLASSES) return; /* oversized — released at arena_free */
-    /* Verify cookie before recycling */
-    SlotCookie* cookie = cookie_of(ptr);
-    if (cookie->generation != arena->generation) {
-        ty_abort(); /* stale pointer freed into wrong generation */
-    }
-    FreeNode* node = (FreeNode*)ptr;
-    node->next = arena->free_lists[cls];
-    arena->free_lists[cls] = node;
-}
-
-static void* arena_realloc(SlabArena* arena, void* ptr, size_t old_size,
-    size_t new_size, size_t align) {
-    if (!ptr) return arena_alloc(arena, new_size, align);
-    if (!new_size) {
-        arena_free_slot(arena, ptr, old_size);
-        return NULL;
-    }
-
-    void* fresh = arena_alloc(arena, new_size, align);
-    size_t copy = old_size < new_size ? old_size : new_size;
-    memcpy(fresh, ptr, copy);
-    arena_free_slot(arena, ptr, old_size);
-    return fresh;
-}
-
-/* ── public slab API (called from emitted LLVM IR) ────────────────────────────
- */
-
+/* Called from compiled programs. */
 void* slab_alloc(SlabArena* arena, int32_t size_class) {
     if (!arena) ty_abort();
     if (size_class < 0 || size_class >= NUM_SIZE_CLASSES) return arena_alloc(arena, (size_t)LARGE_THRESHOLD * 2, 8);
+    return class_alloc(arena, size_class, 16);
+}
 
-    FreeNode* head = arena->free_lists[size_class];
-    if (head) {
-        arena->free_lists[size_class] = head->next;
-        memset(head, 0, (size_t)SIZE_CLASS_BYTES[size_class]);
-        return (void*)head;
-    }
-    void* p = arena_bump_raw(arena, (size_t)SIZE_CLASS_BYTES[size_class], 16);
-    if (!p) {
-        // Try to grow the arena or allocate a new chunk here
-        TY_DEBUG("DEBUG: Arena bump failed. Current page: %p\n", (void*)arena->current_page);
-    }
-    if (p)
-        memset(p, 0, (size_t)SIZE_CLASS_BYTES[size_class]);
-    if (p == NULL) {
-        TY_DEBUG("FATAL: slab_alloc returned NULL\n");
-    }
-    return p;
+/* For a size that is not known to fit a class: slab_alloc() gives at most 2048 bytes. */
+void* slab_alloc_sized(SlabArena* arena, int64_t size) {
+    return arena_alloc(arena, size > 0 ? (size_t)size : 1, 8);
 }
 
 void slab_free(SlabArena* arena, void* ptr, int32_t size_class) {
-    if (!arena || !ptr) return;
-    if (size_class < 0 || size_class >= NUM_SIZE_CLASSES) return;
-    /* Verify cookie before recycling */
-    SlotCookie* cookie = cookie_of(ptr);
-    if (cookie->generation != arena->generation) {
-        ty_abort(); /* stale pointer freed into wrong generation */
-    }
+    if (!ptr || size_class >= NUM_SIZE_CLASSES) return; /* oversized: released with the arena */
+    if (cookie_of(ptr)->generation != arena->generation) ty_abort(); /* of another task, or stale */
     FreeNode* node = (FreeNode*)ptr;
     node->next = arena->free_lists[size_class];
     arena->free_lists[size_class] = node;
 }
 
-/* ── generation tag validation (for debug / compiler-inserted checks) ──────────
- *
- * Returns 1 if ptr's cookie matches arena's current generation, 0 otherwise.
- * Safe to call with any pointer (NULL returns 0).
- */
 int slab_verify_generation(SlabArena* arena, void* ptr) {
-    if (!arena || !ptr) return 0;
-    SlotCookie* cookie = cookie_of(ptr);
-    return cookie->generation == arena->generation;
+    return arena && ptr && cookie_of(ptr)->generation == arena->generation;
 }
 
-/*
- * slab_alloc_sized — like slab_alloc, but takes a real byte size instead
- * of a size_class index.
- *
- * slab_alloc(arena, size_class) is lossy above 1024 bytes: size_to_class()
- * collapses every size >1024 into a single sentinel class (8), and
- * slab_alloc has no way to recover the real size from that — it silently
- * allocates a fixed 2048 bytes regardless of what was actually needed.
- * Any caller requesting >2048 bytes via slab_alloc(arena,
- * size_to_class(n)) under-allocates and the caller's subsequent write
- * overflows the slot. This bit ty_net.c's 4096-byte socket read buffer
- * (2048 allocated, 4096-byte recv() told to fill it) and is a latent bug
- * anywhere else that pattern is used for a dynamic or >2048-byte size.
- *
- * Use this instead whenever the requested size isn't a small
- * compile-time-known constant guaranteed to fit a size class.
- */
-void* slab_alloc_sized(SlabArena* arena, int64_t size) {
-    if (!arena) ty_abort();
-    if (size <= 0) size = 1;
-    return arena_alloc(arena, (size_t)size, 8);
+/* `ptr` may be NULL. */
+static void* arena_realloc(SlabArena* arena, void* ptr, size_t old_size, size_t new_size, size_t align) {
+    void* fresh = arena_alloc(arena, new_size, align);
+    if (ptr) memcpy(fresh, ptr, old_size);
+    slab_free(arena, ptr, size_to_class(old_size));
+    return fresh;
 }
 
-/* ── Buf
- * ─────────────────────────────────────────────────────────────────────── */
+/* ── Buf and Str ──────────────────────────────────────────────────────────────── */
 
 static void ty_buf_grow(SlabArena* arena, Buf* b, int64_t extra) {
-    if (!b) return;
     int64_t need = b->len + extra + 1;
     if (need <= b->cap) return;
 
@@ -521,64 +371,35 @@ static void ty_buf_grow(SlabArena* arena, Buf* b, int64_t extra) {
     b->cap = new_cap;
 }
 
-Buf* ty_buf_new(SlabArena* arena) {
-    Buf* b = (Buf*)arena_alloc(arena, sizeof(Buf), 8);
-    b->len = 0;
-    b->cap = 64;
-    b->data = (char*)arena_alloc(arena, 64, 1);
-    b->data[0] = '\0';
-    b->heap_owned = 0;
-    return b;
-}
-
-/*
- * ty_buf_new_sized — like ty_buf_new, but pre-allocates `cap` bytes
- * instead of the fixed 64-byte default and growing from there.
- *
- * For who knows the size: one allocation instead of doubling up to it.
- * Caller is responsible for setting b->len (and the trailing '\0', at
- * b->data[b->len]) after filling b->data directly.
- *
- * NOTE: arena-allocated, single-owner only — see ty_buf_new_heap below
- * for the version safe to allocate on one coroutine and consume on
- * another (e.g. across a channel).
- */
 Buf* ty_buf_new_sized(SlabArena* arena, int64_t cap) {
-    if (cap < 0) cap = 0;
     Buf* b = (Buf*)arena_alloc(arena, sizeof(Buf), 8);
-    b->len = 0;
-    b->cap = cap;
-    b->data = (char*)arena_alloc(arena, (size_t)cap + 1, 1);
-    b->data[0] = '\0';
-    b->heap_owned = 0;
+    b->cap = cap + 1;
+    b->data = (char*)arena_alloc(arena, (size_t)b->cap, 1);
     return b;
 }
 
-/*
- * ty_buf_new_heap — same shape as ty_buf_new_sized, but backed by plain
- * malloc instead of any SlabArena. SlabArena's bump/free-list allocator
- * has no locking (by design — it's meant to be single-coroutine-owned,
- * which is what makes it cheap), so it isn't safe for a Buf that's
- * produced by one coroutine and consumed by a different one, since the
- * M:N scheduler can genuinely run those two coroutines on different OS
- * worker threads concurrently. malloc/free are thread-safe on every
- * platform this runtime targets, at the cost of losing the arena's bump
- * allocation speed — an acceptable trade specifically for data crossing
- * a coroutine boundary, which
- * doesn't benefit from arena locality anyway since the two ends don't
- * share an arena.
- */
-Buf* ty_buf_new_heap(int64_t cap) {
-    if (cap < 0) cap = 0;
-    Buf* b = (Buf*)malloc(sizeof(Buf));
-    if (!b) return NULL;
-    b->data = (char*)malloc((size_t)cap + 1);
-    if (!b->data) { free(b); return NULL; }
-    b->len = 0;
-    b->cap = cap;
-    b->heap_owned = 1;
-    b->data[0] = '\0';
+Buf* ty_buf_new(SlabArena* arena) { return ty_buf_new_sized(arena, 63); }
+
+Buf* ty_buf_from(SlabArena* arena, const char* bytes, int64_t len) {
+    Buf* b = ty_buf_new_sized(arena, len);
+    if (len > 0) memcpy(b->data, bytes, (size_t)len);
+    b->len = len;
     return b;
+}
+
+Buf* ty_buf_new_heap(const char* bytes, int64_t len) {
+    Buf* b = (Buf*)malloc(sizeof(Buf));
+    char* data = (char*)malloc((size_t)len + 1);
+    if (!b || !data) ty_abort();
+    if (len > 0) memcpy(data, bytes, (size_t)len);
+    data[len] = '\0';
+    *b = (Buf){ data, len, len + 1 };
+    return b;
+}
+
+void ty_buf_free_heap(Buf* b) {
+    free(b->data);
+    free(b);
 }
 
 void ty_buf_push_str(SlabArena* arena, Buf* b, TyStr* s) {
@@ -643,36 +464,9 @@ char ty_buf_byte(SlabArena* arena, Buf* b, int64_t idx) {
     return b->data[idx];
 }
 
-/*
- * ty_buf_into_str — wraps the Buf's data in a TyStr fat pointer instead
- * of handing back a bare char*. Data pointer transfers as before (no
- * copy); the Buf stays behind empty until the task ends, because a struct
- * that holds it can still be copied for `conc`. Class 1 (16 bytes) for the
- * TyStr wrapper itself, matching codegen's own literal-Str allocation
- * (see emit_string in codegen.rs) so both sides agree on layout AND
- * allocation size class.
- */
+/* The text moves to the Str, without a copy. The Buf stays behind empty until the
+ * task ends, because a struct that holds it can still be copied for `conc`. */
 TyStr* ty_buf_into_str(SlabArena* arena, Buf* b) {
-    if (!b) return NULL;
-
-    if (b->heap_owned) {
-        /* Cross-coroutine chunk (see ty_buf_new_heap) — not part of any
-         * SlabArena. Recycling it through arena_free_slot(arena, ...)
-         * here would push this malloc'd pointer onto the CALLING
-         * coroutine's own arena free-list, and a later arena_alloc of
-         * the same size class would hand it back out as if it were
-         * arena memory — corrupting that arena. Wrap and release with
-         * plain malloc/free instead; `arena` is unused on this path. */
-        TyStr* s = (TyStr*)malloc(sizeof(TyStr));
-        if (!s) return NULL;
-        s->ptr = b->data; /* ownership of the data buffer transfers to s */
-        s->len = (int32_t)b->len;
-        slab_arena_on_free(arena, free, b);
-        b->data = NULL;
-        b->len = b->cap = 0;
-        return s;
-    }
-
     TyStr* s = (TyStr*)slab_alloc(arena, 1);
     s->ptr = b->data;
     s->len = (int32_t)b->len;
@@ -686,14 +480,6 @@ Buf* slab_arena_out(SlabArena* arena) {
     return arena->out;
 }
 
-/* See ty_mem.h — only ever call this on a TyStr that came from
- * ty_buf_into_str() on a heap_owned Buf. */
-void ty_str_free_heap(TyStr* s) {
-    if (!s) return;
-    free(s->ptr);
-    free(s);
-}
-
 int64_t ty_str_len(TyStr* s) {
     if (!s) return 0;
     return (int64_t)s->len;
@@ -705,7 +491,7 @@ int32_t ty_str_eq(TyStr* a, TyStr* b) {
 }
 
 TyStr* ty_str_join(SlabArena* arena, TyStr* a, TyStr* b) {
-    Buf* joined = ty_buf_new_sized(arena, ty_str_len(a) + ty_str_len(b) + 1);
+    Buf* joined = ty_buf_new_sized(arena, ty_str_len(a) + ty_str_len(b));
     ty_buf_push_str(arena, joined, a);
     ty_buf_push_str(arena, joined, b);
     return ty_buf_into_str(arena, joined);
@@ -716,8 +502,7 @@ char ty_str_byte(TyStr* s, int64_t idx) {
     return s->ptr[(size_t)idx];
 }
 
-/* ── String helpers
- * ─────────────────────────────────────────────────────────────────── */
+/* ── arrays ───────────────────────────────────────────────────────────────────── */
 
 TyArray* ty_array_from_fixed(SlabArena* arena, void* data, int64_t len,
     int64_t elem_size, int64_t elem_align, TyCopyFn copy_elem) {
@@ -776,7 +561,6 @@ void ty_copy_str(SlabArena* arena, void* slot) {
     c->len = s->len;
     c->ptr = (char*)arena_alloc(arena, (size_t)s->len + 1, 1);
     memcpy(c->ptr, s->ptr, (size_t)s->len);
-    c->ptr[s->len] = '\0';
     *(TyStr**)slot = c;
 }
 
@@ -784,11 +568,7 @@ void ty_copy_buf(SlabArena* arena, void* slot) {
     Buf* b = *(Buf**)slot;
     if (!b) return;
     if (arena->moving) { keep_buf(arena, (Buf**)slot); return; }
-    Buf* c = ty_buf_new_sized(arena, b->len);
-    c->len = b->len;
-    memcpy(c->data, b->data, (size_t)b->len);
-    c->data[c->len] = '\0';
-    *(Buf**)slot = c;
+    *(Buf**)slot = ty_buf_from(arena, b->data, b->len);
 }
 
 void ty_copy_array(SlabArena* arena, void* slot) {
@@ -1037,7 +817,7 @@ static size_t free_end(SlabArena* arena, TyRounds* r) {
             o->next = arena->oversized;
             arena->oversized = o;
             arena->grown += o->total_size;
-        } else vm_release(o, o->total_size);
+        } else ty_vm_free(o, o->total_size);
     }
     for (BumpPage *pg = m->pages, *next; pg != entry; pg = next) {
         next = pg->next;
@@ -1049,7 +829,7 @@ static size_t free_end(SlabArena* arena, TyRounds* r) {
             continue;
         }
 #endif
-        vm_release(pg, (size_t)(pg->end - (uint8_t*)pg));
+        ty_vm_free(pg, (size_t)(pg->end - (uint8_t*)pg));
     }
     for (size_t i = 0; i < m->n_ranges; i++) {
         if (m->ranges[i].start != (uint8_t*)r->start) continue;

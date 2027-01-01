@@ -1,5 +1,5 @@
 ------------------------------ MODULE Channel -------------------------------
-(* When a channel is freed: ty_chan_retain() and ty_chan_release() in          *)
+(* When a channel is freed: chan_retain() and ty_chan_release() in             *)
 (* crates/runtime/src/scheduler.c. Every task that holds the channel and every *)
 (* unread message that carries it counts as one use. The last one frees it.    *)
 (*                                                                             *)

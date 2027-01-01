@@ -340,6 +340,5 @@ int main(void) {
     CHECK(atomic_load_explicit(&served, memory_order_acquire) == ANSWERS + 2 + idle_n + 2 * streams + GONE);
     puts("vanished client PASS");
     ty_sched_shutdown();
-    ty_net_shutdown();
     return 0;
 }

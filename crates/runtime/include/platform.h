@@ -1,18 +1,5 @@
-/*
- * platform.h — cross-platform shims for scheduler.c
- *
- * Provides a single set of macros/inlines that cover:
- * - Virtual memory (mmap / VirtualAlloc)
- * - Threads (pthread / CreateThread)
- * - Thread-local (__thread / __declspec(thread))
- * - Mutex (pthread_mutex / SRWLOCK)
- * - Coroutine ctx (ucontext / Fiber)
- * - Sleep (nanosleep / Sleep)
- * - CPU count (sysconf / GetSystemInfo)
- * - Preemption (SIGPROF+setitimer / CreateWaitableTimer)
- * - stderr write (write / WriteFile)
- * - FD type and close (int/close vs SOCKET/closesocket)
- */
+/* platform.h — what differs between POSIX and Windows: memory, threads, stacks,
+ * timers and crash messages. Each part below exists once for each. */
 
 #ifndef TY_PLATFORM_H
 #define TY_PLATFORM_H
@@ -129,11 +116,7 @@ static inline void ty_vm_small_pages(void* p, size_t size) {
 static inline int ty_vm_guard(void* p, size_t size) {
 	return mprotect(p, size, PROT_NONE) == 0 ? 1 : 0;
 }
-/* Real system page size, queried once. mmap always returns memory aligned
- * to this — NOT necessarily 4096. Apple Silicon macOS uses 16KB pages;
- * assuming 4096 anywhere addresses/lengths get handed to mprotect (as
- * scheduler.c's guard-page setup used to) fails with EINVAL there, since
- * mprotect requires real-page-size alignment. */
+/* Not always 4096: 16 KB on Apple Silicon. mprotect() wants multiples of it. */
 static inline size_t ty_vm_page_size(void) {
 	static size_t sz = 0;
 	if (sz == 0) {
@@ -143,7 +126,7 @@ static inline size_t ty_vm_page_size(void) {
 	return sz;
 }
 
-/* ── fd type & close ─────────────────────────────────────────────────────── */
+/* ── sockets ─────────────────────────────────────────────────────────────── */
 typedef int ty_fd_t;
 #define TY_FD_INVALID (-1)
 static inline int ty_fd_close(ty_fd_t fd) { return close(fd); }
@@ -171,33 +154,15 @@ static inline void ty_cond_signal(TyCond* c) { pthread_cond_signal(c); }
 static inline void ty_cond_broadcast(TyCond* c) { pthread_cond_broadcast(c); }
 static inline void ty_mutex_destroy(TyMutex* m) { pthread_mutex_destroy(m); }
 
-/* ── coroutine context (inline asm, replaces ucontext) ──────
+/* ── stack switching, in ty_ctx.S ────────────────────────────────────────────
  *
- * Register save layout (TyCtx.regs[]):
- * [0] rsp  [1] r15  [2] r14  [3] r13
- * [4] r12  [5] rbx  [6] rbp  [7] rip (written by call, read by ret)
- *
- * ty_ctx_swap(from, to):
- *   — saves caller's callee-saved regs + rsp into from->regs
- *   — restores to->regs and jumps to to->regs[7] (rip)
- *
- * ty_ctx_init(ctx, stack, stack_size, tramp, hi, lo):
- *   — places a return address pointing at ty__coro_entry on the stack
- *   — stores hi/lo in slots that ty__coro_entry will read as arguments
- *   — sets rsp to point at that return address
- * ────────────────────────────────────────────────────────────────────── */
+ * ty_ctx_swap(from, to) saves the registers that a call must preserve, then loads
+ * those of `to`. ty_ctx_init() prepares a new stack so that the first switch to it
+ * calls tramp(hi, lo), through ty__coro_entry. */
 
 #if defined(__x86_64__) || defined(_M_X64)
 
-/*
- * __attribute__((aligned(16))) is functionally unnecessary on x86-64
- * (movq has no alignment requirement), but keeps the ABI identical to
- * the AArch64 TyCtx which *must* be 16-byte-aligned for stp/ldp/movsp
- * instructions.  An 8-byte TyCtx embedded in a Worker struct that is
- * only 8-byte aligned hits stp alignment faults (SIGBUS) on AArch64;
- * making TyCtx 16-byte-aligned forces every containing struct to
- * respect that alignment, sidestepping the issue wholesale.
- */
+/* rsp r15 r14 r13 r12 rbx rbp rip */
 typedef struct {
 	uint64_t regs[8];
 	TY_CTX_SAN_FIELDS
@@ -253,17 +218,6 @@ static inline void ty_ctx_init(TyCtx* ctx, void* stack_bottom, size_t stack_size
 	ctx->regs[11] = (uint64_t)ty__coro_entry;
 	ctx->regs[12] = (uint64_t)stack_top; // sp
 }
-
-// static inline void ty_ctx_init(TyCtx* ctx, void* stack_bottom, size_t stack_size,
-//	memset(ctx, 0, sizeof(*ctx));
-
-//	// x19, x20, x21 are used by ty__coro_entry
-//	ctx->regs[0] = (uint64_t)tramp; // x19
-//	ctx->regs[1] = (uint64_t)hi; // x20
-//	ctx->regs[2] = (uint64_t)lo; // x21
-//	ctx->regs[11] = (uint64_t)ty__coro_entry; // x30 (Link Register)
-//	ctx->regs[12] = (uint64_t)stack_bottom + stack_size; // sp
-// }
 
 #endif
 
@@ -397,16 +351,12 @@ static inline size_t ty_vm_page_size(void) {
 	return sz;
 }
 
-/* ── fd type & close ─────────────────────────────────────────────────────── */
-/* On Windows, socket handles are SOCKET (UINT_PTR). We store them as
- * intptr_t so 64-bit SOCKET values round-trip through TyFdSet correctly. */
+/* ── sockets ─────────────────────────────────────────────────────────────── */
+/* A SOCKET, or the small number that _open_osfhandle() gives for a file. */
 typedef intptr_t ty_fd_t;
 #define TY_FD_INVALID ((ty_fd_t)INVALID_SOCKET)
 static inline int ty_fd_close(ty_fd_t fd) {
-	/* If the value fits in the SOCKET range, use closesocket; else _close. */
-	if (fd != (ty_fd_t)INVALID_SOCKET && fd >= 0)
-		return closesocket((SOCKET)fd);
-	return -1;
+	return fd == TY_FD_INVALID ? -1 : closesocket((SOCKET)fd);
 }
 
 /* ── thread-local ────────────────────────────────────────────────────────── */
@@ -418,7 +368,6 @@ typedef struct { void*(*fn)(void*); void* arg; } TyThreadArgs;
 static DWORD WINAPI ty__thread_tramp(LPVOID p) {
 	TyThreadArgs* a = (TyThreadArgs*)p;
 	a->fn(a->arg);
-	/* TyThreadArgs is heap-allocated by ty_thread_create */
 	HeapFree(GetProcessHeap(), 0, a);
 	return 0;
 }
@@ -448,27 +397,19 @@ static inline void ty_mutex_unlock(TyMutex* m) { ReleaseSRWLockExclusive(m); }
 static inline void ty_mutex_destroy(TyMutex* m) { (void)m; }
 
 /* ── coroutine context (Windows Fibers) ──────────────────────────────────── */
-/*
- * Fibers are Windows' built-in stackful coroutine primitive.
- * SwitchToFiber saves the current fiber's registers and resumes another.
- * The "scheduler context" for each worker is itself a Fiber
- * (converted from the thread with ConvertThreadToFiber).
- *
- * TyCtx wraps the LPVOID fiber handle plus the startup closure so the
- * trampoline can reconstruct the TyCoro pointer.
- */
+/* A fiber has its own stack and saves its registers itself. The thread a worker
+ * starts on must become one too, before it can switch: ty_ctx_init_sched(). */
 typedef struct {
 	LPVOID fiber;
 	/* startup data — only used before first resume */
 	void (*tramp_fn)(uint32_t, uint32_t);
 	uint32_t hi, lo;
-	int started;
 } TyCtx;
 
 static VOID CALLBACK ty__fiber_entry(LPVOID param) {
 	TyCtx* ctx = (TyCtx*)param;
 	ctx->tramp_fn(ctx->hi, ctx->lo);
-	/* should not reach here — trampoline calls ty_coro_exit */
+	/* should not reach here — coro_exit() switches away */
 	__debugbreak();
 }
 
@@ -479,7 +420,6 @@ static inline void ty_ctx_init(TyCtx* ctx, void* stack, size_t stack_size,
 	ctx->tramp_fn = tramp;
 	ctx->hi = hi;
 	ctx->lo = lo;
-	ctx->started = 0;
 	ctx->fiber = CreateFiberEx(stack_size, stack_size, 0,
 		ty__fiber_entry, ctx);
 }
@@ -487,37 +427,17 @@ static inline void ty_ctx_init(TyCtx* ctx, void* stack, size_t stack_size,
 static inline void ty_ctx_free(TyCtx* ctx) { DeleteFiber(ctx->fiber); }
 
 static inline void ty_ctx_swap(TyCtx* from, TyCtx* to) {
-	/* 'from' is the scheduler ctx; it was set up with ConvertThreadToFiber
-	 * so its fiber handle is in from->fiber. We just switch to 'to'. */
-	(void)from; /* SwitchToFiber saves current automatically */
+	(void)from; /* SwitchToFiber() knows who calls it */
 	SwitchToFiber(to->fiber);
 }
 
-/*
- * Special: worker 0's sched_ctx.fiber must be initialised with
- * ConvertThreadToFiber before any SwitchToFiber is called.
- * Call ty_ctx_init_sched() on the scheduler context of each worker thread.
- *
- * ConvertThreadToFiber fails (returns NULL, GetLastError()==
- * ERROR_ALREADY_FIBER) if the calling thread is already a fiber. That
- * happens whenever ty_sched_init() runs a second time on the same OS
- * thread within one process — e.g. two C tests, each doing a full
- * init/run/shutdown cycle, in the same main(). Nothing converts the
- * thread back with ConvertFiberToThread() at shutdown (Windows doesn't
- * make repeated convert/unconvert cycles something you want to lean on
- * anyway), so by the second ty_sched_init() the main thread is still a
- * fiber from the first cycle. Without this check, ctx->fiber silently
- * becomes NULL, and the eventual SwitchToFiber(NULL) in ty_ctx_swap
- * crashes — not at this call site, but much later, at whatever's the
- * next context swap back into worker 0's scheduler context.
- */
+/* The main thread already is one when the scheduler starts a second time. */
 static inline void ty_ctx_init_sched(TyCtx* ctx) {
 	if (IsThreadAFiber()) {
 		ctx->fiber = GetCurrentFiber();
 	} else {
 		ctx->fiber = ConvertThreadToFiber(NULL);
 	}
-	ctx->started = 1;
 }
 
 /* ── sleep ───────────────────────────────────────────────────────────────── */
@@ -535,30 +455,13 @@ static inline int ty_cpu_count(void) {
 	return (int)si.dwNumberOfProcessors;
 }
 
-/* ── preemption (high-resolution timer + APC / thread-pool) ──────────────── */
-/*
- * Windows doesn't have SIGPROF. We approximate preemptive yielding with a
- * single periodic timer that posts an APC to all worker threads.
- * APCs are delivered at alertable wait points; workers call
- * SleepEx(0, TRUE) in their idle loop to drain them.
- *
- * For a tighter preemption guarantee, replace with a thread-pool timer
- * that calls SuspendThread / GetThreadContext / SetThreadContext / ResumeThread
- * on each worker — but that's heavyweight and usually unnecessary.
- */
+/* ── preemption: a timer on another thread ───────────────────────────────── */
 typedef void(*TyPreemptHandler)(void);
 static TyPreemptHandler ty__preempt_cb = NULL;
 static HANDLE ty__preempt_timer = NULL;
 
-static VOID CALLBACK ty__timer_apc(ULONG_PTR param) {
-	(void)param;
-	if (ty__preempt_cb) ty__preempt_cb();
-}
-
 static VOID CALLBACK ty__timer_cb(PVOID param, BOOLEAN fired) {
 	(void)param; (void)fired;
-	/* Queue APC to every worker thread — approximated by the callback itself
-	 * running on a thread-pool thread; real workers check preempt_flag. */
 	if (ty__preempt_cb) ty__preempt_cb();
 }
 

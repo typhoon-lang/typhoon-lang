@@ -1,21 +1,8 @@
 #ifndef TY_SCHEDULER_H
 #define TY_SCHEDULER_H
 
-/*
- * scheduler.h — Typhoon M:N scheduler public API
- *
- * Exposed to the language runtime and to emitted LLVM IR via declares.
- *
- * Threading model
- * ───────────────
- * - One OS thread per logical CPU core (worker threads).
- * - Each worker runs a work-stealing loop over its own deque and
- *   randomly steals from peers when idle.
- * - Each coroutine owns one SlabArena (task-local); cross-thread
- *   allocation never occurs.
- * - Cooperative yield at I/O / channel blocks.
- * - Preemptive yield via SIGPROF delivered to all workers.
- */
+/* scheduler.h — tasks and channels: what compiled programs and the rest of the
+ * runtime call. The structs are here for the C tests. */
 
 #include "platform.h"
 #include "atomic.h"
@@ -28,12 +15,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* ── opaque handle types ────────────────────────────────────────────────── */
-
-/* ══════════════════════════════════════════════════════════════════════════
- * Coroutine
- * ══════════════════════════════════════════════════════════════════════════ */
 
 typedef enum {
 	CORO_RUNNABLE = 0,
@@ -51,21 +32,13 @@ typedef struct TyCoro {
 	char* stack_base; /* its slot there, starting with the guard page */
 	SlabArena* arena;
 	_Atomic(CoroState) state;
-	_Atomic(int) ref;
-	_Atomic(struct TyCoro*) waiters;
-	_Atomic(int) waiters_lock;
-	struct TyCoro* waiter_next;
 	struct TyCoro* sched_next;
 	_Atomic(int64_t) io_result;
 } TyCoro;
 
-/* ══════════════════════════════════════════════════════════════════════════
- * Chase-Lev Work-Stealing Deque
- * ══════════════════════════════════════════════════════════════════════════ */
-
 typedef struct {
-	_Atomic(size_t) cap;
-	_Atomic(void**) buf;
+	size_t cap; /* a power of 2 */
+	_Atomic(void*) slots[];
 } DequeArray;
 
 typedef struct WSDeque {
@@ -74,66 +47,18 @@ typedef struct WSDeque {
 	_Atomic(DequeArray*) array;
 } WSDeque;
 
-/* ══════════════════════════════════════════════════════════════════════════
- * Per-worker fd set — tracks open sockets/listeners for clean shutdown.
- * ══════════════════════════════════════════════════════════════════════════ */
-
-#define TY_FDSET_INIT_CAP 256
-
-typedef struct TyFdSet {
-	ty_fd_t* fds;
-	size_t len;
-	size_t cap;
-	TyMutex lock;
-} TyFdSet;
-
-/* Add fd to the set. Thread-safe (uses lock). */
-void ty_fdset_add(TyFdSet* set, ty_fd_t fd);
-
-/* Remove fd from the set. Returns 1 if found, 0 if not. Thread-safe. */
-int ty_fdset_remove(TyFdSet* set, ty_fd_t fd);
-
-/* Close all fds in the set. Used at worker shutdown. */
-void ty_fdset_close_all(TyFdSet* set);
-
-/* Initialize an fd set. */
-void ty_fdset_init(TyFdSet* set);
-
-/* Destroy fd set resources. */
-void ty_fdset_destroy(TyFdSet* set);
-
-/* ══════════════════════════════════════════════════════════════════════════
- * Worker
- * ══════════════════════════════════════════════════════════════════════════ */
-
 typedef struct Worker {
 	TyThread thread;
 	int id;
 	WSDeque deque;
 	TyCoro* current;
-	TyCtx sched_ctx; /* scheduler's saved context */
+	TyCtx sched_ctx; /* its loop runs on a stack of its own */
+	TyCtx host_ctx; /* the thread it came from */
 	uint32_t sched_tick; /* picks made by this worker, see sched_next_coro */
+	uint32_t tick_seen, ticks_used; /* of ty_preempt_tick, by the current task */
 	int searching; /* woken to look for work, see "idle workers" in scheduler.c */
-	_Atomic(int) preempt_flag;
-	_Atomic(int) running;
-	_Atomic(int) last_phase; /* debug-only observability */
-	_Atomic(int) in_coro; /* debug-only observability */
-	_Atomic(long) local_deque_size_snapshot; /* debug-only observability */
-	/* Per-worker IO backend pointer. */
-	struct TyIoBackend* io_backend;
-	/* Per-worker fd tracking for shutdown. */
-	TyFdSet fd_set;/* Deferred IO submit, armed by ty_io_park_coro_deferred() and fired
-     * by worker_resume_coro() immediately after this worker's own
-     * ty_ctx_swap() has returned — i.e. only once the parked
-     * coroutine's ctx is guaranteed to hold a fully-captured,
-     * safe-to-resume snapshot. See scheduler.c: worker_resume_coro. */
-    TyIoBackend* pending_submit_be;
-    TyIoOp*      pending_submit_op;
+	TyIoOp* pending_op; /* see ty_io_park */
 } Worker;
-
-/* ══════════════════════════════════════════════════════════════════════════
- * Channel
- * ══════════════════════════════════════════════════════════════════════════ */
 
 typedef struct WaitNode {
 	TyCoro* coro;
@@ -157,85 +82,54 @@ struct TyChan {
 	int closed;
 	_Atomic(int) refs;  /* tasks, messages and sockets that use it */
 	_Atomic(int) holds; /* TyChanHolds: what unread elements own */
-	/* Global registry so scheduler shutdown can close all channels and wake
-	 * parked coroutines (avoid shutdown drain hang on chan recv/send).
-	 * all_next also links the channels that chan_release() is freeing. */
+	/* All channels, for ty_sched_shutdown() and the deadlock report.
+	 * all_next also links the channels that ty_chan_release() is freeing. */
 	struct TyChan* all_next;
 	struct TyChan** all_link; /* what points at this one */
 };
 
 typedef enum { CHAN_HOLDS_NOTHING, CHAN_HOLDS_BUFS, CHAN_HOLDS_ARENAS } TyChanHolds;
 
-/* ── scheduler lifecycle ─────────────────────────────────────────────────── */
+/* ── scheduler ───────────────────────────────────────────────────────────── */
 
-/* Call once from main() before any spawn.
- * Launches (nproc - 1) background worker threads. */
+/* Call once before any spawn: starts the worker threads. */
 void ty_sched_init(void);
 
-/* Drive the scheduler on worker 0 until all coroutines finish.
- * Does not initiate shutdown; intended for normal "run main to completion"
- * execution. Call ty_sched_shutdown() afterwards to stop workers. */
+/* Run tasks on this thread too, until all have finished. */
 void ty_sched_run(void);
 
-/* Call at end of main() to drain all coroutines and shut down workers. */
+/* Stop the worker threads. Only the C tests do this: a program just ends. */
 void ty_sched_shutdown(void);
 
-/* Return the Worker struct for the calling thread, or NULL if not a worker. */
-Worker* ty_sched_current_worker(void);
+/* ── tasks ───────────────────────────────────────────────────────────────── */
 
-/* ── coroutine API ───────────────────────────────────────────────────────── */
-
-/* Spawn a new coroutine running fn(task, arg). Returns immediately.
- * The new coroutine is pushed onto the current worker's deque. */
+/* Start fn(task, arg), where `task` is the memory of the new task. */
 TyCoro* ty_spawn(SlabArena* arena, void (*fn)(void* task, void* arg), void* arg);
 
+/* The same with a copy of `closure` as its argument. */
 TyCoro* ty_spawn_closure(SlabArena* arena,
 		void (*fn)(void*, void*),
 		void* closure, size_t closure_size, TyCopyFn copy);
 
-/* Yield the current coroutine voluntarily.
- * The scheduler may resume another runnable coroutine. */
+/* Let other tasks run. */
 void ty_yield(void);
 
-/* Check for pending preemption and yield if necessary.
- * Inserted by the compiler at loop backedges and function prologues. */
+/* The same if the current task has run for long. Compiled loops call this. */
 void ty_safepoint(void);
 
-/* Suspend current coroutine until `coro` has finished.
- * Behaves like cooperative await — the caller is re-queued when `coro` exits.
- * `coro` must still be alive: it is unmapped as soon as it exits. */
-void ty_await(SlabArena* arena, TyCoro* coro);
-
-void ty_coro_set_blocked(void);
-void ty_io_waits_add(int n); /* of tasks that wait for I/O */
-void ty_coro_set_running(void);
-
-/* Exit the current coroutine. Called automatically at function return. */
-void ty_coro_exit(void);
-
-void ty_io_park_coro_deferred(SlabArena* arena, struct TyIoBackend* be, TyIoOp* op);
-
-// Block current coroutine; swap back to scheduler.
-void ty_coro_block_and_yield(void);
-
-// Wake a parking or blocked coroutine. Callable from any thread.
-void sched_enqueue_wake(TyCoro* co);
-
-// Expose current coro pointer as void* (ABI boundary).
+/* NULL outside a task. */
 void* ty_current_coro_raw(void);
 
-/* Return the SlabArena owned by the currently running coroutine.
- * Used by emitted IR to get the task pointer without a parameter. */
-SlabArena* ty_current_arena(void);
+/* Submit `op` and block the current task until ty_io_wake_coro() is called for
+ * it, from any thread. Returns its `result`. For ty_io_run(). */
+int64_t ty_io_park(TyIoOp* op);
+void ty_io_wake_coro(void* coro, int64_t result);
 
-/* ── channel API ─────────────────────────────────────────────────────────── */
+/* ── channels ────────────────────────────────────────────────────────────── */
 
-/* Create a channel with capacity `cap` slots of `elem_size` bytes each.
- * cap == 0 → synchronous (rendezvous) channel.
- * It is freed after ty_chan_release() by the caller and everyone who retained
- * it since; without that it lives until the program ends. */
+/* A channel with room for `cap` elements; with 0 a sender waits for a receiver.
+ * It is freed by the last ty_chan_release(). */
 struct TyChan* ty_chan_new(size_t elem_size, size_t cap);
-void ty_chan_retain(struct TyChan* chan);
 void ty_chan_release(struct TyChan* chan);
 
 /* The same, released when `owner` is freed: how a task owns a channel. */
@@ -245,27 +139,18 @@ void ty_copy_chan(SlabArena* arena, void* slot);
 /* Ends one such use early. */
 void ty_chan_drop(SlabArena* arena, struct TyChan* chan);
 
-/* Send `elem` (pointer to elem_size bytes) into chan.
- * Blocks (cooperative) if the channel is full.
- * Returns 1 if the element was taken, 0 if the channel is closed. */
+/* Waits while the channel is full. Returns 1 if the element was taken, 0 if the
+ * channel is closed. */
 int ty_chan_send(SlabArena* arena, struct TyChan* chan, void* elem);
-
-/* The same for a sender that must cope with a closed channel: returns 1 if the
- * element was taken, 0 if the channel was closed, -1 if it closed while waiting. */
-int ty_chan_send_open(SlabArena* arena, struct TyChan* chan, void* elem);
 
 /* The same without waiting: returns 1 if the element was taken, 0 if the channel
  * is full, -1 if it is closed. */
 int ty_chan_try_send(SlabArena* arena, struct TyChan* chan, void* elem);
 
-/* Receive into `out` (pointer to elem_size bytes) from chan.
- * Returns 1 if received, 0 if currently empty, -1 if closed and drained.
- * Blocks (cooperative) if the channel is empty. */
+/* Waits while the channel is empty. Returns 1 if received, -1 if closed and drained. */
 int ty_chan_recv(SlabArena* arena, struct TyChan* chan, void* out);
 
-/* Try receive into `out`.
- * Returns 1 if received, 0 if currently empty, -1 if closed and drained.
- * Never waits. */
+/* The same without waiting: returns 0 if the channel is empty. */
 int ty_chan_try_recv(SlabArena* arena, struct TyChan* chan, void* out);
 
 /* The same, for elements that point into task memory. The channel must have

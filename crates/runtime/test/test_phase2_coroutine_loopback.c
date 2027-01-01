@@ -1,52 +1,4 @@
-/*
- * test_phase2_coroutine_loopback.c — Task 2.3
- *
- * "Write an integration test: two coroutines doing loopback read/write;
- * confirm neither blocks the OS thread." Genuinely unblocked now that
- * scheduler.h and ty_net.h are available — everything below is built
- * from symbols confirmed in those two headers, not guessed.
- *
- * One real constraint from ty_net.h: there is no Typhoon-level outbound
- * connect() anywhere in it — only Network__listen/Listener__accept exist
- * on the inbound side. So "two coroutines" here means: a server
- * coroutine using the real async Socket__read (this is the thing Task
- * 2.3 actually needs verified), and a client coroutine that's a genuine
- * second coroutine — spawned via ty_spawn, scheduled cooperatively
- * alongside the server — but has to fall back to a raw OS connect()/
- * send() for its own half, since the runtime doesn't expose anything
- * else to write a client with. That's a real gap in the runtime's API
- * surface, not a shortcut taken by this test.
- *
- * ==================== CONFIRMED AGAINST scheduler.c ======================
- * Everything below was flagged as an unverified assumption in the first
- * draft of this file. scheduler.c is now available and confirms all of
- * it — no remaining scheduling uncertainty in this test:
- *
- * 1. ty_spawn() from bare main() after ty_sched_init(): confirmed.
- *    ty_sched_init() sets `tl_worker = &workers[0]` at the very end of
- *    its own body — so main() has a valid thread-local worker context
- *    immediately, before ty_sched_run() is ever entered. sched_enqueue()
- *    checks current_worker() and pushes onto that worker's deque when
- *    non-NULL, which is exactly the path this takes.
- * 2. ty_spawn's arena parameter: turns out to be a non-issue, but not
- *    for the reason first guessed — it's not "the child's own arena
- *    vs. a shared one," it's flat-out ignored: `TyCoro* ty_spawn(SlabArena*
- *    arena, ...) { (void)arena; ... }`. coro_new() always allocates the
- *    child's own fresh arena internally regardless of what's passed in
- *    (`co->arena = slab_arena_new();`), and coro_trampoline calls
- *    `co->fn(co->arena, co->arg)` — so `task` inside each coroutine below
- *    really is that coroutine's own arena, matching the `(SlabArena*)task`
- *    cast pattern used everywhere else in this codebase. First draft of
- *    this file called `slab_arena_new()` to build something to pass as
- *    ty_spawn's first argument — that allocation was dead weight (silently
- *    discarded by ty_spawn, and never freed by this file either, a small
- *    leak). Now passes NULL directly instead.
- * 3. ty_sched_run() draining until both coroutines finish: confirmed —
- *    run_sched_loop's condition is `while (active_coros > 0)`, and
- *    ty_spawn increments active_coros immediately on spawn, before
- *    ty_sched_run() is even called.
- * ==========================================================================
- */
+/* A server task and a client task on loopback: neither blocks the thread. */
 
 #include "ty_net.h"
 #include "ty_mem.h"
@@ -223,7 +175,6 @@ static void test_two_coroutines_loopback(void) {
   ty_chan_close(ctx.ready_chan);
   ty_chan_close(ctx.done_chan);
   ty_sched_shutdown();
-  ty_net_shutdown();
   printf("[phase2] two-coroutine async loopback read/write — PASS\n");
 }
 

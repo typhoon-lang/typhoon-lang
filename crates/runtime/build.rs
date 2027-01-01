@@ -35,13 +35,6 @@ fn main() {
     let src_path = dst.join("lib").join(lib_name);
 
     let dest_path = pretty_path.join(lib_name);
-    // Use a match or if-let to handle the "Already Exists" case
-    if let Err(e) = fs::create_dir_all(&pretty_path) {
-        if e.kind() != std::io::ErrorKind::AlreadyExists {
-            panic!("Failed to create lib directory: {}", e);
-        }
-    }
-
     fs::copy(&src_path, &dest_path).expect("Failed to copy library to pretty path");
 
     // 4. Locate every test binary CMake installed under bin/.
@@ -53,7 +46,6 @@ fn main() {
         .map(|read_dir| read_dir.collect::<Vec<_>>())
         .unwrap_or_default();
 
-    let mut found_any = false;
     for entry in entries {
         let entry = entry.expect("Failed to read bin dir entry");
         let path = entry.path();
@@ -68,8 +60,7 @@ fn main() {
         }
 
         // Derive an ALL_CAPS env-var-safe key from the stem, e.g.
-        //   main_test              -> C_TEST_PATH_MAIN_TEST
-        //   test_task03_double_close -> C_TEST_PATH_TEST_TASK03_DOUBLE_CLOSE
+        //   test_net_stress -> C_TEST_PATH_TEST_NET_STRESS
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -78,12 +69,7 @@ fn main() {
 
         // 5. Emit each path so lib.rs can retrieve it with env!().
         println!("cargo:rustc-env={}={}", key, path.display());
-        found_any = true;
     }
-
-    // if !found_any {
-    //     panic!("BUILD_TESTS=ON but no test binaries found in {:?}", bin_dir);
-    // }
 
     // 6. Tell Cargo to look in the pretty path
     println!("cargo:rustc-link-search=native={}", pretty_path.display());

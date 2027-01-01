@@ -5,7 +5,6 @@
  * The test keeps one use of every channel it checks, so the count must come
  * back to 1 once every task and message that shared it is gone.
  */
-#include "io_driver.h"
 #include "scheduler.h"
 #include "ty_mem.h"
 #include "ty_net.h"
@@ -160,6 +159,5 @@ int main(void) {
     ty_spawn(NULL, root, NULL);
     ty_sched_run();
     ty_sched_shutdown();
-    ty_net_shutdown();
     return 0;
 }

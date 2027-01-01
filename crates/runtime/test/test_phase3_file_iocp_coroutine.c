@@ -171,14 +171,6 @@ int main(int argc, char** argv) {
         ok = 0;
     }
 
-    // NOTE: this test does not by itself prove the IOCP submit/park/resume path
-    // was taken rather than sync fallback — that would need either an ASAN/hook
-    // on ty_iocp_backend.c's submit function, or a scheduler-level assertion
-    // that ty_current_coro_raw() was non-NULL at the call site. Flagging this
-    // as the same class of gap noted for test_phase2_accept_write_close.c
-    // originally: correctness of the *result* is confirmed, but which code
-    // path produced it is not independently instrumented here.
-
     if (ok) printf("PASS: File read/write completed from coroutine context "
                     "with correct content\n");
 

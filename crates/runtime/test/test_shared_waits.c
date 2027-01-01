@@ -78,7 +78,7 @@ static void run(void* task, void* arg) { (void)task; (void)arg; add(&ran); }
 int main(void) {
     ty_sched_init();
     ty_net_init();
-    if (ty_sched_current_worker()->io_backend == NULL) { printf("skipped: no I/O backend\n"); return 0; }
+    if (ty_io_backend == NULL) { printf("skipped: no I/O backend\n"); return 0; }
 
     for (int round = 1; round <= 20; round++) {
         open_listener();
@@ -107,6 +107,5 @@ int main(void) {
     }
     printf("ok: tasks after ty_sched_run()\n");
     ty_sched_shutdown();
-    ty_net_shutdown();
     return 0;
 }

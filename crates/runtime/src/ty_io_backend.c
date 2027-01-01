@@ -1,55 +1,53 @@
+/* ty_io_backend.c — see ty_io_backend.h */
+
 #include "ty_io_backend.h"
-#include "io_driver.h"
 #include "scheduler.h"
-#include "atomic.h"
-#include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include "ty_io.h"
+#include <io.h>
+#else
 #include <errno.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
-/*
- * IO backend dispatcher: the mock (unit tests), else the platform backend
- * (IOCP/kqueue/io_uring), else plain system calls where the platform backend
- * could not start (containers often forbid io_uring).
- */
+TyIoBackend* ty_io_backend;
 
-/* ── Mock backend for testing ─────────────────────────────────────────────── */
+#ifdef _WIN32
+#define IO_NOT_READY (-(int64_t)WSAEWOULDBLOCK)
 
-#define MOCK_CAP 1024
-static TyIoOp mock_ops[MOCK_CAP];
-static int mock_head = 0;
-static int mock_count = 0;
-static int use_mock = 0;
-
-void ty_io_backend_use_mock(int use) {
-    use_mock = use;
-    if (!use) {
-        mock_head = 0;
-        mock_count = 0;
-        memset(mock_ops, 0, sizeof(mock_ops));
-    }
+/* A file is opened for overlapped use, so it has no position of its own. */
+static int64_t file_try(const TyIoOp* op) {
+    HANDLE h = (HANDLE)_get_osfhandle((int)op->fd);
+    if (h == INVALID_HANDLE_VALUE) return -(int64_t)ERROR_INVALID_HANDLE;
+    OVERLAPPED ol = {0};
+    ol.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+    ol.Offset = (DWORD)(op->file->pos & 0xFFFFFFFF);
+    ol.OffsetHigh = (DWORD)(op->file->pos >> 32);
+    DWORD done = 0;
+    BOOL ok = op->type == TY_IO_OP_READ ? ReadFile(h, op->buf, (DWORD)op->len, &done, &ol)
+                                        : WriteFile(h, op->buf, (DWORD)op->len, &done, &ol);
+    if (!ok && GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(h, &ol, &done, TRUE);
+    DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(ol.hEvent);
+    if (!ok) return err == ERROR_HANDLE_EOF ? 0 : -(int64_t)err;
+    op->file->pos += done;
+    return done;
 }
 
-int ty_io_mock_count(void) { return mock_count; }
-
-const TyIoOp* ty_io_mock_get(int idx) {
-    if (idx < 0 || idx >= mock_count) return NULL;
-    int i = (mock_head + idx) % MOCK_CAP;
-    return &mock_ops[i];
+static int64_t io_try(const TyIoOp* op) {
+    if (op->file) return file_try(op);
+    SOCKET s = (SOCKET)op->fd;
+    int64_t n;
+    if (op->type == TY_IO_OP_READ) n = recv(s, (char*)op->buf, (int)op->len, 0);
+    else if (op->type == TY_IO_OP_ACCEPT) n = (int64_t)accept(s, NULL, NULL);
+    else n = send(s, (const char*)op->buf, (int)op->len, 0);
+    return n < 0 ? -(int64_t)WSAGetLastError() : n;
 }
+#else
+#define IO_NOT_READY (-(int64_t)EAGAIN)
 
-void ty_io_mock_complete(int idx, int64_t result) {
-    if (idx < 0 || idx >= mock_count) return;
-    int i = (mock_head + idx) % MOCK_CAP;
-    void* coro = mock_ops[i].coro;
-    ty_io_wake_coro(coro, result);
-}
-
-/* ── plain system calls ──────────────────────────────────────────────────── */
-
-#ifndef _WIN32
 /* noinline: a coroutine may resume on another thread after ty_yield(), and the
  * compiler may otherwise keep using the address of the old thread's errno. */
 __attribute__((noinline))
@@ -58,84 +56,38 @@ static int64_t io_try(const TyIoOp* op) {
     do {
         if (op->type == TY_IO_OP_READ) n = read((int)op->fd, op->buf, op->len);
         else if (op->type == TY_IO_OP_ACCEPT) n = accept((int)op->fd, NULL, NULL);
-        else if (op->is_socket) n = send((int)op->fd, op->buf, op->len, TY_MSG_NOSIGNAL);
+        else if (!op->file) n = send((int)op->fd, op->buf, op->len, TY_MSG_NOSIGNAL);
         else n = write((int)op->fd, op->buf, op->len);
     } while (n < 0 && errno == EINTR);
     return n < 0 ? -(int64_t)errno : n;
 }
 #endif
 
-/* shortcut: polls while the socket is not ready, so an idle server uses CPU.
- * Add an epoll backend if running without io_uring matters. */
-static int64_t io_without_backend(const TyIoOp* op) {
-#ifdef _WIN32
-    (void)op;
-    return -(int64_t)ERROR_NOT_SUPPORTED;
-#else
+int64_t ty_io_run(TyIoOp* op) {
     int64_t n;
-    while ((n = io_try(op)) == -EAGAIN) ty_yield();
-    return n;
+    if (!ty_current_coro_raw()) {
+        ty_stderr_write("typhoon: I/O outside a task\n");
+        TY_TRAP();
+    }
+    if (!ty_io_backend) { /* no io_uring: an old kernel, or a container that blocks it */
+        /* shortcut: polls while the socket is not ready, so an idle server uses CPU.
+         * Add an epoll backend if that matters. */
+        while ((n = io_try(op)) == IO_NOT_READY) ty_yield();
+        return n;
+    }
+#ifdef __APPLE__
+    /* Always ready, but kqueue never says so at the end of the file. */
+    struct stat st;
+    if (op->file && fstat((int)op->fd, &st) == 0 && S_ISREG(st.st_mode)) return io_try(op);
 #endif
-}
-
-/* ── submit ───────────────────────────────────────────────────────────────── */
-
-void ty_io_submit(const TyIoOp* op) {
-    if (use_mock) {
-        if (mock_count >= MOCK_CAP) {
-            ty_coro_set_io_result(op->coro, -1);
-            return;
-        }
-        mock_ops[(mock_head + mock_count) % MOCK_CAP] = *op;
-        mock_count++;
-        return;
-    }
-
-    Worker* w = ty_sched_current_worker();
-    TyIoBackend* be = w ? w->io_backend : NULL;
-    if (!be) {
-        ty_coro_set_io_result(op->coro, io_without_backend(op));
-        return;
-    }
-
 #ifndef _WIN32
     /* Take a connection that is already waiting without parking, so that a burst
      * of them does not overflow the listen queue. Listeners are non-blocking. */
-    if (op->type == TY_IO_OP_ACCEPT) {
-        int64_t n = io_try(op);
-        if (n != -EAGAIN) {
-            ty_coro_set_io_result(op->coro, n);
-            return;
-        }
-    }
+    if (op->type == TY_IO_OP_ACCEPT && (n = io_try(op)) != IO_NOT_READY) return n;
 #endif
-
-    ty_io_waits_add(1);
-    ty_coro_set_blocked();
-    if (!be->readiness_based) {
-        /* io_uring, IOCP: the operation may complete, and this coroutine resume
-         * on another worker, at any moment after the submit. So the scheduler
-         * submits, once our context is saved (worker_resume_coro). */
-        ty_io_park_coro_deferred((SlabArena*)ty_current_arena(), be, (TyIoOp*)op);
-        ty_io_waits_add(-1);
-        return;
-    }
-    int rc = be->submit(be, op);
-    if (rc < 0) {
-        ty_io_waits_add(-1);
-        ty_coro_set_running(); /* nothing will wake us: we never parked */
-        ty_coro_set_io_result(op->coro, rc);
-        return;
-    }
-    ty_coro_block_and_yield();
-    ty_io_waits_add(-1); /* not the one who wakes us: see all_tasks_wait() */
+    return ty_io_park(op);
 }
 
-/* ── poll ─────────────────────────────────────────────────────────────────── */
-
 int ty_io_poll(void) {
-    if (use_mock) return 0;
-    Worker* w = ty_sched_current_worker();
-    TyIoBackend* be = w ? w->io_backend : NULL;
-    return be ? be->poll(be, ty_io_wake_coro, 0) : 0;
+    return ty_io_backend ? ty_io_backend->poll(ty_io_backend, ty_io_wake_coro, 0) : 0;
 }

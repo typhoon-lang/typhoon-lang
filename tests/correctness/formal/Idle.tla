@@ -2,7 +2,7 @@
 (* How workers without work sleep, and how new work wakes them: idle_wait(),   *)
 (* idle_leave(), idle_notify(), idle_wake_one() and idle_wake_all() in         *)
 (* crates/runtime/src/scheduler.c, and the loops around them: run_sched_loop() *)
-(* and shutdown_sched_loop() for Main, worker_sched_loop() for the others.     *)
+(* for Main, worker_sched_loop() for the others.                               *)
 (* Also how the last worker to become idle finds out that the remaining tasks  *)
 (* wait for each other: all_tasks_wait().                                      *)
 (*                                                                             *)

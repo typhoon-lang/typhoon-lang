@@ -79,11 +79,6 @@ mod c_tests {
         };
     }
 
-    c_test!(
-        test_task03_double_close,
-        "C_TEST_PATH_TEST_TASK03_DOUBLE_CLOSE"
-    );
-
     c_test!(test_sched_races, "C_TEST_PATH_TEST_SCHED_RACES");
     c_test!(test_shared_waits, "C_TEST_PATH_TEST_SHARED_WAITS");
 
@@ -92,18 +87,11 @@ mod c_tests {
         test_memory_lifetime,
         "C_TEST_PATH_TEST_MEMORY_LIFETIME"
     );
+    c_test!(test_net_basics, "C_TEST_PATH_TEST_NET_BASICS");
     c_test!(test_net_stress, "C_TEST_PATH_TEST_NET_STRESS");
     c_test!(test_stack_overflow, "C_TEST_PATH_TEST_STACK_OVERFLOW");
 
     // Phase 2 — socket architecture rewrite
-    c_test!(
-        test_phase2_listener_close,
-        "C_TEST_PATH_TEST_PHASE2_LISTENER_CLOSE"
-    );
-    c_test!(
-        test_phase2_accept_write_close,
-        "C_TEST_PATH_TEST_PHASE2_ACCEPT_WRITE_CLOSE"
-    );
     c_test!(
         test_phase2_coroutine_loopback,
         "C_TEST_PATH_TEST_PHASE2_COROUTINE_LOOPBACK"
@@ -133,21 +121,10 @@ mod c_tests {
     );
 
     // Phase 4 — platform IO driver integration
-    c_test!(test_phase4_fdset, "C_TEST_PATH_TEST_PHASE4_FDSET");
-    c_test!(test_phase4_mock_io, "C_TEST_PATH_TEST_PHASE4_MOCK_IO");
-    c_test!(test_phase4_net_fdset, "C_TEST_PATH_TEST_PHASE4_NET_FDSET");
-    c_test!(
-        test_phase4_fdset_live_worker,
-        "C_TEST_PATH_TEST_PHASE4_FDSET_LIVE_WORKER"
-    );
     #[cfg(windows)]
     c_test!(
         test_phase3_file_iocp_coroutine,
         "C_TEST_PATH_TEST_PHASE3_FILE_IOCP_COROUTINE"
-    );
-    c_test!(
-        test_phase4_fdset_100_sockets_asan,
-        "C_TEST_PATH_TEST_PHASE4_FDSET_100_SOCKETS_ASAN"
     );
     #[cfg(target_os = "linux")]
     c_test!(

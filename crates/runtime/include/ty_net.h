@@ -1,137 +1,86 @@
-/* ty_net.h — Typhoon networking (capability-gated, runtime-provided)
- *
- * This is intentionally small: it exposes an opaque Network capability token
- * plus Listener/Socket handles and a couple of core operations.
- */
+/* ty_net.h — TCP sockets, as crates/stdlib/src/std/net.ty declares them */
 
 #pragma once
 #include <stdint.h>
 #include "atomic.h"
+#include "platform.h"
 #include "ty_mem.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#if defined(_WIN32)
-# define WIN32_LEAN_AND_MEAN
-# include <winsock2.h>
-typedef SOCKET ty_sock_t;
-#else
-# include <sys/socket.h>
-typedef int ty_sock_t;
-#endif
-
 typedef struct TyNetwork { uint32_t _tag; } TyNetwork;
-struct TyFdSet;
 
-typedef struct TyListener { TyHandle handle; ty_sock_t sock; int closed; struct TyFdSet* fds; } TyListener;
+typedef struct TyListener {
+    TyHandle handle;
+    ty_fd_t sock;
+    int closed;
+    _Atomic(int) uses; /* 1, and 1 for each task in accept(): the last one frees it */
+} TyListener;
 typedef struct TySocket {
     TyHandle handle;
-    ty_sock_t sock;
+    ty_fd_t sock;
     int closed;
-    /* Number of live halves sharing this socket's fd. 1 for a plain,
-     * never-split Socket (Socket__close always fully closes — same as
-     * before). set to 2 by split(); the fd is only actually closed once
-     * both ReadSocket__close and WriteSocket__close have run. */
-    _Atomic(int) half_count;
-    struct TyFdSet* fds;   /* the set that tracks this fd, or NULL */
+    _Atomic(int) half_count; /* halves of a split() that are still open */
 } TySocket;
 typedef struct TyReadSocket  { TyHandle handle; TySocket* sock; int closed; } TyReadSocket;
 typedef struct TyWriteSocket { TyHandle handle; TySocket* sock; int closed; } TyWriteSocket;
 
-// Field layout mirrors what the compiler derives from `enum Result<T, E> { Ok(T), Err(E) }`
-// in result.ty: tag is field 0, then one payload slot per variant in
-// declaration order (Ok's payload first, Err's payload second).
-// tag = 0 means Ok (declared first), tag = 1 means Err (declared second).
-// This must stay in lockstep with result.ty's variant order — if that
-// order ever changes, these tag values must change too.
-//
-// ABI: every Result<T, E> struct below is >8 bytes, which on Windows x64
-// means it can never be returned in registers (Windows has no SysV-style
-// register-pair packing for aggregates — anything over 8 bytes always
-// crosses via a hidden out-pointer). To stay correct on every target this
-// project builds for, all functions returning one of these structs take an
-// explicit trailing out-pointer and return void, rather than returning the
-// struct by value. codegen.rs's `needs_out_result_abi` computes each
-// struct's size from the Typhoon-level Result<T, E> signature and applies
-// this same convention automatically on the caller side — the two must
-// stay in agreement.
-//
-// `err` below is int32_t, matching the small error codes actually stored
-// in it (-1/-2/-3 sentinels, errno, WSA codes, getaddrinfo codes) and
-// matching what the LLVM-side struct layout treats that field as (an i32,
-// not a pointer). It was previously declared `void*`, which happened to
-// still produce a correctly-sized struct (padding absorbed the extra
-// width) but relied on undefined-behavior-adjacent implicit int-to-pointer
-// conversions at every assignment site — harmless on MSVC/clang-Windows in
-// practice, but a hard compile error on Linux/macOS clang.
-
-/* Result<Listener, Int32> */
+/* How the compiler lays out `enum Result<T, E> { Ok(T), Err(E) }` in result.ty: the
+ * tag, then one slot per variant.
+ *
+ * Returned through a last parameter, never by value: on Windows x64 a struct over 8
+ * bytes crosses by a hidden pointer. The compiler does the same, see
+ * `needs_out_result_abi`. */
 typedef struct TyResult_Listener_i32 {
 	int32_t tag; /* 0 = Ok, 1 = Err */
-	TyListener* value; /* valid when tag=0 */
-	int32_t err; /* valid when tag=1 — small error code, never a pointer */
+	TyListener* value;
+	int32_t err;
 } TyResult_Listener_i32;
 
-/* Result<Socket, Int32> */
 typedef struct TyResult_Socket_i32 {
-	int32_t tag; /* 0 = Ok, 1 = Err */
-	TySocket* value; /* valid when tag=0 */
-	int32_t err; /* valid when tag=1 — small error code, never a pointer */
+	int32_t tag;
+	TySocket* value;
+	int32_t err;
 } TyResult_Socket_i32;
 
-/* Result<Buf, Int32> */
 typedef struct TyResult_Buf_i32 {
-	int32_t tag; /* 0 = Ok, 1 = Err */
-	struct Buf* value; /* valid when tag=0 */
-	int32_t err; /* valid when tag=1 — 0 when the other side closed */
+	int32_t tag;
+	struct Buf* value;
+	int32_t err; /* 0 when the other side closed */
 } TyResult_Buf_i32;
 
-void ty_net_init(void);
-void ty_net_shutdown(void);
-TyNetwork* ty_net_global(void);
+typedef struct TyResult_i32_i32 {
+	int32_t tag;
+	int32_t value;
+	int32_t err;
+} TyResult_i32_i32;
 
 typedef struct {
     TyReadSocket*  read;
     TyWriteSocket* write;
 } TySplitResult;
 
-/* LLVM-emitted method symbols */
+void ty_net_init(void);
+TyNetwork* ty_net_global(void);
+
 void __ty_rt__Network__listen(void* task, TyNetwork* self, TyStr* addr, TyResult_Listener_i32* out);
 void __ty_rt__Network__dial(void* task, TyNetwork* self, TyStr* addr, TyResult_Socket_i32* out);
 void __ty_rt__Listener__accept(void* task, TyListener* self, TyResult_Socket_i32* out);
 void __ty_rt__Listener__close(void* task, TyListener* self);
 void __ty_rt__Socket__close(void* task, TySocket* self);
 void __ty_rt__Socket__split(void* task, TySocket* self, TySplitResult* out);
-
-/* Phase 4: canonical async read/write via TyIoOp.
- * Read returns (Socket, Buf, Result<Int32, IoError>).
- * Write returns (Socket, Buf, Result<Int32, IoError>). */
-typedef struct TyResult_i32_i32 {
-	int32_t tag; /* 0 = Ok, 1 = Err */
-	int32_t value; /* valid when tag=0 */
-	int32_t err; /* valid when tag=1 — small error code, never a pointer */
-} TyResult_i32_i32;
-void __ty_rt__Socket__read(void* task, TySocket* self, char* buf, int32_t cap, TyResult_i32_i32* out);
-void __ty_rt__Socket__write(void* task, TySocket* self, char* buf, int32_t len, TyResult_i32_i32* out);
 void __ty_rt__ReadSocket__close(void* task, TyReadSocket* self);
 void __ty_rt__WriteSocket__close(void* task, TyWriteSocket* self);
-/* What Typhoon programs call: one `Buf` or `Str` instead of a pointer and a length. */
+
 void __ty_rt__Socket__read_buf(void* task, TySocket* self, int64_t max, TyResult_Buf_i32* out);
 void __ty_rt__ReadSocket__read_buf(void* task, TyReadSocket* self, int64_t max, TyResult_Buf_i32* out);
 void __ty_rt__Socket__write_str(void* task, TySocket* self, TyStr* s, TyResult_i32_i32* out);
 void __ty_rt__WriteSocket__write_str(void* task, TyWriteSocket* self, TyStr* s, TyResult_i32_i32* out);
-
-/* Blocking / non-blocking byte receive over a channel populated by
- * Socket__consume's background reader coroutine. Same TyResult_i32_i32
- * shape and out-pointer convention as read/write above — these were
- * previously missing from this header entirely (declared only implicitly
- * via their .c definitions), which is a real gap: the .ty-level extern
- * block for these must declare them with a matching out-pointer signature,
- * or codegen's auto out_result detection and this header will disagree. */
-void __ty_rt__Socket__recv(void* task, TySocket* self, struct TyChan* chan, TyResult_i32_i32* out);
-void __ty_rt__Socket__try_recv(void* task, TySocket* self, struct TyChan* chan, TyResult_i32_i32* out);
+/* What those call. */
+void __ty_rt__Socket__read(void* task, TySocket* self, char* buf, int32_t cap, TyResult_i32_i32* out);
+void __ty_rt__Socket__write(void* task, TySocket* self, char* buf, int32_t len, TyResult_i32_i32* out);
 
 #ifdef __cplusplus
 }

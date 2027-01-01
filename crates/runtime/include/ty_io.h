@@ -1,13 +1,4 @@
-/*
- * ty_io.h — Public interface for the Typhoon I/O subsystem.
- *
- * Thin syscall wrappers only. All formatting/buffering is done in the
- * Typhoon stdlib (std::io). C side provides:
- *   - Per-instance Stdout/Stdin handle constructors
- *   - Raw sys_write / sys_read (thin wrappers around OS syscalls)
- *
- * No malloc — heap via SlabArena.
- */
+/* ty_io.h — files and the console, as crates/stdlib/src/std/io/ declares them */
 
 #ifndef TY_IO_H
 #define TY_IO_H
@@ -20,34 +11,33 @@
 extern "C" {
 #endif
 
-/* ── Opaque types (defined in ty_mem.h / ty_io.c) ──────────────────────── */
-
-typedef struct SlabArena SlabArena;
-typedef struct Buf       Buf;
-typedef struct TyFile    TyFile;
-
-/* ── Per-instance I/O handles ────────────────────────────────────────────── */
-
+/* Neither holds anything: a task prints from its own buffer, and what was read
+ * ahead belongs to the program. */
 typedef struct TyStdout TyStdout;
 typedef struct TyStdin  TyStdin;
 
 TyStdout* ty_stdout_new(SlabArena* arena);
-void      ty_stdout_flush(SlabArena* arena, TyStdout* h);
 Buf*      ty_stdout_getbuf(SlabArena* arena, TyStdout* h);
+void      ty_stdout_flush(SlabArena* arena, TyStdout* h);
 TyStdin*  ty_stdin_new(SlabArena* arena);
+/* Without its '\n'. shortcut: "" at the end too, give an Option to tell it from an empty line. */
+TyStr*    ty_stdin_read_line(SlabArena* arena, TyStdin* h);
 
-/* ── Well-known file descriptors ────────────────────────────────────────── */
+void ty_out_write(Buf* b); /* prints and empties it */
+void ty_program_end(int32_t code);
 
-#define TY_STDIN_FD   0
-#define TY_STDOUT_FD  1
-#define TY_STDERR_FD  2
-
-/* ── Raw syscalls ────────────────────────────────────────────────────────── */
-
+/* Return the bytes transferred, or -1. */
 int64_t ty_sys_write(int fd, const char* buf, size_t len);
 int64_t ty_sys_read (int fd, char* buf, size_t len);
 
-/* ── File System ─────────────────────────────────────────────────────────── */
+typedef struct TyFile {
+    TyHandle handle;
+    int fd;
+    int closed;
+#ifdef _WIN32
+    int64_t pos; /* a file opened for overlapped use has no position of its own */
+#endif
+} TyFile;
 
 typedef enum {
     TY_MODE_READ = 0,
@@ -57,6 +47,7 @@ typedef enum {
     TY_MODE_CREATE = 4,
 } TyMode;
 
+/* See ty_net.h for the layout. */
 typedef struct { int32_t tag; TyFile* ok; int32_t err; } TyResult_File_i32;
 typedef struct { int32_t tag; int32_t ok; int32_t err; } TyResult_i32;
 typedef struct { int32_t tag; int64_t value; int32_t err; } TyResult_i64_i32;
@@ -65,6 +56,7 @@ void __ty_rt__fs__open(void* task, TyStr* path, TyMode mode, TyResult_File_i32* 
 void __ty_rt__File__close(void* task, TyFile* self);
 void __ty_rt__File__read(void* task, TyFile* self, char* buf, int32_t cap, TyResult_i32* out);
 void __ty_rt__File__write(void* task, TyFile* self, TyStr* content, TyResult_i32* out);
+void __ty_rt__File__seek(void* task, TyFile* self, int64_t offset, int32_t whence, TyResult_i64_i32* out);
 
 #ifdef __cplusplus
 }

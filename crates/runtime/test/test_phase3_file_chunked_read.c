@@ -41,6 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "scheduler.h"
 #include "ty_io.h"
 
 extern SlabArena* slab_arena_new(void);
@@ -83,7 +84,8 @@ static TyStr make_str_n(const char* s, int32_t len) {
 #define CHUNK_SIZE 4096
 #define TOTAL_SIZE (CHUNK_SIZE * 3 + 777) /* deliberately not a multiple of 4KB */
 
-int main(void) {
+static void run(void* task, void* arg) {
+    (void)task; (void)arg;
     SlabArena* arena = slab_arena_new();
     assert(arena && "slab_arena_new() failed");
 
@@ -163,5 +165,12 @@ int main(void) {
     remove(path_str);
     slab_arena_free(arena);
     printf("all phase 3.2 chunked-read tests passed\n");
+}
+
+int main(void) {
+    ty_sched_init();
+    ty_spawn(NULL, run, NULL);
+    ty_sched_run();
+    ty_sched_shutdown();
     return 0;
 }

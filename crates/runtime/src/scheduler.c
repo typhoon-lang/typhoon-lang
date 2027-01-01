@@ -894,7 +894,7 @@ static int all_tasks_wait(void) {
 
 static void report_deadlock(void) {
     static _Atomic(int) reported;
-    if (atomic_exchange_explicit(&reported, 1, memory_order_seq_cst)) return;
+    if (atomic_fetch_add_explicit(&reported, 1, memory_order_seq_cst)) return;
     int receive = 0, send = 0;
     ty_mutex_lock(&all_chans_lock);
     for (struct TyChan* ch = all_chans_head; ch; ch = ch->all_next) {

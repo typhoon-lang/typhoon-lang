@@ -3,7 +3,8 @@
  * A handle belongs to one completion port for its whole life, hence one port for
  * all workers. Adding it to that port again does nothing, so submit always does.
  *
- * ACCEPT uses AcceptEx: a port does not say when a plain accept() would succeed. */
+ * ACCEPT uses AcceptEx and CONNECT uses ConnectEx: a port does not say when a plain
+ * accept() would succeed. */
 
 #ifdef _WIN32
 
@@ -19,11 +20,13 @@
 #include "ty_io.h" /* TyFile */
 
 #define MAX_DRAIN 64
+#define ADDRESS_ROOM (sizeof(SOCKADDR_STORAGE) + 16) /* as AcceptEx wants it */
 
 typedef struct {
     TyIoBackend base;
     HANDLE iocp;
-    LPFN_ACCEPTEX acceptex; /* loaded by the first accept */
+    LPFN_ACCEPTEX accept_ex; /* found by the first who needs it */
+    LPFN_CONNECTEX connect_ex;
 } IocpBackend;
 
 typedef struct {
@@ -31,55 +34,67 @@ typedef struct {
     int type;
     void* coro;
     struct TyFile* file;
-    SOCKET listen_sock, accept_sock;
-    char accept_buf[256]; /* the two addresses */
+    SOCKET sock, accept_sock;
+    char accept_buf[2 * ADDRESS_ROOM];
 } IocpReq;
 
-static int load_acceptex(IocpBackend* b) {
-    if (b->acceptex) return 0;
-    GUID guid = WSAID_ACCEPTEX;
-    LPFN_ACCEPTEX fn = NULL;
+/* These two functions are not in a library: the system says where they are. */
+static void* extension(SOCKET s, GUID guid) {
+    void* fn = NULL;
     DWORD bytes = 0;
-    SOCKET tmp = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP); /* any socket will do */
-    int rc = WSAIoctl(tmp, SIO_GET_EXTENSION_FUNCTION_POINTER,
+    int rc = WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER,
                       &guid, sizeof(guid), &fn, sizeof(fn), &bytes, NULL, NULL);
-    closesocket(tmp);
-    if (rc == SOCKET_ERROR) return -1;
-    b->acceptex = fn;
-    return 0;
+    return rc == 0 ? fn : NULL;
 }
 
-static int post_acceptex(IocpBackend* b, TyIoOp* op, IocpReq* req) {
-    if (load_acceptex(b) < 0) return -1;
-    SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
-    if (s == INVALID_SOCKET) /* the listener might be IPv6 */
-        s = WSASocketW(AF_INET6, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
-    if (s == INVALID_SOCKET) return -1;
-    if (!CreateIoCompletionPort((HANDLE)s, b->iocp, 0, 0)) {
-        closesocket(s);
-        return -1;
-    }
-    CreateIoCompletionPort((HANDLE)op->fd, b->iocp, 0, 0);
+static int pending_or_error(BOOL ok) {
+    int err = ok ? 0 : WSAGetLastError();
+    return err == ERROR_IO_PENDING ? 0 : -err;
+}
+
+static int post_accept(IocpBackend* b, TyIoOp* op, IocpReq* req) {
+    SOCKET listener = (SOCKET)op->fd;
+    if (!b->accept_ex) b->accept_ex = (LPFN_ACCEPTEX)extension(listener, (GUID)WSAID_ACCEPTEX);
+    if (!b->accept_ex) return -WSAGetLastError();
+    /* The new socket must be of the same family as the listener. */
+    SOCKADDR_STORAGE at;
+    int len = sizeof(at);
+    if (getsockname(listener, (struct sockaddr*)&at, &len) != 0) return -WSAGetLastError();
+    SOCKET s = WSASocketW(at.ss_family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+    if (s == INVALID_SOCKET) return -WSAGetLastError();
+    CreateIoCompletionPort((HANDLE)s, b->iocp, 0, 0);
+    CreateIoCompletionPort((HANDLE)listener, b->iocp, 0, 0);
 
     /* Before posting: another worker can complete and free `req` before AcceptEx
      * even returns here. */
-    req->listen_sock = (SOCKET)op->fd;
+    req->sock = listener;
     req->accept_sock = s;
     DWORD received = 0;
-    if (!b->acceptex((SOCKET)op->fd, s, req->accept_buf, 0,
-            sizeof(SOCKADDR_IN) + 16, sizeof(SOCKADDR_IN) + 16, &received, &req->ol)
-        && WSAGetLastError() != ERROR_IO_PENDING) {
-        closesocket(s);
-        return -1;
-    }
-    return 0;
+    int rc = pending_or_error(b->accept_ex(listener, s, req->accept_buf, 0,
+                                        ADDRESS_ROOM, ADDRESS_ROOM, &received, &req->ol));
+    if (rc < 0) closesocket(s);
+    return rc;
+}
+
+static int post_connect(IocpBackend* b, TyIoOp* op, IocpReq* req) {
+    SOCKET s = (SOCKET)op->fd;
+    if (!b->connect_ex) b->connect_ex = (LPFN_CONNECTEX)extension(s, (GUID)WSAID_CONNECTEX);
+    if (!b->connect_ex) return -WSAGetLastError();
+    /* ConnectEx wants a bound socket: any address, any port. */
+    SOCKADDR_STORAGE any;
+    memset(&any, 0, sizeof(any));
+    any.ss_family = ((const struct sockaddr*)op->buf)->sa_family;
+    if (bind(s, (struct sockaddr*)&any, (int)op->len) != 0) return -WSAGetLastError();
+    CreateIoCompletionPort((HANDLE)s, b->iocp, 0, 0);
+    req->sock = s;
+    return pending_or_error(b->connect_ex(s, (const struct sockaddr*)op->buf, (int)op->len, NULL, 0, NULL, &req->ol));
 }
 
 static int post_transfer(IocpBackend* b, TyIoOp* op, IocpReq* req) {
     int reads = op->type == TY_IO_OP_READ;
     DWORD err = 0;
     if (!op->file) {
-        SOCKET s = (SOCKET)op->fd;
+        SOCKET s = req->sock = (SOCKET)op->fd;
         CreateIoCompletionPort((HANDLE)s, b->iocp, 0, 0);
         WSABUF wb = { (ULONG)op->len, (CHAR*)op->buf };
         DWORD flags = 0;
@@ -111,7 +126,8 @@ static int iocp_submit(TyIoBackend* base, TyIoOp* op) {
     if (!req) return -1;
     req->type = op->type;
     req->coro = op->coro;
-    int rc = op->type == TY_IO_OP_ACCEPT ? post_acceptex(b, op, req) : post_transfer(b, op, req);
+    int rc = op->type == TY_IO_OP_ACCEPT ? post_accept(b, op, req)
+           : op->type == TY_IO_OP_CONNECT ? post_connect(b, op, req) : post_transfer(b, op, req);
     if (rc < 0) free(req);
     return rc;
 }
@@ -136,16 +152,22 @@ static int iocp_poll(TyIoBackend* base, TySchedWakeFn wake, int block) {
         int64_t result = entries[i].dwNumberOfBytesTransferred;
         int at_end = req->file && (DWORD)req->ol.Internal == 0xC0000011; /* STATUS_END_OF_FILE */
         int failed = result == 0 && req->ol.Internal != 0 && !at_end;
-        if (failed) result = -(int64_t)(req->ol.Internal & 0xFFFF); /* an NTSTATUS */
+        if (failed && !req->file) { /* `Internal` is an NTSTATUS, which nobody knows */
+            DWORD n_bytes, flags;
+            WSAGetOverlappedResult(req->sock, &req->ol, &n_bytes, FALSE, &flags);
+            result = -(int64_t)WSAGetLastError();
+        } else if (failed) result = -(int64_t)(req->ol.Internal & 0xFFFF);
         if (req->type == TY_IO_OP_ACCEPT) {
             if (failed) {
                 closesocket(req->accept_sock);
             } else {
                 /* Without this getpeername() and shutdown() do not work on it. */
                 setsockopt(req->accept_sock, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
-                           (char*)&req->listen_sock, sizeof(req->listen_sock));
+                           (char*)&req->sock, sizeof(req->sock));
                 result = (int64_t)req->accept_sock;
             }
+        } else if (req->type == TY_IO_OP_CONNECT) {
+            if (!failed) setsockopt(req->sock, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0); /* the same */
         } else if (req->file && !failed) {
             req->file->pos += result;
         }

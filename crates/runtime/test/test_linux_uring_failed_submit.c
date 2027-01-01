@@ -52,8 +52,9 @@ static TyIoOp read_op(int fd, char* buf) {
 }
 
 int main(void) {
+    if (syscall(SYS_io_uring_setup, 0, NULL) < 0 && (errno == ENOSYS || errno == EPERM)) { printf("io_uring failed submit SKIP (no io_uring)\n"); return 0; }
     TyIoBackend* b = ty_io_backend_new();
-    if (!b) { printf("io_uring failed submit SKIP (no io_uring)\n"); return 0; }
+    CHECK(b);
 
     int refused[2], ok[2];
     CHECK(pipe(refused) == 0 && pipe(ok) == 0);

@@ -78,7 +78,6 @@ static void run(void* task, void* arg) { (void)task; (void)arg; add(&ran); }
 int main(void) {
     ty_sched_init();
     ty_net_init();
-    if (ty_io_backend == NULL) { printf("skipped: no I/O backend\n"); return 0; }
 
     for (int round = 1; round <= 20; round++) {
         open_listener();

@@ -87,6 +87,7 @@ mod c_tests {
         test_memory_lifetime,
         "C_TEST_PATH_TEST_MEMORY_LIFETIME"
     );
+    c_test!(test_dial_waits, "C_TEST_PATH_TEST_DIAL_WAITS");
     c_test!(test_net_basics, "C_TEST_PATH_TEST_NET_BASICS");
     c_test!(test_net_stress, "C_TEST_PATH_TEST_NET_STRESS");
     c_test!(test_stack_overflow, "C_TEST_PATH_TEST_STACK_OVERFLOW");
@@ -131,6 +132,8 @@ mod c_tests {
         test_linux_killed_listener,
         "C_TEST_PATH_TEST_LINUX_KILLED_LISTENER"
     );
+    #[cfg(target_os = "linux")]
+    c_test!(test_linux_no_uring, "C_TEST_PATH_TEST_LINUX_NO_URING");
     #[cfg(target_os = "linux")]
     c_test!(
         test_linux_uring_failed_submit,

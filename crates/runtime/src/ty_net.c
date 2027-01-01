@@ -30,7 +30,9 @@ static ty_fd_t net_socket(const struct addrinfo* a) {
 # include <netdb.h>
 # include <netinet/in.h>
 # include <fcntl.h>
-static int32_t net_error(void) { return (int32_t)errno; }
+/* noinline: a task may be on another thread after waiting, and the compiler may
+ * otherwise keep using the address of the old thread's errno. */
+__attribute__((noinline)) static int32_t net_error(void) { return (int32_t)errno; }
 static ty_fd_t net_socket(const struct addrinfo* a) {
     return socket(a->ai_family, a->ai_socktype, a->ai_protocol);
 }
@@ -81,22 +83,26 @@ static void sock_prepare(ty_fd_t s) {
 #endif
 }
 
-static int try_connect(ty_fd_t s, const struct addrinfo* a) {
-    return connect(s, a->ai_addr, (socklen_t)a->ai_addrlen) == 0;
+/* Both return 0 or the error. */
+static int32_t try_connect(ty_fd_t s, const struct addrinfo* a) {
+    sock_prepare(s);
+    TyIoOp op = { .type = TY_IO_OP_CONNECT, .fd = s, .buf = a->ai_addr, .len = (size_t)a->ai_addrlen };
+    return (int32_t)-ty_io_run(&op);
 }
 
-static int try_listen(ty_fd_t s, const struct addrinfo* a) {
+static int32_t try_listen(ty_fd_t s, const struct addrinfo* a) {
     int yes = 1;
     (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, (socklen_t)sizeof(yes));
     if (a->ai_family == AF_INET6) { /* take IPv4 connections too */
         int v6only = 0;
         (void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&v6only, (socklen_t)sizeof(v6only));
     }
-    return bind(s, a->ai_addr, (socklen_t)a->ai_addrlen) == 0 && listen(s, 128) == 0;
+    return bind(s, a->ai_addr, (socklen_t)a->ai_addrlen) == 0 && listen(s, 128) == 0 ? 0 : net_error();
 }
 
-/* A socket for which `start` succeeded, or TY_FD_INVALID and *err. */
-static ty_fd_t net_open(const TyStr* addr, int passive, int (*start)(ty_fd_t, const struct addrinfo*),
+/* A socket for which `start` succeeded, or TY_FD_INVALID and *err.
+ * shortcut: looking up a name blocks the worker, use a thread for it if that matters. */
+static ty_fd_t net_open(const TyStr* addr, int passive, int32_t (*start)(ty_fd_t, const struct addrinfo*),
     int32_t* err) {
     char host[HOST_CAP];
     const char* port;
@@ -118,9 +124,9 @@ static ty_fd_t net_open(const TyStr* addr, int passive, int (*start)(ty_fd_t, co
     ty_fd_t s = TY_FD_INVALID;
     for (struct addrinfo* a = all; a && s == TY_FD_INVALID; a = a->ai_next) {
         s = net_socket(a);
-        if (s != TY_FD_INVALID && start(s, a)) break;
-        *err = net_error();
-        if (s != TY_FD_INVALID) ty_fd_close(s);
+        *err = s == TY_FD_INVALID ? net_error() : start(s, a);
+        if (*err == 0) break;
+        ty_fd_close(s);
         s = TY_FD_INVALID;
     }
     freeaddrinfo(all);
@@ -166,7 +172,7 @@ void __ty_rt__Network__listen(void* task, TyNetwork* self, TyStr* addr, TyResult
     out->value = l;
 }
 
-/* Wrap a connected socket. */
+/* Wrap a connected socket, which is non-blocking already. */
 static void socket_new(void* task, ty_fd_t s, TyResult_Socket_i32* out) {
     TySocket* sock = (TySocket*)calloc(1, sizeof(TySocket));
     out->tag = sock ? 0 : 1;
@@ -176,7 +182,6 @@ static void socket_new(void* task, ty_fd_t s, TyResult_Socket_i32* out) {
         ty_fd_close(s);
         return;
     }
-    sock_prepare(s);
     sock->sock = s;
     atomic_init(&sock->half_count, 1);
     ty_handle_own((SlabArena*)task, release_socket, sock);
@@ -202,6 +207,7 @@ void __ty_rt__Listener__accept(void* task, TyListener* self, TyResult_Socket_i32
     }
     listener_free(self);
     if (got >= 0) {
+        sock_prepare((ty_fd_t)got);
         socket_new(task, (ty_fd_t)got, out);
         return;
     }

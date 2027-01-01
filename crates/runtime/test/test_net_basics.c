@@ -152,6 +152,22 @@ static void test_accept_close(void) {
 
 /* ── Test 3: listen on invalid address returns error ───────────────────── */
 
+/* ── Test: a listener for IPv6 ── */
+static void test_ipv6(void) {
+  TyResult_Listener_i32 l = net_listen(ty_net_global(), "::1:30397");
+  if (l.tag != 0) { printf("net IPv6 — SKIP (this system has none)\n"); return; }
+  TyStr at = make_str("::1:30397");
+  TyResult_Socket_i32 c;
+  __ty_rt__Network__dial(NULL, ty_net_global(), &at, &c);
+  TY_ASSERT(c.tag == 0, "dial over IPv6");
+  TyResult_Socket_i32 s = net_accept(l.value);
+  TY_ASSERT(s.tag == 0, "accept over IPv6");
+  __ty_rt__Socket__close(NULL, c.value);
+  __ty_rt__Socket__close(NULL, s.value);
+  __ty_rt__Listener__close(NULL, l.value);
+  printf("net IPv6 — PASS\n");
+}
+
 static void test_listen_invalid_addr(void) {
   ty_net_init();
   TyNetwork* net = ty_net_global();
@@ -234,6 +250,7 @@ static void run(void* task, void* arg) {
     (void)task; (void)arg;
   test_listen_close();
   test_accept_close();
+  test_ipv6();
   test_listen_invalid_addr();
   test_sequential_listen_close();
   test_socket_write_close();

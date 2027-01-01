@@ -512,7 +512,7 @@ static struct {
     _Atomic(int) count;      /* idle workers, asleep or about to be */
     _Atomic(int) seq;
     _Atomic(int) searching;
-    _Atomic(int) unpolled;   /* there is a backend, and no poller */
+    _Atomic(int) unpolled;   /* there is no poller */
     _Atomic(int) left;       /* how often a worker stopped being idle */
 } idle;
 
@@ -524,7 +524,7 @@ static void idle_init(void) {
     atomic_init(&idle.count, 0);
     atomic_init(&idle.seq, 0);
     atomic_init(&idle.searching, 0);
-    atomic_init(&idle.unpolled, ty_io_backend != NULL);
+    atomic_init(&idle.unpolled, 1);
     atomic_init(&idle.left, 0);
     atomic_init(&io_waits, 0);
 }
@@ -650,7 +650,7 @@ static void idle_wait(Worker* w, _Atomic(int)* stop, int stop_at) {
         ty_mutex_lock(&idle.lock);
         if (atomic_load_explicit(&idle.seq, memory_order_seq_cst) != seq) {
             /* something happened meanwhile: look again */
-        } else if (ty_io_backend && !idle.poller) {
+        } else if (!idle.poller) {
             idle.poller = w;
             atomic_store_explicit(&idle.unpolled, 0, memory_order_relaxed);
             ty_mutex_unlock(&idle.lock);
@@ -872,7 +872,7 @@ void ty_sched_shutdown(void) {
     close_all_channels_for_shutdown();
     ty_sched_run();
     for (int i = 1; i < num_workers; i++) ty_thread_join(workers[i].thread);
-    if (ty_io_backend) ty_io_backend_destroy(ty_io_backend);
+    ty_io_backend_destroy(ty_io_backend);
     ty_io_backend = NULL;
     ty_preempt_stop();
 }
@@ -912,6 +912,7 @@ void ty_sched_init(void) {
     ty_ctx_init_sched(&workers[0].host_ctx);
 #endif
     ty_io_backend = ty_io_backend_new();
+    if (!ty_io_backend) sched_abort("typhoon: out of memory or descriptors at the start\n");
     idle_init();
 
     /* Last: a worker reads its peers' deques immediately. */

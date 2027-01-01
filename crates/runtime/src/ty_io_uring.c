@@ -9,6 +9,9 @@
  * tears its ring down later, in the background: for some 10 ms the port of
  * a dead server still took connections, and a new server could not have it.
  * An epoll set does not keep its sockets open.
+ *
+ * CONNECT waits there too. Without io_uring (an old kernel, or a container that
+ * forbids it) so does everything else: then there is no ring, and ring_fd is -1.
  */
 
 #ifdef __linux__
@@ -20,13 +23,14 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
-#include <sys/socket.h>
 #include <sys/epoll.h>
+#include <sys/stat.h>
 #include <sys/eventfd.h>
 #include <poll.h>
 #include <linux/io_uring.h>
 
 #include "ty_io_backend.h"
+#include "scheduler.h"
 #include "atomic.h"
 
 #define RING_ENTRIES 256
@@ -42,7 +46,7 @@ typedef struct {
     TyIoBackend base;
     int ring_fd;
     int wake_fd;   /* eventfd: ends a blocking poll() */
-    int accept_fd; /* epoll set of the listeners waited on */
+    int epoll_fd;
     void *sq_ring, *cq_ring;
     size_t sq_size, cq_size, sqes_size;
     struct io_uring_sqe* sqes;
@@ -52,7 +56,7 @@ typedef struct {
     TyMutex submit_lock;
     _Atomic(int) polling;   /* somebody drains the completions */
     _Atomic(int) in_flight; /* submitted, completion not reaped yet */
-    _Atomic(int) accepting; /* tasks waiting in accept_fd */
+    _Atomic(int) waiting;   /* tasks in epoll_fd */
 } UringBackend;
 
 static int uring_setup(uint32_t entries, struct io_uring_params* p) {
@@ -64,44 +68,59 @@ static int uring_enter(int fd, uint32_t to_submit, uint32_t min_complete, uint32
 
 /* ── submit ──────────────────────────────────────────────────────────────── */
 
-/* Wait for a connection, on a duplicate of the listener: the set holds a
- * descriptor once, but two coroutines may accept on one listener, and one that
- * waits must still be woken when the listener is shut down and closed. */
-static int accept_submit(UringBackend* b, TyIoOp* op) {
+static uint32_t epoll_events(const TyIoOp* op) {
+    int out = op->type == TY_IO_OP_WRITE || op->type == TY_IO_OP_CONNECT;
+    return (out ? EPOLLOUT : EPOLLIN) | EPOLLONESHOT;
+}
+
+/* Wait until op->fd is ready, on a duplicate of it: the set holds a descriptor
+ * once, but two tasks may wait for one socket, and one that waits must still be
+ * woken when a listener is shut down and closed. */
+static int epoll_submit(UringBackend* b, TyIoOp* op) {
+    if (op->type == TY_IO_OP_READ || op->type == TY_IO_OP_WRITE) {
+        /* No ring. Most sockets are ready, and a regular file always is: epoll
+         * refuses those. */
+        struct stat st;
+        int64_t n = -EAGAIN;
+        if (!op->file || (fstat((int)op->fd, &st) == 0 && S_ISREG(st.st_mode))) n = ty_io_try(op);
+        if (n != -EAGAIN) {
+            ty_io_wake_coro(op->coro, n);
+            return 0;
+        }
+    }
     int fd = fcntl((int)op->fd, F_DUPFD_CLOEXEC, 0);
     if (fd < 0) return -errno;
     op->fd = fd;
-    struct epoll_event ev = { .events = EPOLLIN | EPOLLONESHOT, .data.ptr = op };
+    struct epoll_event ev = { .events = epoll_events(op), .data.ptr = op };
     TY_TSAN_RELEASE(op);
-    atomic_fetch_add_explicit(&b->accepting, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&b->waiting, 1, memory_order_relaxed);
     /* As with the ring: do not touch `op` once this has succeeded. */
-    if (epoll_ctl(b->accept_fd, EPOLL_CTL_ADD, fd, &ev) == 0) return 0;
+    if (epoll_ctl(b->epoll_fd, EPOLL_CTL_ADD, fd, &ev) == 0) return 0;
     int err = errno;
-    atomic_fetch_sub_explicit(&b->accepting, 1, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&b->waiting, 1, memory_order_relaxed);
     close(fd);
     return -err;
 }
 
-/* Take the connections that have arrived. Call while `polling`. */
-static int accept_poll(UringBackend* b, TySchedWakeFn wake) {
+/* Do what has become possible. Call while `polling`. */
+static int epoll_poll(UringBackend* b, TySchedWakeFn wake) {
     struct epoll_event ready[64];
-    int n = epoll_wait(b->accept_fd, ready, 64, 0), count = 0;
+    int n = epoll_wait(b->epoll_fd, ready, 64, 0), count = 0;
     for (int i = 0; i < n; i++) {
         TyIoOp* op = (TyIoOp*)ready[i].data.ptr;
         TY_TSAN_ACQUIRE(op);
         int fd = (int)op->fd;
-        int64_t result = accept(fd, NULL, NULL);
-        if (result < 0) result = -(int64_t)errno;
-        if (result == -EAGAIN || result == -EINTR) { /* somebody else took it */
-            struct epoll_event ev = { .events = EPOLLIN | EPOLLONESHOT, .data.ptr = op };
+        int64_t result = ty_io_try(op);
+        if (result == -EAGAIN) { /* somebody else was faster */
+            struct epoll_event ev = { .events = epoll_events(op), .data.ptr = op };
             TY_TSAN_RELEASE(op);
-            if (epoll_ctl(b->accept_fd, EPOLL_CTL_MOD, fd, &ev) == 0) continue;
+            if (epoll_ctl(b->epoll_fd, EPOLL_CTL_MOD, fd, &ev) == 0) continue;
             result = -(int64_t)errno;
         }
-        /* close() alone does not: the listener itself is still open. */
-        epoll_ctl(b->accept_fd, EPOLL_CTL_DEL, fd, NULL);
+        /* close() alone does not: the socket itself is still open. */
+        epoll_ctl(b->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
         close(fd);
-        atomic_fetch_sub_explicit(&b->accepting, 1, memory_order_relaxed);
+        atomic_fetch_sub_explicit(&b->waiting, 1, memory_order_relaxed);
         wake(op->coro, result); /* do not touch op after this */
         count++;
     }
@@ -110,7 +129,7 @@ static int accept_poll(UringBackend* b, TySchedWakeFn wake) {
 
 static int uring_submit(TyIoBackend* base, TyIoOp* op) {
     UringBackend* b = (UringBackend*)base;
-    if (op->type == TY_IO_OP_ACCEPT) return accept_submit(b, op);
+    if (b->ring_fd < 0 || op->type == TY_IO_OP_ACCEPT || op->type == TY_IO_OP_CONNECT) return epoll_submit(b, op);
 
     if (atomic_fetch_add_explicit(&b->in_flight, 1, memory_order_relaxed) >= (int)b->cq_entries) {
         atomic_fetch_sub_explicit(&b->in_flight, 1, memory_order_relaxed);
@@ -161,21 +180,8 @@ static void uring_interrupt(TyIoBackend* base) {
     (void)r; /* cannot fail short of 2^64 pending interrupts */
 }
 
-static int uring_poll(TyIoBackend* base, TySchedWakeFn wake, int block) {
-    UringBackend* b = (UringBackend*)base;
-    if (block) {
-        /* The ring is readable while it holds completions. Not a blocking
-         * io_uring_enter(): that would keep the other workers from reaping. */
-        struct pollfd p[3] = { { b->ring_fd, POLLIN, 0 }, { b->wake_fd, POLLIN, 0 }, { b->accept_fd, POLLIN, 0 } };
-        poll(p, 3, -1);
-        uint64_t n;
-        if (p[1].revents) { ssize_t r = read(b->wake_fd, &n, sizeof(n)); (void)r; }
-    }
-
-    int expected = 0;
-    if (!atomic_compare_exchange_strong_explicit(&b->polling, &expected, 1,
-            memory_order_acquire, memory_order_relaxed)) return 0;
-
+/* Take the completions. Call while `polling`. */
+static int ring_poll(UringBackend* b, TySchedWakeFn wake) {
     /* GETEVENTS makes the kernel post what it has finished but not yet put in the
      * ring. Waits for nothing: min_complete is 0. */
     uring_enter(b->ring_fd, 0, 0, IORING_ENTER_GETEVENTS);
@@ -196,9 +202,27 @@ static int uring_poll(TyIoBackend* base, TySchedWakeFn wake, int block) {
     __sync_synchronize();
     *b->cq_head = head;
     atomic_fetch_sub_explicit(&b->in_flight, count, memory_order_relaxed);
+    return count;
+}
 
-    if (atomic_load_explicit(&b->accepting, memory_order_relaxed) > 0)
-        count += accept_poll(b, wake);
+static int uring_poll(TyIoBackend* base, TySchedWakeFn wake, int block) {
+    UringBackend* b = (UringBackend*)base;
+    if (block) {
+        /* The ring is readable while it holds completions. Not a blocking
+         * io_uring_enter(): that would keep the other workers from reaping. */
+        struct pollfd p[3] = { { b->ring_fd, POLLIN, 0 }, { b->wake_fd, POLLIN, 0 }, { b->epoll_fd, POLLIN, 0 } };
+        poll(p, 3, -1); /* ignores a ring_fd of -1 */
+        uint64_t n;
+        if (p[1].revents) { ssize_t r = read(b->wake_fd, &n, sizeof(n)); (void)r; }
+    }
+
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&b->polling, &expected, 1,
+            memory_order_acquire, memory_order_relaxed)) return 0;
+
+    int count = b->ring_fd >= 0 ? ring_poll(b, wake) : 0;
+    if (atomic_load_explicit(&b->waiting, memory_order_relaxed) > 0)
+        count += epoll_poll(b, wake);
 
     atomic_store_explicit(&b->polling, 0, memory_order_release);
     return count;
@@ -211,11 +235,22 @@ static void* map_ring(int fd, size_t size, off_t offset) {
     return p == MAP_FAILED ? NULL : p;
 }
 
+static void ring_close(UringBackend* b) {
+    if (b->sq_ring) munmap(b->sq_ring, b->sq_size);
+    if (b->cq_ring) munmap(b->cq_ring, b->cq_size);
+    if (b->sqes) munmap(b->sqes, b->sqes_size);
+    if (b->ring_fd >= 0) close(b->ring_fd);
+    b->sq_ring = b->cq_ring = b->sqes = NULL;
+    b->ring_fd = -1;
+}
+
 TyIoBackend* ty_io_backend_new(void) {
     UringBackend* b = (UringBackend*)calloc(1, sizeof(UringBackend));
     if (!b) return NULL;
     b->base = (TyIoBackend){ uring_submit, uring_poll, uring_interrupt };
-    b->wake_fd = b->accept_fd = b->ring_fd = -1;
+    b->ring_fd = -1;
+    b->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    b->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     ty_mutex_init(&b->submit_lock);
 
     struct io_uring_params params;
@@ -226,8 +261,6 @@ TyIoBackend* ty_io_backend_new(void) {
         b->ring_fd = uring_setup(RING_ENTRIES, &params);
     }
     if (b->ring_fd >= 0) {
-        b->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        b->accept_fd = epoll_create1(EPOLL_CLOEXEC);
         b->sq_size = params.sq_off.array + params.sq_entries * sizeof(uint32_t);
         b->cq_size = params.cq_off.cqes + params.cq_entries * sizeof(struct io_uring_cqe);
         b->sqes_size = params.sq_entries * sizeof(struct io_uring_sqe);
@@ -235,9 +268,13 @@ TyIoBackend* ty_io_backend_new(void) {
         b->cq_ring = map_ring(b->ring_fd, b->cq_size, IORING_OFF_CQ_RING);
         b->sqes = (struct io_uring_sqe*)map_ring(b->ring_fd, b->sqes_size, IORING_OFF_SQES);
     }
-    if (b->wake_fd < 0 || b->accept_fd < 0 || !b->sq_ring || !b->cq_ring || !b->sqes) {
+    if (b->wake_fd < 0 || b->epoll_fd < 0) {
         ty_io_backend_destroy(&b->base);
         return NULL;
+    }
+    if (!b->sq_ring || !b->cq_ring || !b->sqes) {
+        ring_close(b);
+        return &b->base;
     }
 
     uint8_t *sq = (uint8_t*)b->sq_ring, *cq = (uint8_t*)b->cq_ring;
@@ -254,12 +291,9 @@ TyIoBackend* ty_io_backend_new(void) {
 
 void ty_io_backend_destroy(TyIoBackend* base) {
     UringBackend* b = (UringBackend*)base;
-    if (b->sq_ring) munmap(b->sq_ring, b->sq_size);
-    if (b->cq_ring) munmap(b->cq_ring, b->cq_size);
-    if (b->sqes) munmap(b->sqes, b->sqes_size);
-    if (b->ring_fd >= 0) close(b->ring_fd);
+    ring_close(b);
     if (b->wake_fd >= 0) close(b->wake_fd);
-    if (b->accept_fd >= 0) close(b->accept_fd);
+    if (b->epoll_fd >= 0) close(b->epoll_fd);
     ty_mutex_destroy(&b->submit_lock);
     free(b);
 }

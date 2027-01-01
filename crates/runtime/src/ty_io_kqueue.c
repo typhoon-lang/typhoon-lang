@@ -12,7 +12,6 @@
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
-#include <sys/socket.h>
 #include "ty_io_backend.h"
 
 #define MAX_EVENTS 64
@@ -27,7 +26,7 @@ static int kq_submit(TyIoBackend* base, TyIoOp* op) {
     struct kevent64_s ev;
     memset(&ev, 0, sizeof(ev));
     ev.ident = (uint64_t)op->fd;
-    ev.filter = op->type == TY_IO_OP_WRITE ? EVFILT_WRITE : EVFILT_READ; /* ACCEPT: READ */
+    ev.filter = op->type == TY_IO_OP_WRITE || op->type == TY_IO_OP_CONNECT ? EVFILT_WRITE : EVFILT_READ;
     /* One registration per waiting task, not per fd, or a second task that waits
      * for the same fd would replace the first. VANISHED: closing the fd wakes them. */
     ev.flags = EV_ADD | EV_ENABLE | EV_ONESHOT | EV_DISPATCH2 | EV_VANISHED;
@@ -56,18 +55,14 @@ static int kq_poll(TyIoBackend* base, TySchedWakeFn wake, int block) {
         }
         TyIoOp* op = (TyIoOp*)(uintptr_t)events[i].udata;
         TY_TSAN_ACQUIRE(op);
-        int64_t result;
         if (events[i].flags & EV_VANISHED) {
             wake(op->coro, -EBADF); /* the number may belong to a new fd by now */
             continue;
         }
-        if (op->type == TY_IO_OP_WRITE)       result = write((int)op->fd, op->buf, op->len);
-        else if (op->type == TY_IO_OP_ACCEPT) result = accept((int)op->fd, NULL, NULL);
-        else                                  result = read((int)op->fd, op->buf, op->len);
-        if (result < 0) result = -(int64_t)errno;
-        /* Not ready after all, interrupted, or macOS is short of network memory
-         * for a moment (the connection is fine): wait for the next event. */
-        if (result == -EAGAIN || result == -EINTR || result == -ENOBUFS) {
+        int64_t result = ty_io_try(op);
+        /* Not ready after all, or macOS is short of network memory for a moment
+         * (the connection is fine): wait for the next event. */
+        if (result == -EAGAIN || result == -ENOBUFS) {
             result = kq_submit(base, op);
             if (result == 0) continue;
         }

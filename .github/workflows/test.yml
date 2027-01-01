@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022] # for now; also ubuntu-latest, macos-latest
+        os: [windows-2022, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
 
@@ -162,7 +162,6 @@ jobs:
   # for memory errors or data races. The seed is new in every run and printed.
   # Formal models, fuzzing, ergonomics, and benchmarks. See tests/README.md.
   language:
-    if: false # for now
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -208,7 +207,6 @@ jobs:
           { echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) processors, Linux $(uname -r)"; echo; python3 tests/perf/run.py; } | tee -a "$GITHUB_STEP_SUMMARY"
 
   stress:
-    if: false # for now
     name: Stress (${{ matrix.sanitizer }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15

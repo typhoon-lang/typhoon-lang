@@ -417,6 +417,11 @@ impl<'a> IrBuilder<'a> {
             return self.emit_equal(&ty, &lhs, &rhs);
         }
         let dst = self.tmp();
+        if *op == Operator::Add && ty == "%struct.Str*" {
+            let task = self.emit_task_load();
+            self.emit(format!("  {dst} = call {ty} @ty_str_join(i8* {task}, {ty} {lhs}, {ty} {rhs})"));
+            return dst;
+        }
         if *op == Operator::Ne && ty == "%struct.Str*" {
             let equal = self.emit_equal(&ty, &lhs, &rhs);
             self.emit(format!("  {} = xor i1 {}, 1", dst, equal));
@@ -731,6 +736,49 @@ impl<'a> IrBuilder<'a> {
             phi, opt_ty, some_val, some_lbl, none_val, none_lbl
         ));
         phi
+    }
+
+    /// `base[index]` without an Option: the program ends if there is no such element.
+    fn emit_element(&mut self, call: &Expression, base: &Expression, index: &Expression) -> String {
+        let array = self.emit_borrowed(base);
+        let index = self.emit_as(index, "i64");
+        let ty = self.expr_llvm_type(call);
+        let (raw, typed, value) = (self.tmp(), self.tmp(), self.tmp());
+        self.emit(format!("  {raw} = call i8* @ty_array_at(%struct.TyArray* {array}, i64 {index})"));
+        self.emit(format!("  {typed} = bitcast i8* {raw} to {ty}*"));
+        self.emit(format!("  {value} = load {ty}, {ty}* {typed}"));
+        value
+    }
+
+    /// Adds `value` to a Buf as `"{value}"` shows it.
+    fn emit_push_text(&mut self, buf: &Expression, value: &Expression) -> String {
+        let buf = self.emit_borrowed(buf);
+        let val = self.emit_borrowed(value);
+        let ty = self.expr_llvm_type(value);
+        let (func, arg) = match ty.as_str() {
+            "%struct.Str*" => ("ty_buf_push_str", format!("{ty} {val}")),
+            "i1" => {
+                let wide = self.tmp();
+                self.emit(format!("  {wide} = zext i1 {val} to i32"));
+                ("ty_buf_push_bool", format!("i32 {wide}"))
+            }
+            "double" => ("ty_buf_push_float", format!("double {val}, i32 1")),
+            "half" | "float" => {
+                let wide = self.tmp();
+                self.emit(format!("  {wide} = fpext {ty} {val} to double"));
+                ("ty_buf_push_float", format!("double {wide}, i32 0"))
+            }
+            "i64" => ("ty_buf_push_int", format!("i64 {val}")),
+            _ => {
+                let byte = matches!(self.inferred_expr_type(value), Some(InferType::Con(name)) if name == "Byte");
+                let wide = self.tmp();
+                self.emit(format!("  {wide} = {} {ty} {val} to i64", if byte { "zext" } else { "sext" }));
+                ("ty_buf_push_int", format!("i64 {wide}"))
+            }
+        };
+        let task = self.emit_task_load();
+        self.emit(format!("  call void @{func}(i8* {task}, %struct.Buf* {buf}, {arg})"));
+        "0".to_string()
     }
 
     // ── Call emission ─────────────────────────────────────────────────────────
@@ -1334,6 +1382,11 @@ impl<'a> IrBuilder<'a> {
             .any(|def| def.variants.iter().any(|v| v.name == id.name));
         if matches!(id.name.as_str(), "Ok" | "Err" | "Some" | "None") || is_variant {
             return self.emit_adt_constructor(&id.name, call_expr, args);
+        }
+        match (id.name.as_str(), args) {
+            ("__ty_buf_push", [buf, value]) => return self.emit_push_text(buf, value),
+            ("__ty_element", [base, index]) => return self.emit_element(call_expr, base, index),
+            _ => {}
         }
         if id.name == "chan" {
             let mut elem_llvm_ty = "i8".to_string();

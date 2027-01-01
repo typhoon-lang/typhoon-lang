@@ -60,6 +60,7 @@ pub enum TokenType {
     Pipe,
     Try,
     Spread,
+    Range,
     ReturnType,
     MatchArm,
     PathSep,
@@ -206,7 +207,7 @@ impl Lexer {
                     if self.match_char('.') {
                         TokenType::Spread
                     } else {
-                        TokenType::Error
+                        TokenType::Range
                     }
                 } else {
                     TokenType::Dot

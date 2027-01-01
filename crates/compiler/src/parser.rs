@@ -1,6 +1,6 @@
 // src/parser.rs
 
-use crate::flow::arms_diverge;
+use crate::flow::{arms_diverge, block_diverges, expr_diverges, stmt_diverges};
 use crate::ast::*;
 use crate::error::SimpleError;
 use crate::lexer::{Token, TokenType};
@@ -45,6 +45,32 @@ fn is_value(expr: &Expression) -> bool {
         expr.node,
         ExpressionKind::IfLet { .. } | ExpressionKind::BinaryOp { op: Operator::Assign, .. }
     )
+}
+
+/// Whether an `if` with an `else` ends in a value on every way that gets to its end.
+fn if_has_value(stmt: &Statement) -> bool {
+    let has_value = |block: &Block| block.trailing_expression.is_some() || block_diverges(block);
+    !stmt_diverges(stmt)
+        && match &stmt.node {
+            StatementKind::If { then_branch, else_branch: Some(other), .. } => {
+                has_value(then_branch)
+                    && match &other.node {
+                        ElseBranchKind::Block(block) => has_value(block),
+                        ElseBranchKind::If(stmt) => stmt_diverges(stmt) || if_has_value(stmt),
+                    }
+            }
+            StatementKind::Expression(expr) => match &expr.node {
+                ExpressionKind::IfLet { then, else_branch: Some(other), .. } => {
+                    has_value(then)
+                        && match &other.node {
+                            ExpressionKind::Block(block) => has_value(block),
+                            _ => expr_diverges(other),
+                        }
+                }
+                _ => false,
+            },
+            _ => false,
+        }
 }
 
 impl Parser {
@@ -487,6 +513,10 @@ impl Parser {
             let stmt = self.statement()?;
             let is_last = self.peek_token().token_type == TokenType::RBrace
                 && self.tokens[self.pos - 1].token_type != TokenType::Semicolon;
+            if is_last && if_has_value(&stmt) {
+                trailing_expression = Some(Box::new(self.if_as_match(stmt)?));
+                continue;
+            }
             match stmt.node {
                 StatementKind::Expression(expr) if is_last && is_value(&expr) => {
                     trailing_expression = Some(Box::new(expr));
@@ -528,31 +558,110 @@ impl Parser {
         block
     }
 
-    /// The arms of a match that is a statement have no value either.
+    /// The arms of a match and the branches of an `if` that is a statement have
+    /// no value either.
     fn without_value(&self, mut stmt: Statement) -> Statement {
-        if let StatementKind::Match { arms, .. } = &mut stmt.node {
-            for arm in arms {
-                let body = &mut arm.node.body;
-                let (span, id) = (body.span, body.id);
-                let kind = std::mem::replace(&mut body.node, ExpressionKind::Placeholder(String::new()));
-                let block = match kind {
-                    ExpressionKind::Block(block) => block,
-                    node @ ExpressionKind::Match { .. } => Block {
-                        statements: Vec::new(),
-                        trailing_expression: Some(Box::new(Spanned::new(node, span, id))),
-                        span,
-                        block_id: self.alloc_id(),
-                    },
-                    other => {
-                        body.node = other;
-                        continue;
-                    }
-                };
-                body.id = self.alloc_id();
-                body.node = ExpressionKind::Block(self.discard_value(block));
+        match &mut stmt.node {
+            StatementKind::Match { arms, .. } => {
+                for arm in arms {
+                    self.discard_branch(&mut arm.node.body);
+                }
             }
+            StatementKind::If { then_branch, else_branch, .. } => {
+                self.discard_in_place(then_branch);
+                match else_branch.as_mut().map(|other| &mut other.node) {
+                    Some(ElseBranchKind::Block(block)) => self.discard_in_place(block),
+                    Some(ElseBranchKind::If(stmt)) => {
+                        let nested = std::mem::replace(&mut stmt.node, StatementKind::Empty);
+                        **stmt = self.without_value(Spanned::new(nested, stmt.span, stmt.id));
+                    }
+                    None => {}
+                }
+            }
+            StatementKind::Expression(expr) => match &mut expr.node {
+                ExpressionKind::Block(block) => self.discard_in_place(block),
+                ExpressionKind::IfLet { then, else_branch, .. } => {
+                    self.discard_in_place(then);
+                    if let Some(other) = else_branch {
+                        self.discard_branch(other);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
         }
         stmt
+    }
+
+    fn discard_in_place(&self, block: &mut Block) {
+        let empty = Block { statements: Vec::new(), trailing_expression: None, span: block.span, block_id: block.block_id };
+        *block = self.discard_value(std::mem::replace(block, empty));
+    }
+
+    fn discard_branch(&self, body: &mut Expression) {
+        let (span, id) = (body.span, body.id);
+        let kind = std::mem::replace(&mut body.node, ExpressionKind::Placeholder(String::new()));
+        let block = match kind {
+            ExpressionKind::Block(block) => block,
+            node @ ExpressionKind::Match { .. } => Block {
+                statements: Vec::new(),
+                trailing_expression: Some(Box::new(Spanned::new(node, span, id))),
+                span,
+                block_id: self.alloc_id(),
+            },
+            other => {
+                body.node = other;
+                return;
+            }
+        };
+        body.id = self.alloc_id();
+        body.node = ExpressionKind::Block(self.discard_value(block));
+    }
+
+    /// An `if` that is used as a value is a match: on true and false, or on the
+    /// pattern of `if let` and the rest.
+    fn if_as_match(&self, stmt: Statement) -> Result<Expression, SimpleError> {
+        let span = stmt.span;
+        let no_else = || SimpleError {
+            code: "E1000".to_string(),
+            message: "An `if` that is used as a value needs an `else`".to_string(),
+            span,
+        };
+        let block = |block: Block| {
+            let span = block.span;
+            self.make_spanned_with_span(ExpressionKind::Block(block), span)
+        };
+        let (expr, pattern, then, rest, other) = match stmt.node {
+            StatementKind::If { condition, then_branch, else_branch } => {
+                let other = match else_branch.ok_or_else(no_else)?.node {
+                    ElseBranchKind::Block(other) => block(other),
+                    ElseBranchKind::If(stmt) => self.if_as_match(*stmt)?,
+                };
+                // The type checker reports a pattern that does not fit the value.
+                let at = condition.span;
+                let pattern = |value| {
+                    let literal = Literal { kind: LiteralKind::Bool(value), span: at };
+                    self.make_spanned_with_span(PatternKind::Literal(literal), at)
+                };
+                (condition, pattern(true), then_branch, pattern(false), other)
+            }
+            StatementKind::Expression(Spanned {
+                node: ExpressionKind::IfLet { pattern, expr, then, else_branch }, ..
+            }) => {
+                let other = *else_branch.ok_or_else(no_else)?;
+                let rest = self.make_spanned_with_span(PatternKind::Wildcard, other.span);
+                (*expr, *pattern, then, rest, other)
+            }
+            _ => unreachable!("only called for an `if`"),
+        };
+        let arms = vec![(pattern, block(then)), (rest, other)]
+            .into_iter()
+            .map(|(pattern, body)| {
+                let span = body.span;
+                self.make_spanned_with_span(MatchArmKind { pattern, guard: None, body }, span)
+            })
+            .collect();
+        Ok(self.make_spanned_with_span(ExpressionKind::Match { expr: Box::new(expr), arms }, span))
     }
 
     fn expression(&mut self) -> Result<Expression, SimpleError> {
@@ -578,6 +687,9 @@ impl Parser {
         ] {
             if self.match_token(token) {
                 let value = self.assignment()?;
+                if let ExpressionKind::IndexAccess { base, index } = expr.node {
+                    return Ok(self.change_element(*base, *index, op, value, expr.span));
+                }
                 let result = self.make_expr(expr.span, ExpressionKind::BinaryOp {
                     op,
                     left: Box::new(expr.clone()),
@@ -591,6 +703,103 @@ impl Parser {
             }
         }
         Ok(expr)
+    }
+
+    fn identifier_expr(&self, name: &str, span: Span) -> Expression {
+        let id = Identifier { name: name.to_string(), span };
+        self.make_spanned_with_span(ExpressionKind::Identifier(id), span)
+    }
+
+    /// `let name = value`, and an expression that reads `name`. A literal needs no
+    /// name, and keeps taking its type from where it stands.
+    fn evaluate_once(&self, name: &str, value: Expression, lets: &mut Vec<Statement>) -> Expression {
+        if matches!(value.node, ExpressionKind::Literal(_)) {
+            return value;
+        }
+        let name = format!("{name}{}", self.alloc_id().0);
+        let read = self.identifier_expr(&name, value.span);
+        lets.push(self.make_let(false, &name, value));
+        read
+    }
+
+    fn make_let(&self, mutable: bool, name: &str, initializer: Expression) -> Statement {
+        let span = initializer.span;
+        let name = Identifier { name: name.to_string(), span };
+        let pattern = self.make_spanned_with_span(PatternKind::Identifier(name), span);
+        let kind = StatementKind::LetBinding { mutable, pattern, type_annotation: None, initializer, else_block: None };
+        self.make_spanned_with_span(kind, span)
+    }
+
+    fn make_block(&self, statements: Vec<Statement>, span: Span) -> Expression {
+        let block = Block { statements, trailing_expression: None, span, block_id: self.alloc_id() };
+        self.make_spanned_with_span(ExpressionKind::Block(block), span)
+    }
+
+    fn make_binary(&self, op: Operator, left: Expression, right: Expression, span: Span) -> Expression {
+        let (left, right) = (Box::new(left), Box::new(right));
+        self.make_spanned_with_span(ExpressionKind::BinaryOp { op, left, right }, span)
+    }
+
+    /// `base[index] += value`. Reading `base[index]` gives an Option, so the old
+    /// element comes from `__ty_element`, which ends the program as assigning
+    /// outside the array does.
+    fn change_element(&self, base: Expression, index: Expression, op: Operator, value: Expression, place: Span) -> Expression {
+        let span = place.join(value.span);
+        let mut statements = Vec::new();
+        let index = self.evaluate_once("__ty_index", index, &mut statements);
+        let func = Box::new(self.identifier_expr("__ty_element", place));
+        let args = vec![base.clone(), index.clone()];
+        let old = self.make_spanned_with_span(ExpressionKind::Call { func, args }, place);
+        let new = self.make_binary(op, old, value, span);
+        let (base, index) = (Box::new(base), Box::new(index));
+        let target = self.make_spanned_with_span(ExpressionKind::IndexAccess { base, index }, place);
+        let assign = self.make_binary(Operator::Assign, target, new, span);
+        statements.push(self.make_spanned_with_span(StatementKind::Expression(assign), span));
+        self.make_block(statements, span)
+    }
+
+    /// `for pattern in start..end { body }` as a `while` loop. It counts before the
+    /// body, so that `continue` works, and never goes past `end`.
+    fn range_loop(&self, pattern: Pattern, start: Expression, end: Expression, mut body: Block) -> StatementKind {
+        let span = start.span.join(end.span);
+        let mut statements = Vec::new();
+        let start = self.evaluate_once("__ty_start", start, &mut statements);
+        let end = self.evaluate_once("__ty_end", end, &mut statements);
+        let number = |value| {
+            let literal = Literal { kind: LiteralKind::Int(value, None), span };
+            self.make_spanned_with_span(ExpressionKind::Literal(literal), span)
+        };
+        // `start | (end & 0)` is `start` in the wider type of the two, and refuses
+        // what is not an integer.
+        let zero = self.make_binary(Operator::BitAnd, end.clone(), number(0), end.span);
+        let first = self.make_binary(Operator::BitOr, start, zero, span);
+        let next = format!("__ty_next{}", self.alloc_id().0);
+        let read = || self.identifier_expr(&next, span);
+        statements.push(self.make_let(true, &next, first));
+
+        let take = StatementKind::LetBinding {
+            mutable: false,
+            pattern,
+            type_annotation: None,
+            initializer: read(),
+            else_block: None,
+        };
+        let step = self.make_binary(Operator::Add, read(), number(1), span);
+        let count = StatementKind::Expression(self.make_binary(Operator::Assign, read(), step, span));
+        // A scope of its own: the body may declare the name in the pattern again.
+        let body_span = body.span;
+        body.block_id = self.alloc_id();
+        let body = self.make_spanned_with_span(ExpressionKind::Block(body), body_span);
+        let round = vec![
+            self.make_spanned_with_span(take, span),
+            self.make_spanned_with_span(count, span),
+            self.make_spanned_with_span(StatementKind::Expression(body), body_span),
+        ];
+        let condition = self.make_binary(Operator::Lt, read(), end, span);
+        let kind = self.make_spanned_with_span(LoopKindKind::While { condition }, span);
+        let body = Block { statements: round, trailing_expression: None, span: body_span, block_id: self.alloc_id() };
+        statements.push(self.make_spanned_with_span(StatementKind::Loop { kind, body }, span.join(body_span)));
+        StatementKind::Expression(self.make_block(statements, span.join(body_span)))
     }
 
     fn pipe(&mut self) -> Result<Expression, SimpleError> {
@@ -767,6 +976,10 @@ impl Parser {
                 }
             }
             TokenType::Match => self.match_expression(),
+            TokenType::If => {
+                let stmt = self.statement()?;
+                self.if_as_match(stmt)
+            }
             TokenType::LParen => {
                 self.advance_token();
                 let expr = self.expression()?;
@@ -1300,24 +1513,22 @@ impl Parser {
                     let pattern = self.parse_pattern()?;
                     self.consume(TokenType::Assign, "Expected '=' after if let pattern")?;
                     let matched = self.expression()?;
-                    let then_branch = self.unit_block()?;
+                    let then_branch = self.block()?;
                     let mut else_branch = None;
                     if self.match_token(TokenType::Else) {
                         if self.peek_token().token_type == TokenType::If {
-                            let else_if_stmt = self.statement()?;
-                            // The `if-let` is currently parsed as an expression inside an `Expression` statement.
-                            // To support `else if`, we need a more flexible `ElseBranchKind` that works for both `if` and `if-let`.
-                            else_branch = Some(Box::new(self.make_spanned_with_span(
-                                ExpressionKind::Block(Block {
-                                    statements: vec![else_if_stmt.clone()],
-                                    trailing_expression: None,
-                                    span: else_if_stmt.span,
-                                    block_id: self.alloc_id(),
-                                }),
-                                else_if_stmt.span,
-                            )));
+                            let else_if = self.statement()?;
+                            let (span, block_id) = (else_if.span, self.alloc_id());
+                            let (statements, trailing_expression) = if if_has_value(&else_if) {
+                                (Vec::new(), Some(Box::new(self.if_as_match(else_if)?)))
+                            } else {
+                                (vec![else_if], None)
+                            };
+                            let block = Block { statements, trailing_expression, span, block_id };
+                            else_branch =
+                                Some(Box::new(self.make_spanned_with_span(ExpressionKind::Block(block), span)));
                         } else {
-                            let block = self.unit_block()?;
+                            let block = self.block()?;
                             let span = block.span;
                             else_branch = Some(Box::new(
                                 self.make_spanned_with_span(ExpressionKind::Block(block), span),
@@ -1337,7 +1548,7 @@ impl Parser {
                     return Ok(self.make_stmt(StatementKind::Expression(expr)));
                 }
                 let condition = self.expression()?;
-                let then_branch = self.unit_block()?;
+                let then_branch = self.block()?;
                 let mut else_branch = None;
                 if self.match_token(TokenType::Else) {
                     if self.peek_token().token_type == TokenType::If {
@@ -1347,7 +1558,7 @@ impl Parser {
                             else_if_stmt.span,
                         ));
                     } else {
-                        let block = self.unit_block()?;
+                        let block = self.block()?;
                         let span = block.span;
                         else_branch =
                             Some(self.make_spanned_with_span(ElseBranchKind::Block(block), span));
@@ -1365,6 +1576,11 @@ impl Parser {
                 let pattern = self.parse_pattern()?;
                 self.consume(TokenType::In, "Expected 'in' after for pattern")?;
                 let iterator = self.expression()?;
+                if self.match_token(TokenType::Range) {
+                    let end = self.expression()?;
+                    let body = self.unit_block()?;
+                    return Ok(self.make_stmt(self.range_loop(pattern, iterator, end, body)));
+                }
                 let body = self.unit_block()?;
                 Ok(self.make_stmt(StatementKind::Loop {
                     kind: self.make_spanned_with_span(

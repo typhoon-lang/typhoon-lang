@@ -61,6 +61,7 @@ unsafe  use  true  false  as
 |>                                pipe
 ?                                 try / monadic bind
 ...                               spread (merge expressions only)
+..                                range (`for` loops only)
 ->                                return type annotation
 =>                                match arm
 ::                                path separator
@@ -150,6 +151,8 @@ Widening applies **uniformly** at every type-check boundary: binary arithmetic, 
 - **Stack** — pointing into the current stack frame (local byte arrays cast to `Str`).
 
 `Str` is immutable. There is no null terminator. Embedded null bytes are valid. String interpolation in literals (`"Hello, {name}"`) is expanded by the compiler at the call site into a `Buf` allocation when the result must be owned, or a stack-allocated `Str` when the lifetime is provably local.
+
+A `{value}` in a text is a `Str`, a number or a `Bool`. A decimal number gets the fewest digits that read back as the same number: `0.1`, `1.0`, `1e+21`. `a + b` joins two `Str` into a new one; for anything else write `"{a}{b}"`.
 
 `Buf` is the owned, growable string type used when text must be built dynamically:
 
@@ -479,7 +482,7 @@ count = count + 1
 count += 1
 ```
 
-`x += y` is only shorthand for `x = x + y`; `-=`, `*=` and `/=` work the same way.
+`x += y` is only shorthand for `x = x + y`; `-=`, `*=` and `/=` work the same way, also for an element: `xs[i] += y` works out `i` once.
 
 Assigning to a `let` binding or a parameter is a compile error.
 
@@ -509,6 +512,8 @@ for item in collection {
 The loop looks at the collection, which is still there afterwards, unless the body gives away an element that has one owner (see §10). An array of values is gone through as it was when the loop started; an array of things with one owner cannot change during its loop.
 
 Iteration is defined by the `Iter` interface. Built-in collections implement it.
+
+`for i in 0..4 { }` counts 0, 1, 2, 3: the end is left out, and both ends are worked out once, before the first round. They are integers; `i` gets the wider type of the two.
 
 ### While Loop
 
@@ -553,7 +558,7 @@ let result = {
 
 ### If Expression
 
-Both branches must return the same type.
+Both branches must return the same type. An `if` or `if let` that is used as a value needs an `else`.
 
 ```typhoon
 let label = if score >= 90 { "A" } else { "B" }

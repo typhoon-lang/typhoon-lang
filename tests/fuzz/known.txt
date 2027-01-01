@@ -8,7 +8,6 @@ feature: array spread => 21: Expected expression, got Spread
 feature: chan with capacity => 21: Expected ')' after chan<T>: Expected RParen, got IntLit
 feature: closure as an argument => 21: Expected expression, got BitwiseOr
 feature: closure in a variable => 21: Expected expression, got BitwiseOr
-feature: compound assignment to an element => rejected: TypeMismatch { expected: Con("Int32"), actual: App("Option", [Con("Int32")])
 feature: enum path => 21: Expected expression, got PathSep
 feature: enum with fields => 21: Expected '=>' in match arm: Expected MatchArm, got LBrace
 feature: generic bound => 19: Expected identifier, got BitwiseAnd
@@ -127,5 +126,3 @@ type: ref chan<Tuple<Int32, Int32>> => rejected: Unknown type 'Tuple', expected 
 type: ref chan<Tuple<P, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
 type: ref chan<Tuple<Str, Int32>> => rejected: Unknown type 'Tuple', expected a struct/enum/newtype or builtin
 value: closure => 21: Expected expression, got BitwiseOr
-value: if as a value => 21: Expected expression, got If
-value: text with a value inside => rejected: TypeMismatch { expected: Con("Str"), actual: Con("Int32")

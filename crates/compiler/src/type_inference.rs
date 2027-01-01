@@ -1363,6 +1363,18 @@ impl TypeChecker {
                     }
                     return Ok(left_ty);
                 }
+                let str_ty = InferType::Con("Str".into());
+                if *op == Operator::Add && (left_ty == str_ty || right_ty == str_ty) {
+                    let (other, at) = if left_ty == str_ty { (&right_ty, right.span) } else { (&left_ty, left.span) };
+                    if self.solver.unify(&str_ty, other, Some(at)).is_err() {
+                        return rule(
+                            "text and something else",
+                            at,
+                            format!("`+` joins Str with Str, not with `{}`: write the value in a text, as in `\"{{value}}\"`", other.display(&self.solver)),
+                        );
+                    }
+                    return Ok(str_ty);
+                }
                 let left_ty = self.number_type(&left_ty, left.span)?;
                 let right_ty = self.number_type(&right_ty, right.span)?;
                 let result = match wider(&left_ty, &right_ty) {
@@ -1746,6 +1758,15 @@ impl TypeChecker {
                             vec![InferType::App("Chan".into(), vec![self.solver.fresh_var()])],
                         ));
                     }
+                    if let ("__ty_buf_push", [buf, value]) = (id.name.as_str(), &args[..]) {
+                        self.infer(buf, None)?;
+                        return self.check_in_text(value);
+                    }
+                    if let ("__ty_element", [base, index]) = (id.name.as_str(), &args[..]) {
+                        let base_ty = self.infer(base, None)?;
+                        self.check(index, &InferType::Con("Int32".into()))?;
+                        return self.element_type(&base_ty, base.span);
+                    }
                     if args.is_empty() && self.registry.struct_fields.contains_key(&id.name) {
                         return Ok(InferType::Con(id.name.clone()));
                     }
@@ -1797,16 +1818,8 @@ impl TypeChecker {
             ExpressionKind::IndexAccess { base, index } => {
                 let base_ty = self.infer(base, None)?;
                 self.check(index, &InferType::Con("Int32".into()))?;
-                match self.array_elem_type(&base_ty) {
-                    Some(elem) => self.make_enum_ty("Some", elem),
-                    None => {
-                        return rule(
-                            "not an array",
-                            base.span,
-                            format!("only an array has `[i]`, not `{}`", base_ty.display(&self.solver)),
-                        )
-                    }
-                }
+                let elem = self.element_type(&base_ty, base.span)?;
+                self.make_enum_ty("Some", elem)
             }
             ExpressionKind::StructInit { name, fields } => {
                 let shown = plain_name(&name.name);
@@ -1895,6 +1908,30 @@ impl TypeChecker {
         let applied = self.solver.apply(&ty);
         self.debug_type_event("expression", expr.span, &applied);
         Ok(applied)
+    }
+
+    fn element_type(&self, array: &InferType, span: Span) -> Result<InferType, TypeError> {
+        match self.array_elem_type(array) {
+            Some(elem) => Ok(elem),
+            None => rule(
+                "not an array",
+                span,
+                format!("only an array has `[i]`, not `{}`", array.display(&self.solver)),
+            ),
+        }
+    }
+
+    /// The value of `{value}` in a text.
+    fn check_in_text(&mut self, value: &Expression) -> Result<InferType, TypeError> {
+        let ty = self.infer(value, None)?;
+        if int_range(&ty).is_some() || is_float(&ty) || matches!(&ty, InferType::Con(name) if name == "Str" || name == "Bool") {
+            return Ok(InferType::Con("Unit".into()));
+        }
+        rule(
+            "value that is not text",
+            value.span,
+            format!("`{{...}}` in a text takes Str, a number or Bool, not `{}`", ty.display(&self.solver)),
+        )
     }
 
     fn variable_type(&mut self, id: &Identifier) -> Result<InferType, TypeError> {

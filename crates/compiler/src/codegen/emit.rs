@@ -10,9 +10,9 @@ use crate::flow::{arms_diverge, expr_diverges};
 use crate::free_names::{chan_escapes, free_names, free_names_in};
 
 /// Runtime functions that never allocate.
-pub const NO_ALLOC: [&str; 10] = [
+pub const NO_ALLOC: [&str; 11] = [
     "@ty_safepoint(", "@ty_array_get_ptr(", "@ty_array_set(", "@ty_array_own(", "@ty_str_eq(",
-    "@ty_str_len(", "@ty_str_byte(", "@ty_rounds_", "@ty_call_", "@llvm.",
+    "@ty_array_at(", "@ty_str_len(", "@ty_str_byte(", "@ty_rounds_", "@ty_call_", "@llvm.",
 ];
 
 /// What a loop needs to free the memory of its rounds.
@@ -100,7 +100,8 @@ impl<'a> IrBuilder<'a> {
                 if self.emit_again(expr) {
                     return true;
                 }
-                let val = self.emit_as(expr, ret_ty);
+                let expr = self.return_last_calls_of_value(expr);
+                let val = self.emit_as(&expr, ret_ty);
                 self.emit_chan_drops(0);
                 if ret_ty == "void" {
                     self.emit("  ret void".to_string());

@@ -26,6 +26,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <stdio.h>
 #include "platform.h"
 #include "ty_mem.h"
@@ -596,6 +597,41 @@ void ty_buf_push_byte(SlabArena* arena, Buf* b, char c) {
     b->data[b->len] = '\0';
 }
 
+static void push_chars(SlabArena* arena, Buf* b, const char* chars) {
+    TyStr s = { (char*)chars, (int32_t)strlen(chars) };
+    ty_buf_push_str(arena, b, &s);
+}
+
+void ty_buf_push_int(SlabArena* arena, Buf* b, int64_t n) {
+    char text[24];
+    snprintf(text, sizeof text, "%lld", (long long)n);
+    push_chars(arena, b, text);
+}
+
+void ty_buf_push_bool(SlabArena* arena, Buf* b, int32_t value) {
+    push_chars(arena, b, value ? "true" : "false");
+}
+
+/* The fewest digits that read back as the same number: 0.1, 1.0, 1e+30.
+ * shortcut: a Float16 gets the digits of a Float32, add its own if they bother. */
+void ty_buf_push_float(SlabArena* arena, Buf* b, double v, int32_t is_64_bit) {
+    char text[40];
+    if (!isfinite(v)) {
+        push_chars(arena, b, isnan(v) ? "nan" : v < 0 ? "-inf" : "inf");
+        return;
+    }
+    int digits = 0;
+    do {
+        snprintf(text, sizeof text, "%.*e", digits, v);
+    } while ((is_64_bit ? strtod(text, NULL) != v : strtof(text, NULL) != (float)v) && ++digits < 17);
+    int exponent = atoi(strchr(text, 'e') + 1);
+    if (exponent >= -5 && exponent < 16) {
+        int decimals = digits - exponent;
+        snprintf(text, sizeof text, "%.*f", decimals > 1 ? decimals : 1, v);
+    }
+    push_chars(arena, b, text);
+}
+
 int64_t ty_buf_len(SlabArena* arena, Buf* b) {
     (void)arena;
     return b ? b->len : 0;
@@ -666,6 +702,13 @@ int64_t ty_str_len(TyStr* s) {
 int32_t ty_str_eq(TyStr* a, TyStr* b) {
     int64_t len = ty_str_len(a);
     return len == ty_str_len(b) && (len == 0 || memcmp(a->ptr, b->ptr, (size_t)len) == 0);
+}
+
+TyStr* ty_str_join(SlabArena* arena, TyStr* a, TyStr* b) {
+    Buf* joined = ty_buf_new_sized(arena, ty_str_len(a) + ty_str_len(b) + 1);
+    ty_buf_push_str(arena, joined, a);
+    ty_buf_push_str(arena, joined, b);
+    return ty_buf_into_str(arena, joined);
 }
 
 char ty_str_byte(TyStr* s, int64_t idx) {
@@ -1042,14 +1085,18 @@ TyArray* ty_array_own(SlabArena* arena, TyArray* arr) {
     return ty_array_copy(arena, arr);
 }
 
-void ty_array_set(TyArray* arr, int64_t idx, void* elem_bytes) {
+void* ty_array_at(TyArray* arr, int64_t idx) {
     void* slot = ty_array_get_ptr(arr, idx);
     if (!slot) {
         fprintf(stderr, "array assignment: index %lld is out of range for length %lld\n",
             (long long)idx, arr ? (long long)arr->len : 0LL);
         ty_abort();
     }
-    memcpy(slot, elem_bytes, (size_t)arr->elem_size);
+    return slot;
+}
+
+void ty_array_set(TyArray* arr, int64_t idx, void* elem_bytes) {
+    memcpy(ty_array_at(arr, idx), elem_bytes, (size_t)arr->elem_size);
 }
 
 /* Adds `count` elements from `src`, or from the array itself when src is NULL. */

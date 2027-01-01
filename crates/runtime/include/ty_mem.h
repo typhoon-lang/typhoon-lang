@@ -124,6 +124,10 @@ Buf*  ty_buf_new_sized(SlabArena* arena, int64_t cap);
 Buf*  ty_buf_new_heap(int64_t cap);
 void  ty_buf_push_str(SlabArena* arena, Buf* b, TyStr* s);
 void  ty_buf_push_byte(SlabArena* arena, Buf* b, char c);
+/* What "{value}" puts in a text. */
+void  ty_buf_push_int(SlabArena* arena, Buf* b, int64_t n);
+void  ty_buf_push_bool(SlabArena* arena, Buf* b, int32_t value);
+void  ty_buf_push_float(SlabArena* arena, Buf* b, double v, int32_t is_64_bit);
 TyStr* ty_buf_into_str(SlabArena* arena, Buf* b);
 Buf*   slab_arena_out(SlabArena* arena);
 int64_t ty_buf_len(SlabArena* arena, Buf* b);
@@ -137,6 +141,7 @@ void  ty_str_free_heap(TyStr* s);
 
 int64_t ty_str_len(TyStr* s);
 int32_t ty_str_eq(TyStr* a, TyStr* b);
+TyStr*  ty_str_join(SlabArena* arena, TyStr* a, TyStr* b);
 char    ty_str_byte(TyStr* s, int64_t idx);
 
 /* ── TyArray (dynamic array) ────────────────────────────────────────────────── */
@@ -167,6 +172,7 @@ TyArray* ty_array_from_fixed(SlabArena* arena, void* data,
                               int64_t len, int64_t elem_size, int64_t elem_align,
                               TyCopyFn copy_elem);
 void*    ty_array_get_ptr(TyArray* arr, int64_t idx);
+void*    ty_array_at(TyArray* arr, int64_t idx); /* aborts when out of range */
 void     ty_array_push(SlabArena* arena, TyArray* arr, void* elem_bytes);
 void     ty_array_extend(SlabArena* arena, TyArray* arr, TyArray* other);
 TyArray* ty_array_share(TyArray* arr);

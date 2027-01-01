@@ -774,7 +774,7 @@ impl Desugar {
                             let hole_expr = self.parse_hole(&hole, *span)?;
                             let push_fn = self.mk_expr(
                                 ExpressionKind::Identifier(Identifier {
-                                    name: "__ty_buf_push_str".to_string(),
+                                    name: "__ty_buf_push".to_string(),
                                     span: *span,
                                 }),
                                 *span,

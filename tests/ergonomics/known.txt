@@ -1,12 +1,7 @@
 # What is not good yet, one per line: name => reason. After fixing one, delete
 # its line. Rebuild the list: python3 tests/ergonomics/run.py --update
-first try: add to an array element => does not compile
 first try: anonymous function => does not compile
-first try: count with a range => does not compile
 first try: generic function => does not compile
-first try: if as a value => does not compile
-first try: join text => does not compile
-first try: print a number => does not compile
 mistake: = instead of == => does not mention ==
 mistake: forgotten import => accepted without a word
 mistake: missing brace => points at another line; does not mention }
@@ -24,7 +19,6 @@ spec: Example Server #1 => does not parse
 spec: Exhaustiveness #1 => does not parse
 spec: Extension Methods #1 => does not parse
 spec: Function Declaration #1 => does not parse
-spec: If Expression #1 => does not parse
 spec: If-Let #1 => does not parse
 spec: Implementation #1 => does not parse
 spec: Imports #1 => does not parse

@@ -191,8 +191,8 @@ impl Resolver {
     }
 
     fn internal_name(&self, name: &str) -> bool {
-        let internal = ["break", "continue", "chan"];
-        return internal.contains(&name);
+        // The last two are written by the compiler, for `{value}` and `xs[i] += y`.
+        ["break", "continue", "chan", "__ty_buf_push", "__ty_element"].contains(&name)
     }
 
     fn resolve_type(

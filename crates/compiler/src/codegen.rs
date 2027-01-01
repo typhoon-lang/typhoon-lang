@@ -98,7 +98,6 @@ pub fn runtime_intrinsic_name(name: &str) -> Option<String> {
         "__ty_buf_into_str" => Some("ty_buf_into_str".to_string()),
         "spawn" => Some("ty_spawn".to_string()),
         "yield" => Some("ty_yield".to_string()),
-        "await" => Some("ty_await".to_string()),
         _ => None,
     }
 }

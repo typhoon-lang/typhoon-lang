@@ -6,6 +6,7 @@ use super::emit::NO_ALLOC;
 use super::ir_builder::{Again, IrBuilder};
 use super::typeregistry::IrFunction;
 use crate::ast::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 fn is_call_of(expr: &Expression, name: &str) -> bool {
@@ -13,14 +14,15 @@ fn is_call_of(expr: &Expression, name: &str) -> bool {
         if matches!(&func.node, ExpressionKind::Identifier(id) if id.name == name))
 }
 
-/// The body of a function without a value, with `return` before each call of itself
-/// after which nothing happens.
+fn as_return(expr: Expression) -> Statement {
+    let span = expr.span;
+    Statement::new_dummy(StatementKind::Return(Some(expr)), span)
+}
+
+/// The body of a function, with `return` before each call of itself after which
+/// nothing happens.
 pub fn return_last_calls(body: &Block, name: &str) -> Block {
     let mut body = body.clone();
-    let as_return = |expr: Expression| {
-        let span = expr.span;
-        Statement::new_dummy(StatementKind::Return(Some(expr)), span)
-    };
     match body.trailing_expression.take() {
         Some(expr) if is_call_of(&expr, name) => body.statements.push(as_return(*expr)),
         Some(mut expr) => {
@@ -59,6 +61,12 @@ fn return_last_calls_in_if(stmt: &mut Statement, name: &str) {
 }
 
 fn return_last_calls_in(expr: &mut Expression, name: &str) {
+    if is_call_of(expr, name) {
+        let (span, block_id) = (expr.span, NodeId(0));
+        let statements = vec![as_return(expr.clone())];
+        expr.node = ExpressionKind::Block(Block { statements, trailing_expression: None, span, block_id });
+        return;
+    }
     match &mut expr.node {
         ExpressionKind::Block(block) => *block = return_last_calls(block, name),
         ExpressionKind::Match { arms, .. } => {
@@ -116,6 +124,19 @@ impl<'a> IrBuilder<'a> {
         } else {
             self.lines.drain(lines);
             self.entry_allocas.drain(allocas);
+        }
+    }
+
+    /// The value of a `return`, whose branches may end in calls of the function itself.
+    pub fn return_last_calls_of_value<'e>(&self, expr: &'e Expression) -> Cow<'e, Expression> {
+        let branches = matches!(expr.node, ExpressionKind::Match { .. } | ExpressionKind::Block(_));
+        match &self.current_fn_name {
+            Some(name) if branches && self.again.is_some() => {
+                let mut expr = expr.clone();
+                return_last_calls_in(&mut expr, name);
+                Cow::Owned(expr)
+            }
+            _ => Cow::Borrowed(expr),
         }
     }
 

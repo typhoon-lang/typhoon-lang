@@ -771,7 +771,7 @@ impl<'a> IrBuilder<'a> {
     pub fn emit_main_body(&mut self, params: &[Parameter], body: &Block, ret_ty: &str) -> String {
         self.reset_for_function("__ty_main_body", ret_ty);
         self.emit("entry:".to_string());
-        self.emit("  call void @ty_safepoint()".to_string());
+        self.emit_safepoint();
         // Bind task and arg params (arg is unused but must be accepted).
         self.emit_hidden_param("task");
         self.emit_hidden_param("arg");

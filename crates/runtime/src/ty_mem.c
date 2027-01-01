@@ -132,6 +132,7 @@ typedef struct OnFree {
 typedef struct Moving Moving;
 
 typedef struct SlabArena {
+    uint32_t      tick_seen;  /* first: compiled code compares it with ty_preempt_tick */
     BumpPage*     current_page;
     BumpPage*     first_page; /* the caller's, see slab_arena_init, or NULL */
     BumpPage*     spare;      /* an empty page for the next time, or NULL */
@@ -146,6 +147,8 @@ typedef struct SlabArena {
     size_t        return_limit; /* see ty_call_full */
     Buf*          out;    /* what this task is printing */
 } SlabArena;
+/* Does not compile unless it is first. _Static_assert is not in MSVC's default C. */
+typedef char tick_seen_is_first[offsetof(SlabArena, tick_seen) == 0 ? 1 : -1];
 
 static void* arena_alloc(SlabArena* arena, size_t size, size_t align);
 
@@ -159,6 +162,7 @@ static SlabArena* arena_init(BumpPage* pg, size_t page_size) {
     SlabArena* arena = (SlabArena*)ptr;
     pg->bump_ptr = ptr + sizeof(SlabArena);
 
+    arena->tick_seen = 0;
     arena->current_page = pg;
     arena->first_page = NULL;
     arena->spare = NULL;

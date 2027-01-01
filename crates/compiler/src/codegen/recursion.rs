@@ -111,7 +111,7 @@ impl<'a> IrBuilder<'a> {
         self.emit(format!("{}:", start));
         self.rounds_free(&mut rounds);
         let (lines, allocas) = (lines..self.lines.len(), allocas..self.entry_allocas.len());
-        self.emit("  call void @ty_safepoint()".to_string());
+        self.emit_safepoint();
 
         self.again = Some(Again { start, params: slots, used: false });
         if ret_ty == "void" {

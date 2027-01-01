@@ -5,7 +5,7 @@
  *   WSDeque      Chase-Lev work-stealing deque (lock-free push/pop/steal).
  *   TyCoro       A task with its own 128 KB stack, see TyCtx in platform.h.
  *   SlabArena    The memory of a task (ty_mem.c).
- *   Preemption   A timer tick that compiled loops and ty_safepoint() look at.
+ *   Preemption   A timer tick that compiled code and ty_safepoint() look at.
  *   Channels     A ring buffer and queues of waiting tasks.
  */
 
@@ -228,7 +228,7 @@ static GlobalQueue global_queue;
 static int num_workers = 0;
 static _Atomic(int) sched_shutdown_flag;
 static _Atomic(int) active_coros;
-_Atomic(uint32_t) ty_preempt_tick; /* counts timer ticks; compiled loops look at it too */
+_Atomic(uint32_t) ty_preempt_tick; /* counts timer ticks; compiled code looks at it too */
 
 struct Select {
     TyCoro* coro;
@@ -752,7 +752,7 @@ void ty_safepoint(void) {
 
     uint32_t now = atomic_load_explicit(&ty_preempt_tick, memory_order_relaxed);
     uint32_t ticks = now - w->tick_seen;
-    if (ticks == 0) return; /* every loop iteration comes here: keep it cheap */
+    if (ticks == 0) return; /* another task may have used this tick */
     w->tick_seen = now;
 
     (void)ty_io_poll(); /* bounds IO latency while every worker is busy */

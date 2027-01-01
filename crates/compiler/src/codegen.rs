@@ -336,6 +336,18 @@ mod tests {
         assert!(defines.iter().all(|l| l.ends_with(") \"probe-stack\"=\"inline-asm\" {")));
     }
 
+    /// Calling the runtime each time made a function call twice as slow.
+    #[test]
+    fn functions_call_the_scheduler_only_when_its_clock_moved() {
+        let text = compile("fn f(n: Int32) -> Int32 { if n < 2 { return n; } return f(n - 1) + f(n - 2); }");
+        let body = text.split("\ndefine ").find(|f| f.contains("@f(i8* %task")).unwrap();
+        let lines: Vec<_> = body.lines().collect();
+        let calls: Vec<_> = (0..lines.len()).filter(|&i| lines[i].contains("@ty_safepoint(")).collect();
+        assert_eq!(calls.len(), 1, "{body}");
+        assert!(lines[calls[0] - 2].starts_with("tick_"), "{body}");
+        assert!(body.contains("bitcast i8* %task to i32*"), "{body}");
+    }
+
     #[test]
     fn large_array_literals_do_not_grow_the_stack_frame() {
         let items = vec!["[n, 1]"; 1000].join(", ");

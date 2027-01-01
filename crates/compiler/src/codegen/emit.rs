@@ -323,12 +323,12 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
-    /// Calls the scheduler only when its clock has moved on: short rounds are common.
-    fn emit_loop_safepoint(&mut self) {
+    /// At the start of each round and each function. Calls the scheduler only when its
+    /// clock has moved on: short ones are common. The last time is the first word of the task.
+    pub fn emit_safepoint(&mut self) {
         let (slot, now, last, moved) = (self.tmp(), self.tmp(), self.tmp(), self.tmp());
         let (call, go_on) = (self.label("tick"), self.label("tick_go_on"));
-        self.emit_alloca(&slot, "i32");
-        self.entry_allocas.push(format!("  store i32 0, i32* {}", slot));
+        self.emit(format!("  {} = bitcast i8* %task to i32*", slot));
         self.emit(format!("  {} = load atomic i32, i32* @ty_preempt_tick monotonic, align 4", now));
         self.emit(format!("  {} = load i32, i32* {}", last, slot));
         self.emit(format!("  {} = icmp ne i32 {}, {}", moved, now, last));
@@ -366,7 +366,7 @@ impl<'a> IrBuilder<'a> {
                     cond, body_lbl, end
                 ));
                 self.emit(format!("{}:", body_lbl));
-                self.emit_loop_safepoint();
+                self.emit_safepoint();
                 if !self.emit_block_stmts(body, ret_ty) {
                     self.emit(format!("  br label %{}", start));
                 }
@@ -416,7 +416,7 @@ impl<'a> IrBuilder<'a> {
                 ));
 
                 self.emit(format!("{}:", body_lbl));
-                self.emit_loop_safepoint();
+                self.emit_safepoint();
                 if !matches!(pattern.node, PatternKind::Wildcard) {
                     let elem_ptr_i8 = self.tmp();
                     self.emit(format!(
@@ -461,7 +461,7 @@ impl<'a> IrBuilder<'a> {
                 self.emit(format!("{}:", start));
                 self.rounds_free(&mut rounds);
                 if !self.emit_block_stmts(b, ret_ty) {
-                    self.emit_loop_safepoint();
+                    self.emit_safepoint();
                     self.emit(format!("  br label %{}", start));
                 }
                 self.emit(format!("{}:", end));

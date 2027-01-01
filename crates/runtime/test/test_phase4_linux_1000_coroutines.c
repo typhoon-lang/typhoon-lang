@@ -202,7 +202,7 @@ int main(void) {
     // co->arena available — this really does need its own arena here.
     SlabArena* main_arena = slab_arena_new();
     TyNetwork net = { 0 };
-    g_listen_port = 34567; // fixed ephemeral-range port; rerun risk if in use
+    g_listen_port = 24567; // fixed ephemeral-range port; rerun risk if in use
 
     TyResult_Listener_i32 listen_res;
     char addr[32];

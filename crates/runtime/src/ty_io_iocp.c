@@ -64,6 +64,7 @@
 #include "io_driver.h"
 #include "atomic.h"   /* _Atomic — singleton create-lock once-guard */
 #include "platform.h" /* TyMutex — guards the singleton create/destroy path */
+#include "ty_mem.h"   /* TyHandle */
 
 /* TyFile definition (must match ty_io.c) — needed for FILE_FLAG_OVERLAPPED
  * position tracking in iocp_submit and iocp_poll. Kept here to avoid

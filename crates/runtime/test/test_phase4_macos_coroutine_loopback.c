@@ -150,7 +150,7 @@ static int test_kqueue_accept_and_read(void) {
     memset(g_small_results, 0, sizeof(g_small_results));
     SlabArena* arena = slab_arena_new(); // no coroutine running yet at this scope
     TyNetwork net = { 0 };
-    int port = 34568;
+    int port = 24568;
 
     TyResult_Listener_i32 listen_res;
     char addr[32];
@@ -236,7 +236,7 @@ static int test_kqueue_1000_coroutines(void) {
     memset(g_scale_results, 0, sizeof(g_scale_results));
     SlabArena* arena = slab_arena_new(); // no coroutine running yet at this scope
     TyNetwork net = { 0 };
-    int port = 34569;
+    int port = 24569;
 
     TyResult_Listener_i32 listen_res;
     char addr[32];

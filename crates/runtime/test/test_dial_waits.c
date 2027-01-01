@@ -47,7 +47,12 @@ static void connects(void* task, void* arg) {
     __ty_rt__Socket__close(task, s.value);
     answered = 1;
 
-    for (int i = 0; i < 200; i++) {
+#ifdef _WIN32
+    int times = 3; /* Windows tries again for 2 seconds before it says so */
+#else
+    int times = 200;
+#endif
+    for (int i = 0; i < times; i++) {
         s = dial("127.0.0.1:30399"); /* nobody listens */
 #ifdef _WIN32
         CHECK(s.tag == 1 && s.err == WSAECONNREFUSED);

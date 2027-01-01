@@ -12,13 +12,52 @@ env:
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
+  # A push after a failed run only runs the jobs that failed. Once they pass, the
+  # next push runs everything again. Pull requests always run everything.
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      test: ${{ steps.pick.outputs.test }}
+      stress: ${{ steps.pick.outputs.stress }}
+      language: ${{ steps.pick.outputs.language }}
+    steps:
+      - id: pick
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          jobs='["Test (windows-2022)", "Test (ubuntu-latest)", "Test (macos-latest)", "language",
+            "Stress (address, ubuntu-latest)", "Stress (address, macos-latest)",
+            "Stress (thread, ubuntu-latest)", "Stress (thread, macos-latest)"]'
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            last=$(gh run list --workflow test.yml --branch "$GITHUB_REF_NAME" --event push --limit 20 --json databaseId,number,conclusion \
+              --jq "[.[] | select(.number < $GITHUB_RUN_NUMBER)][0] | select(.conclusion == \"failure\") | .databaseId") || last=
+            if [ -n "$last" ]; then
+              failed=$(gh run view "$last" --json jobs \
+                --jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .name]') || failed='[]'
+              # A name that is not in the list (a renamed job, or this one): run everything.
+              jobs=$(jq -cn --argjson all "$jobs" --argjson failed "$failed" \
+                'if $failed != [] and $failed - $all == [] then $failed else $all end')
+            fi
+          fi
+          echo "$jobs"
+          {
+            echo "test=$(jq -c '[.[] | capture("^Test \\((?<os>.*)\\)$").os]' <<< "$jobs")"
+            echo "stress=$(jq -c '[.[] | capture("^Stress \\((?<sanitizer>.*), (?<os>.*)\\)$")]' <<< "$jobs")"
+            echo "language=$(jq 'index("language") != null' <<< "$jobs")"
+          } >> "$GITHUB_OUTPUT"
+
   test:
-    name: Test
+    name: Test (${{ matrix.os }})
+    needs: plan
+    if: needs.plan.outputs.test != '[]'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.plan.outputs.test) }}
     steps:
       - uses: actions/checkout@v7
 
@@ -162,6 +201,8 @@ jobs:
   # for memory errors or data races. The seed is new in every run and printed.
   # Formal models, fuzzing, ergonomics, and benchmarks. See tests/README.md.
   language:
+    needs: plan
+    if: needs.plan.outputs.language == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -207,14 +248,15 @@ jobs:
           { echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) processors, Linux $(uname -r)"; echo; python3 tests/perf/run.py; } | tee -a "$GITHUB_STEP_SUMMARY"
 
   stress:
-    name: Stress (${{ matrix.sanitizer }})
+    name: Stress (${{ matrix.sanitizer }}, ${{ matrix.os }})
+    needs: plan
+    if: needs.plan.outputs.stress != '[]'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        sanitizer: [address, thread]
+        include: ${{ fromJSON(needs.plan.outputs.stress) }}
     env:
       ASAN_OPTIONS: detect_leaks=0
       TSAN_OPTIONS: halt_on_error=1

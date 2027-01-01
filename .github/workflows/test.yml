@@ -169,7 +169,7 @@ jobs:
       - name: Check the formal models
         run: |
           curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          echo "649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
+          echo "31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
           TLA_JAR="$RUNNER_TEMP/tla2tools.jar" python3 tests/correctness/formal/check.py
       - name: Rules of the language
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

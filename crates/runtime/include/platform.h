@@ -5,7 +5,7 @@
  * - Virtual memory (mmap / VirtualAlloc)
  * - Threads (pthread / CreateThread)
  * - Thread-local (__thread / __declspec(thread))
- * - Mutex (pthread_mutex / CRITICAL_SECTION)
+ * - Mutex (pthread_mutex / SRWLOCK)
  * - Coroutine ctx (ucontext / Fiber)
  * - Sleep (nanosleep / Sleep)
  * - CPU count (sysconf / GetSystemInfo)
@@ -435,18 +435,17 @@ static inline void ty_thread_join(TyThread t) {
 }
 
 /* ── mutex ───────────────────────────────────────────────────────────────── */
-typedef CRITICAL_SECTION TyMutex;
+typedef SRWLOCK TyMutex; /* not CRITICAL_SECTION: that one has no static initialiser */
 typedef CONDITION_VARIABLE TyCond;
 static inline void ty_cond_init(TyCond* c) { InitializeConditionVariable(c); }
-static inline void ty_cond_wait(TyCond* c, TyMutex* m) { SleepConditionVariableCS(c, m, INFINITE); }
+static inline void ty_cond_wait(TyCond* c, TyMutex* m) { SleepConditionVariableSRW(c, m, INFINITE, 0); }
 static inline void ty_cond_signal(TyCond* c) { WakeConditionVariable(c); }
 static inline void ty_cond_broadcast(TyCond* c) { WakeAllConditionVariable(c); }
-/* No static initialiser equivalent on Windows — always call ty_mutex_init. */
-#define TY_MUTEX_INIT {0}
-static inline void ty_mutex_init(TyMutex* m) { InitializeCriticalSection(m); }
-static inline void ty_mutex_lock(TyMutex* m) { EnterCriticalSection(m); }
-static inline void ty_mutex_unlock(TyMutex* m) { LeaveCriticalSection(m); }
-static inline void ty_mutex_destroy(TyMutex* m) { DeleteCriticalSection(m); }
+#define TY_MUTEX_INIT SRWLOCK_INIT
+static inline void ty_mutex_init(TyMutex* m) { InitializeSRWLock(m); }
+static inline void ty_mutex_lock(TyMutex* m) { AcquireSRWLockExclusive(m); }
+static inline void ty_mutex_unlock(TyMutex* m) { ReleaseSRWLockExclusive(m); }
+static inline void ty_mutex_destroy(TyMutex* m) { (void)m; }
 
 /* ── coroutine context (Windows Fibers) ──────────────────────────────────── */
 /*

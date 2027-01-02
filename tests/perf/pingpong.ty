@@ -13,8 +13,8 @@ fn echo(ping: ref chan<Int32>, pong: ref chan<Int32>) {
 
 // Two tasks pass one number back and forth 100,000 times.
 fn main() -> Int32 {
-  let ping: ref chan<Int32> = chan<Int32>()
-  let pong: ref chan<Int32> = chan<Int32>()
+  let ping: ref chan<Int32> = chan<Int32>(1)
+  let pong: ref chan<Int32> = chan<Int32>(1)
   conc { echo(ping, pong); }
   let mut value = 0
   let mut i = 0

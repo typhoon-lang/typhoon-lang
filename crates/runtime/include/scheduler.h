@@ -56,7 +56,8 @@ typedef struct Worker {
 	TyCtx host_ctx; /* the thread it came from */
 	uint32_t sched_tick; /* picks made by this worker, see sched_next_coro */
 	uint32_t tick_seen, ticks_used; /* of ty_preempt_tick, by the current task */
-	int searching; /* woken to look for work, see "idle workers" in scheduler.c */
+	int polling; /* blocked in the I/O backend */
+	int searching; /* looks for work on behalf of all, see "idle workers" in scheduler.c */
 	TyIoOp* pending_op; /* see ty_io_park */
 } Worker;
 
@@ -136,6 +137,7 @@ void ty_io_wake_coro(void* coro, int64_t result);
 /* ── channels ────────────────────────────────────────────────────────────── */
 
 /* A channel with room for `cap` elements; with 0 a sender waits for a receiver.
+ * It takes memory only for as many as have waited in it at one time.
  * It is freed by the last ty_chan_release(). */
 struct TyChan* ty_chan_new(size_t elem_size, size_t cap);
 void ty_chan_release(struct TyChan* chan);

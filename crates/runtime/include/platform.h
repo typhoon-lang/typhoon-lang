@@ -143,17 +143,48 @@ static inline int ty_thread_create(TyThread* t, void*(*fn)(void*), void* arg) {
 static inline void ty_thread_join(TyThread t) { pthread_join(t, NULL); }
 
 /* ── mutex ───────────────────────────────────────────────────────────────── */
+static inline void ty_cpu_relax(void) {
+#if defined(__aarch64__)
+	__asm__ volatile("isb"); /* `yield` does nothing on most of these */
+#else
+	__builtin_ia32_pause();
+#endif
+}
+
+#ifdef __APPLE__
+/* A pthread mutex goes to the kernel as soon as two threads want it. */
+#include <os/lock.h>
+typedef os_unfair_lock TyMutex;
+#define TY_MUTEX_INIT OS_UNFAIR_LOCK_INIT
+static inline void ty_mutex_init(TyMutex* m) { *m = OS_UNFAIR_LOCK_INIT; }
+static inline void ty_mutex_lock(TyMutex* m) {
+	for (int i = 0; i < 40; i++) {
+		if (os_unfair_lock_trylock(m)) return;
+		for (int k = i < 5 ? 1 << i : 32; k > 0; k--) ty_cpu_relax();
+	}
+	os_unfair_lock_lock(m);
+}
+static inline void ty_mutex_unlock(TyMutex* m) { os_unfair_lock_unlock(m); }
+static inline void ty_mutex_destroy(TyMutex* m) { (void)m; }
+#else
 typedef pthread_mutex_t TyMutex;
 #define TY_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
 static inline void ty_mutex_init(TyMutex* m) { pthread_mutex_init(m, NULL); }
 static inline void ty_mutex_lock(TyMutex* m) { pthread_mutex_lock(m); }
 static inline void ty_mutex_unlock(TyMutex* m) { pthread_mutex_unlock(m); }
+static inline void ty_mutex_destroy(TyMutex* m) { pthread_mutex_destroy(m); }
+#endif
+
+/* The only kind of mutex to use with a TyCond. */
+typedef pthread_mutex_t TyCondMutex;
+static inline void ty_cond_mutex_init(TyCondMutex* m) { pthread_mutex_init(m, NULL); }
+static inline void ty_cond_mutex_lock(TyCondMutex* m) { pthread_mutex_lock(m); }
+static inline void ty_cond_mutex_unlock(TyCondMutex* m) { pthread_mutex_unlock(m); }
 typedef pthread_cond_t TyCond;
 static inline void ty_cond_init(TyCond* c) { pthread_cond_init(c, NULL); }
-static inline void ty_cond_wait(TyCond* c, TyMutex* m) { pthread_cond_wait(c, m); }
+static inline void ty_cond_wait(TyCond* c, TyCondMutex* m) { pthread_cond_wait(c, m); }
 static inline void ty_cond_signal(TyCond* c) { pthread_cond_signal(c); }
 static inline void ty_cond_broadcast(TyCond* c) { pthread_cond_broadcast(c); }
-static inline void ty_mutex_destroy(TyMutex* m) { pthread_mutex_destroy(m); }
 
 /* ── stack switching, in ty_ctx.S ────────────────────────────────────────────
  *
@@ -386,10 +417,13 @@ static inline void ty_thread_join(TyThread t) {
 }
 
 /* ── mutex ───────────────────────────────────────────────────────────────── */
+static inline void ty_cpu_relax(void) { YieldProcessor(); }
+
 typedef SRWLOCK TyMutex; /* not CRITICAL_SECTION: that one has no static initialiser */
+typedef SRWLOCK TyCondMutex;
 typedef CONDITION_VARIABLE TyCond;
 static inline void ty_cond_init(TyCond* c) { InitializeConditionVariable(c); }
-static inline void ty_cond_wait(TyCond* c, TyMutex* m) { SleepConditionVariableSRW(c, m, INFINITE, 0); }
+static inline void ty_cond_wait(TyCond* c, TyCondMutex* m) { SleepConditionVariableSRW(c, m, INFINITE, 0); }
 static inline void ty_cond_signal(TyCond* c) { WakeConditionVariable(c); }
 static inline void ty_cond_broadcast(TyCond* c) { WakeAllConditionVariable(c); }
 #define TY_MUTEX_INIT SRWLOCK_INIT
@@ -397,6 +431,9 @@ static inline void ty_mutex_init(TyMutex* m) { InitializeSRWLock(m); }
 static inline void ty_mutex_lock(TyMutex* m) { AcquireSRWLockExclusive(m); }
 static inline void ty_mutex_unlock(TyMutex* m) { ReleaseSRWLockExclusive(m); }
 static inline void ty_mutex_destroy(TyMutex* m) { (void)m; }
+static inline void ty_cond_mutex_init(TyCondMutex* m) { ty_mutex_init(m); }
+static inline void ty_cond_mutex_lock(TyCondMutex* m) { ty_mutex_lock(m); }
+static inline void ty_cond_mutex_unlock(TyCondMutex* m) { ty_mutex_unlock(m); }
 
 /* ── coroutine context (Windows Fibers) ──────────────────────────────────── */
 /* A fiber has its own stack and saves its registers itself. The thread a worker

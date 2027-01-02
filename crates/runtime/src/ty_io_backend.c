@@ -44,6 +44,12 @@ int64_t ty_io_run(TyIoOp* op) {
     /* Always ready, but kqueue never says so at the end of the file. */
     struct stat st;
     if (op->file && fstat((int)op->fd, &st) == 0 && S_ISREG(st.st_mode)) return ty_io_try(op);
+    /* There is nearly always room, and sockets are non-blocking. Not on Linux: io_uring
+     * writes for half the time in the kernel. */
+    if (op->type == TY_IO_OP_WRITE && !op->file) {
+        int64_t n = ty_io_try(op);
+        if (n != -EAGAIN) return n;
+    }
 #endif
 #ifndef _WIN32
     if (op->type == TY_IO_OP_ACCEPT) {

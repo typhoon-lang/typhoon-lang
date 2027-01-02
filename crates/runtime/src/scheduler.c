@@ -43,7 +43,7 @@
 #define MAX_WORKERS       64
 #define SIGPROF_HZ        100 /* preemption ticks per second         */
 #define PREEMPT_BUDGET    2   /* safepoint ticks before forced yield  */
-#define STEAL_RETRIES     4 /* steal attempts before sleeping       */
+#define SEARCH_ROUNDS     10 /* looks of the searcher before it sleeps; 60 slow Linux down */
 
 /* ── hard abort ──────────────────────────────────────────────────────────── */
 
@@ -54,7 +54,7 @@ static void sched_abort(const char* msg) {
 
 /* Chaos builds (-DTY_CHAOS=1) stall at the points where a race window opens. */
 #if defined(TY_CHAOS) && defined(_WIN32) /* Sleep takes 1 to 16 ms there */
-#  define TY_CHAOS_POINT() do { if ((ty_rand() & 15u) == 0) for (int i_ = 0; i_ < 1000; i_++) YieldProcessor(); } while (0)
+#  define TY_CHAOS_POINT() do { if ((ty_rand() & 15u) == 0) for (int i_ = 0; i_ < 1000; i_++) ty_cpu_relax(); } while (0)
 #elif defined(TY_CHAOS)
 #  define TY_CHAOS_POINT() do { if ((ty_rand() & 15u) == 0) ty_sleep_ns(20000); } while (0)
 #else
@@ -541,11 +541,17 @@ static TyCoro* global_queue_pop(void) {
  * At most one worker is woken at a time, as a searcher, and nobody else is woken
  * while there is one. A searcher that finds work wakes the next (idle_leave); one
  * that finds none stops searching before its own last look. So work added while
- * it searched is seen either way. */
+ * it searched is seen either way.
+ *
+ * A task that is alone in a queue was most likely woken by the one that runs there
+ * and is about to wait, so its worker gets to it at once. The searcher leaves it for
+ * some microseconds, and then takes it. Other workers leave it to the searcher, also
+ * in their last look. A worker that runs out of work becomes the searcher itself if
+ * there is none. tests/correctness/formal/Idle.tla has all of this. */
 static _Atomic(int) io_waits; /* tasks that wait for I/O */
 
 static struct {
-    TyMutex lock;
+    TyCondMutex lock;
     TyCond cond;
     Worker* poller;
     int sleepers, tokens;    /* waiting on cond; of those, told to wake up */
@@ -558,7 +564,7 @@ static struct {
 } idle;
 
 static void idle_init(void) {
-    ty_mutex_init(&idle.lock);
+    ty_cond_mutex_init(&idle.lock);
     ty_cond_init(&idle.cond);
     idle.poller = NULL;
     idle.sleepers = idle.tokens = idle.interrupted = 0;
@@ -580,7 +586,7 @@ static void idle_wake_one(void) {
     int none = 0;
     if (!atomic_compare_exchange_strong_explicit(&idle.searching, &none, 1,
             memory_order_seq_cst, memory_order_relaxed)) return;
-    ty_mutex_lock(&idle.lock);
+    ty_cond_mutex_lock(&idle.lock);
     if (idle.tokens < idle.sleepers) {
         idle.tokens++;
         ty_cond_signal(&idle.cond);
@@ -591,12 +597,12 @@ static void idle_wake_one(void) {
         atomic_fetch_sub_explicit(&idle.searching, 1, memory_order_seq_cst);
         atomic_fetch_add_explicit(&idle.seq, 1, memory_order_seq_cst);
     }
-    ty_mutex_unlock(&idle.lock);
+    ty_cond_mutex_unlock(&idle.lock);
 }
 
 /* For what every idle worker must notice: shutdown, and the last coroutine. */
 static void idle_wake_all(void) {
-    ty_mutex_lock(&idle.lock);
+    ty_cond_mutex_lock(&idle.lock);
     /* `seq`, not tokens: a worker that wakes and sleeps again would take the
      * token of one that has not run yet. */
     atomic_fetch_add_explicit(&idle.seq, 1, memory_order_seq_cst);
@@ -605,7 +611,7 @@ static void idle_wake_all(void) {
         atomic_fetch_add_explicit(&idle.searching, 1, memory_order_seq_cst);
         idle_interrupt_poller();
     }
-    ty_mutex_unlock(&idle.lock);
+    ty_cond_mutex_unlock(&idle.lock);
 }
 
 /* Call after adding work. */
@@ -617,11 +623,13 @@ static void idle_notify(void) {
         idle_wake_one();
 }
 
-static int any_queue_has_work(void) {
+static int any_queue_above(long size) {
     for (int i = 0; i < num_workers; i++)
-        if (deque_size(&workers[i].deque) > 0) return 1;
+        if (deque_size(&workers[i].deque) > size) return 1;
     return global_queue_has_work();
 }
+
+static int any_queue_has_work(void) { return any_queue_above(0); }
 
 static int idle_stop_searching(Worker* w) {
     if (!w->searching) return 0;
@@ -679,18 +687,22 @@ static void idle_wait(Worker* w, _Atomic(int)* stop, int stop_at) {
     atomic_fetch_add_explicit(&idle.count, 1, memory_order_seq_cst);
     int seq = atomic_load_explicit(&idle.seq, memory_order_seq_cst);
     atomic_thread_fence(memory_order_seq_cst);
-    if (atomic_load_explicit(stop, memory_order_seq_cst) != stop_at && !any_queue_has_work()) {
+    /* First whether there is a searcher: it looks at every queue after it stops. */
+    int leave = atomic_load_explicit(&idle.searching, memory_order_seq_cst) > 0;
+    if (atomic_load_explicit(stop, memory_order_seq_cst) != stop_at && !any_queue_above(leave)) {
         TY_CHAOS_POINT();
         if (all_tasks_wait()) report_deadlock();
-        ty_mutex_lock(&idle.lock);
+        ty_cond_mutex_lock(&idle.lock);
         if (atomic_load_explicit(&idle.seq, memory_order_seq_cst) != seq) {
             /* something happened meanwhile: look again */
         } else if (!idle.poller) {
             idle.poller = w;
             atomic_store_explicit(&idle.unpolled, 0, memory_order_relaxed);
-            ty_mutex_unlock(&idle.lock);
+            ty_cond_mutex_unlock(&idle.lock);
+            w->polling = 1;
             ty_io_backend->poll(ty_io_backend, ty_io_wake_coro, 1);
-            ty_mutex_lock(&idle.lock);
+            w->polling = 0;
+            ty_cond_mutex_lock(&idle.lock);
             idle.poller = NULL;
             atomic_store_explicit(&idle.unpolled, 1, memory_order_relaxed);
             w->searching = idle.interrupted;
@@ -705,7 +717,7 @@ static void idle_wait(Worker* w, _Atomic(int)* stop, int stop_at) {
                 w->searching = 1;
             }
         }
-        ty_mutex_unlock(&idle.lock);
+        ty_cond_mutex_unlock(&idle.lock);
     }
     /* In this order, and before taking work: see all_tasks_wait(). */
     atomic_fetch_sub_explicit(&idle.count, 1, memory_order_seq_cst);
@@ -718,6 +730,7 @@ static void sched_push(TyCoro* co) {
     Worker* w = current_worker();
     if (w) deque_push(&w->deque, co);
     else   global_queue_push(co);
+    if (w && w->polling) return; /* it runs one next, and idle_leave() sees to the rest */
     idle_notify();
 }
 
@@ -759,15 +772,29 @@ static TyCoro* sched_next_coro(Worker* w) {
     co = global_queue_pop();
     if (co) return co;
 
-    /* 3. Steal: from the neighbours first, which often share a cache with us,
-     *    then from anybody. */
-    for (int i = 0; i < 2 + STEAL_RETRIES; i++) {
-        int from = i == 0 ? (w->id + 1) % num_workers
-                 : i == 1 ? (w->id - 1 + num_workers) % num_workers
-                 : (int)(ty_rand() % (uint32_t)num_workers);
-        if (from == w->id) continue;
-        co = (TyCoro*)deque_steal(&workers[from].deque);
-        if (co) return co;
+    /* 3. Steal. For a task that is alone, see "idle workers". */
+    int others = num_workers - 1 - atomic_load_explicit(&idle.count, memory_order_relaxed);
+    int none = 0;
+    if (!w->searching && others > 0 &&
+        atomic_load_explicit(&idle.searching, memory_order_relaxed) == 0 &&
+        atomic_compare_exchange_strong_explicit(&idle.searching, &none, 1,
+            memory_order_seq_cst, memory_order_relaxed))
+        w->searching = 1;
+    for (int round = w->searching && others > 0 ? SEARCH_ROUNDS : 1; round > 0; round--) {
+        int leave = round > 1 || !w->searching;
+        for (int i = 1; i < num_workers; i++) {
+            WSDeque* dq = &workers[(w->id + i) % num_workers].deque;
+            if (deque_size(dq) <= leave || !(co = (TyCoro*)deque_steal(dq))) continue;
+            /* Half of them, or every task would be a fight over the same queue. */
+            for (long n = deque_size(dq) / 2; n > 0; n--) {
+                TyCoro* more = (TyCoro*)deque_steal(dq);
+                if (!more) break;
+                deque_push(&w->deque, more);
+            }
+            return co;
+        }
+        if ((co = global_queue_pop())) return co;
+        if (round > 1) for (int i = 0; i < 10; i++) ty_cpu_relax();
     }
     return NULL;
 }

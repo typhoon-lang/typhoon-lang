@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 # Model, and perhaps which size of it: its constants, the constants that each switch a bug on, liveness property.
 MODELS = {
     "Park": ("Workers = {w1, w2, w3}\nRounds = 3", ["EnqueueEarly", "DropFailure"], "Ends"),
-    "Idle": ("Main = m\nWorkers = {w1}\nProducers = {p1, p2}\nNobody = nobody", ["SkipLastLook", "SkipLeft", "LeaveSearching"], None),
+    "Idle": ("Main = m\nWorkers = {w1}\nProducers = {p1, p2}\nNobody = nobody", ["SkipLastLook", "LeaveAnyway", "SkipLeft", "LeaveSearching"], None),
     "Idle small": ("Main = m\nWorkers = {w1}\nProducers = {p1}\nNobody = nobody", ["WakerCounts"], "AllDone"),
     "Channel": ("Tasks = {t1, t2, t3, t4}\nMaxSends = 3", ["CountLate"], None),
     "Queue": ("Senders = {s1, s2}\nReceivers = {r1, r2}\nEach = 2\nCap = 1", ["NoMoveUp"], "Ends"),

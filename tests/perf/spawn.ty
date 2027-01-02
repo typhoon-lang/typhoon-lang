@@ -4,7 +4,7 @@ use std::option::Some;
 
 // 100 rounds of starting 500 tasks and waiting for all of them.
 fn main() -> Int32 {
-  let done: ref chan<Int32> = chan<Int32>()
+  let done: ref chan<Int32> = chan<Int32>(500)
   let mut total = 0
   let mut round = 0
   while round < 100 {

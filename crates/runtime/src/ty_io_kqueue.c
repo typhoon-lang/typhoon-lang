@@ -46,7 +46,9 @@ static void kq_interrupt(TyIoBackend* base) {
 static int kq_poll(TyIoBackend* base, TySchedWakeFn wake, int block) {
     struct kevent64_s events[MAX_EVENTS];
     struct timespec now = { 0, 0 };
-    int n = kevent64(((KqBackend*)base)->kq, NULL, 0, events, MAX_EVENTS, 0, block ? NULL : &now);
+    int n = kevent64(((KqBackend*)base)->kq, NULL, 0, events, MAX_EVENTS, 0, &now);
+    /* Only now: a thread that sleeps takes some 5 us to run again. */
+    if (n == 0 && block) n = kevent64(((KqBackend*)base)->kq, NULL, 0, events, MAX_EVENTS, 0, NULL);
 
     for (int i = 0; i < n; i++) {
         if (events[i].filter == EVFILT_USER) {

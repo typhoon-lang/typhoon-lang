@@ -53,7 +53,9 @@ static void sched_abort(const char* msg) {
 }
 
 /* Chaos builds (-DTY_CHAOS=1) stall at the points where a race window opens. */
-#ifdef TY_CHAOS
+#if defined(TY_CHAOS) && defined(_WIN32) /* Sleep takes 1 to 16 ms there */
+#  define TY_CHAOS_POINT() do { if ((ty_rand() & 15u) == 0) for (int i_ = 0; i_ < 1000; i_++) YieldProcessor(); } while (0)
+#elif defined(TY_CHAOS)
 #  define TY_CHAOS_POINT() do { if ((ty_rand() & 15u) == 0) ty_sleep_ns(20000); } while (0)
 #else
 #  define TY_CHAOS_POINT() ((void)0)

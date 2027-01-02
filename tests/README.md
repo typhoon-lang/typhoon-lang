@@ -39,6 +39,11 @@ Build first: `cargo build && cargo build -p typhoon-stdlib && cargo build --rele
 - Unit and stress tests stay in the crates that build them:
   `cargo test -p typhoon-compiler` and `cargo test -p typhoon-runtime -- --test-threads=1`
   (sources in `crates/runtime/test/`).
+  `script/stress.sh SEED [address|thread]` builds the stress tests to stall at random inside
+  race windows, and looks for memory errors or data races. Windows has only the stalls.
+
+CI (`.github/workflows/test.yml`) uses one machine each for Linux, macOS and Windows. Formal
+models, fuzzing, ergonomics and benchmarks do not depend on the system: Linux only.
 
 ## Fuzzing
 

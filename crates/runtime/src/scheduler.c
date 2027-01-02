@@ -1060,11 +1060,6 @@ struct TyChan* ty_chan_new(size_t elem_size, size_t cap) {
     ch->cap = cap;
     atomic_init(&ch->refs, 1);
     atomic_init(&ch->holds, CHAN_HOLDS_NOTHING);
-    if (cap > 0) {
-        ch->buf = (char*)calloc(cap, elem_size);
-        if (!ch->buf)
-            sched_abort("ty_chan_new: alloc buf failed");
-    }
 
     ty_mutex_lock(&all_chans_lock);
     ch->all_next = all_chans_head;
@@ -1086,11 +1081,32 @@ static void msg_free(struct TyChan* ch, const void* elem) {
     }
 }
 
+static size_t chan_next(struct TyChan* ch, size_t i) { return i + 1 == ch->room ? 0 : i + 1; }
+
+/* For a full buffer, with ch->lock held.
+ * shortcut: it never shrinks, free it when empty if channels live long after a burst. */
+static void chan_grow(struct TyChan* ch) {
+    size_t room = ch->room ? ch->room * 2 : 16;
+    if (room > ch->cap) room = ch->cap;
+    char* buf = (char*)malloc(room * ch->elem_size);
+    if (!buf) sched_abort("chan: no memory for the values that wait in it");
+    size_t first = (ch->room - ch->head) * ch->elem_size; /* up to the end, then from the start */
+    if (ch->len > 0) {
+        memcpy(buf, ch->buf + ch->head * ch->elem_size, first);
+        memcpy(buf + first, ch->buf, ch->head * ch->elem_size);
+    }
+    free(ch->buf);
+    ch->buf = buf;
+    ch->room = room;
+    ch->head = 0;
+    ch->tail = ch->len;
+}
+
 /* Nobody can reach the channel any more, so nobody is waiting on it either. */
 static void chan_free(struct TyChan* ch) {
     for (; ch->len > 0; ch->len--) {
         msg_free(ch, ch->buf + ch->head * ch->elem_size);
-        ch->head = (ch->head + 1) % ch->cap;
+        ch->head = chan_next(ch, ch->head);
     }
     ty_mutex_destroy(&ch->lock);
     free(ch->buf);
@@ -1195,8 +1211,9 @@ static int chan_put(struct TyChan* ch, const void* elem, TyCoro** wake) {
         return 1;
     }
     if (ch->len == ch->cap) return 0;
+    if (ch->len == ch->room) chan_grow(ch);
     memcpy(ch->buf + ch->tail * ch->elem_size, elem, ch->elem_size);
-    ch->tail = (ch->tail + 1) % ch->cap;
+    ch->tail = chan_next(ch, ch->tail);
     ch->len++;
     chan_wake_watchers(ch);
     return 1;
@@ -1216,7 +1233,7 @@ static int chan_take(struct TyChan* ch, void* out, TyCoro** wake) {
     if (ch->len > 0) {
         free_slot = ch->buf + ch->head * ch->elem_size;
         memcpy(out, free_slot, ch->elem_size);
-        ch->head = (ch->head + 1) % ch->cap;
+        ch->head = chan_next(ch, ch->head);
         ch->len--;
     }
     if (s) {
@@ -1225,7 +1242,7 @@ static int chan_take(struct TyChan* ch, void* out, TyCoro** wake) {
         s->ok = 1;
         *wake = s->coro;
         if (ch->cap > 0) { /* the buffer was full, so the slot just freed is the tail */
-            ch->tail = (ch->tail + 1) % ch->cap;
+            ch->tail = chan_next(ch, ch->tail);
             ch->len++;
         }
     }

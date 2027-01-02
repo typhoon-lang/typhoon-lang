@@ -968,7 +968,7 @@ impl<'a> IrBuilder<'a> {
 
     fn emit_chan_new(&mut self, elem_ty: &str, args: &[Expression]) -> String {
         // Buffered unless it says otherwise, so that a producer can finish before anyone receives.
-        let cap = args.first().map_or("64".to_string(), |cap| self.emit_as(cap, "i64"));
+        let cap = args.first().map_or("4096".to_string(), |cap| self.emit_as(cap, "i64"));
         let slot_size = self.chan_slot_size(elem_ty);
         let task = self.emit_task_load();
         let tmp = self.tmp();

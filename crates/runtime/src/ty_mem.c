@@ -24,7 +24,8 @@
  */
 
 #define ARENA_PAGE_SIZE  (4 * 1024 * 1024) /* 4 MiB per bump page */
-#define SMALL_PAGE_SIZE  (16 * 1024)       /* for slab_arena_new_small        */
+#define SMALL_PAGE_SIZE  512               /* for slab_arena_new_small        */
+#define HEAP_PAGE_MAX    (16 * 1024)       /* it grows to this, from malloc   */
 #define NUM_SIZE_CLASSES 8
 #define LARGE_THRESHOLD  1024              /* bytes; above → oversized         */
 
@@ -91,7 +92,9 @@ typedef struct BumpPage {
 
 static BumpPage* bump_page_new(size_t capacity, int small) {
     size_t total = sizeof(BumpPage) + capacity;
-    BumpPage* pg = (BumpPage*)vm_reserve(total);
+    /* Thousands of messages can wait in a channel. The system gives whole pages only. */
+    BumpPage* pg = (BumpPage*)(total <= HEAP_PAGE_MAX ? malloc(total) : vm_reserve(total));
+    if (!pg) ty_abort();
     /* With 2 MB pages every task would cost 2 MB. A task that outgrows this
      * page can use them, but not for what a loop keeps, which is often little
      * and moves often. Small arenas (messages) are never big enough. */
@@ -100,6 +103,12 @@ static BumpPage* bump_page_new(size_t capacity, int small) {
     pg->bump_ptr = (uint8_t*)(pg + 1);
     pg->end      = pg->bump_ptr + capacity;
     return pg;
+}
+
+static void bump_page_free(BumpPage* pg) {
+    size_t total = (size_t)(pg->end - (uint8_t*)pg);
+    if (total <= HEAP_PAGE_MAX) free(pg);
+    else ty_vm_free(pg, total);
 }
 
 /* ── oversized block header ───────────────────────────────────────────────────
@@ -264,12 +273,12 @@ void slab_arena_free(SlabArena* arena) {
         ty_vm_free(o, o->total_size);
     }
 
-    if (arena->spare) ty_vm_free(arena->spare, (size_t)(arena->spare->end - (uint8_t*)arena->spare));
+    if (arena->spare) bump_page_free(arena->spare);
     BumpPage* first = arena->first_page;
     BumpPage* pg = arena->current_page;
     while (pg != first) { /* the oldest page: the caller's, or NULL after ours */
         BumpPage* next = pg->next;
-        ty_vm_free(pg, (size_t)(pg->end - (uint8_t*)pg));
+        bump_page_free(pg);
         pg = next;
     }
 }
@@ -292,6 +301,7 @@ static void* arena_bump_raw(SlabArena* arena, size_t size, size_t align) {
     if (p) return p;
 
     /* page full — chain a new one */
+    if (arena->page_size < HEAP_PAGE_MAX) arena->page_size *= 2;
     size_t new_cap = arena->page_size - sizeof(BumpPage);
     if (size + align + COOKIE_SIZE > new_cap)
         new_cap = size + align + COOKIE_SIZE;
@@ -843,7 +853,7 @@ static size_t free_end(SlabArena* arena, TyRounds* r) {
             continue;
         }
 #endif
-        ty_vm_free(pg, (size_t)(pg->end - (uint8_t*)pg));
+        bump_page_free(pg);
     }
     for (size_t i = 0; i < m->n_ranges; i++) {
         if (m->ranges[i].start != (uint8_t*)r->start) continue;

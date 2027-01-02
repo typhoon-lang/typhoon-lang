@@ -411,8 +411,8 @@ mod tests {
         let text = compile("struct M { id: Int32, name: Str } fn main() -> Int32 { let ms: ref chan<M> = chan<M>(); let ns: ref chan<Int32> = chan<Int32>(); let s = \"a\"; let n = 1; conc { ms.send(M { id: 1, name: s }); } conc { ns.send(n); } conc { let m = n; } return 0; }");
         assert!(text.contains("define void @__ty_copy_struct_M(i8* %task, i8* %slot)"));
         assert!(text.contains("void (i8*, i8*)* @__ty_copy_struct_M)"));
-        assert!(text.contains(", i64 24, i64 64)"), "message plus its memory");
-        assert!(text.contains(", i64 4, i64 64)"));
+        assert!(text.contains(", i64 24, i64 4096)"), "message plus its memory");
+        assert!(text.contains(", i64 4, i64 4096)"));
         assert!(text.contains("call i32 @ty_chan_send(i8*"), "numbers are not copied");
         assert!(text.contains(", void (i8*, i8*)* null)"), "nor captures without pointers");
     }
@@ -463,10 +463,10 @@ mod tests {
     fn channels_are_sized_by_the_type_they_are_created_with() {
         for create in ["let c = chan<Str>();", "let c: ref chan<Str> = chan<Str>();", "let c: ref chan<Str> = chan();"] {
             let text = compile(&format!("fn main() -> Int32 {{ {create} c.send(\"a\"); return 0; }}"));
-            assert!(text.contains(", i64 16, i64 64)"), "{create}");
+            assert!(text.contains(", i64 16, i64 4096)"), "{create}");
         }
         let text = compile("fn main() -> Int32 { let c = chan<Int64>(); return 0; }");
-        assert!(text.contains(", i64 8, i64 64)"));
+        assert!(text.contains(", i64 8, i64 4096)"));
     }
 
     #[test]

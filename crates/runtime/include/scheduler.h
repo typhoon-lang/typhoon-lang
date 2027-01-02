@@ -79,6 +79,7 @@ struct TyChan {
 	TyMutex lock;
 	size_t elem_size;
 	size_t cap;
+	size_t room; /* of buf, which grows up to cap */
 	size_t len;
 	size_t head;
 	size_t tail;

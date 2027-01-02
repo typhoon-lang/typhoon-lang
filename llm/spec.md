@@ -972,10 +972,10 @@ Scheduling is cooperative at I/O operations (blocked `chan.recv()`, blocked `cha
 
 ### Channels
 
-`chan<T>` is a typed, bounded channel. Sending copies a value, and gives away a thing with one owner. Without a capacity it has room for 64 messages.
+`chan<T>` is a typed, bounded channel. Sending copies a value, and gives away a thing with one owner. Without a capacity it has room for 4,096 messages. The capacity is a limit, not a size: a channel takes memory for the messages that wait in it, so a large one costs nothing while it is empty. A sender waits when the channel is full.
 
 ```typhoon
-let ch = chan<Int32>()           // room for 64
+let ch = chan<Int32>()           // room for 4,096
 let ch = chan<Int32>(16)         // room for 16
 let ch = chan<Int32>(0)          // no room: send waits until somebody receives
 

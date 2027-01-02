@@ -1,0 +1,28 @@
+namespace main
+use std::option::Some;
+use std::result::Ok;
+use std::result::Err;
+use std::buf::Buf;
+use std::io::Stdout;
+use std::io::open;
+
+struct P { x: Float64, y: Float64, v: Float64, id: Int32 }
+fn step(p: P) -> P { return P { x: p.x + p.v, y: p.y - p.v, v: p.v, id: p.id }; }
+fn main() -> Int32 {
+  let mut ps: [P] = []
+  let mut i = 0
+  while i < 1000 { ps += P { x: 0.0, y: 0.0, v: 1.0, id: i }; i += 1 }
+  let mut r = 0
+  while r < 10000 {
+    let mut j = 0
+    while j < 1000 {
+      let Some(p) = ps[j] else { return 1; };
+      ps[j] = step(p)
+      j += 1
+    }
+    r += 1
+  }
+  let Some(q) = ps[7] else { return 1; };
+  if q.x == 10000.0 { return 0; }
+  return 2;
+}

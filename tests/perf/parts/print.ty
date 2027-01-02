@@ -1,0 +1,9 @@
+namespace main
+use std::option::Some;
+use std::result::Ok;
+use std::result::Err;
+use std::buf::Buf;
+use std::io::Stdout;
+use std::io::open;
+
+fn main() -> Int32 { let out = Stdout{}; let mut i = 0; while i < 500000 { out.println("line {i}"); i += 1 } return 0; }

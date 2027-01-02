@@ -1,0 +1,38 @@
+namespace main
+use std::option::Some;
+use std::result::Ok;
+use std::result::Err;
+use std::buf::Buf;
+use std::io::Stdout;
+use std::io::open;
+
+fn row(n: Int32, k: Float64) -> [Float64] { let mut r: [Float64] = []; let mut i = 0; while i < n { r += k; i += 1 } return r; }
+fn main() -> Int32 {
+  let n = 300
+  let mut a: [[Float64]] = []
+  let mut b: [[Float64]] = []
+  let mut i = 0
+  while i < n { a += row(n, 1.0); b += row(n, 2.0); i += 1 }
+  let mut sum: Float64 = 0.0
+  i = 0
+  while i < n {
+    let Some(ra) = a[i] else { return 1; };
+    let mut j = 0
+    while j < n {
+      let mut s: Float64 = 0.0
+      let mut k = 0
+      while k < n {
+        let Some(x) = ra[k] else { return 1; };
+        let Some(rb) = b[k] else { return 1; };
+        let Some(y) = rb[j] else { return 1; };
+        s = s + x * y
+        k += 1
+      }
+      sum = sum + s
+      j += 1
+    }
+    i += 1
+  }
+  if sum == 54000000.0 { return 0; }
+  return 2;
+}

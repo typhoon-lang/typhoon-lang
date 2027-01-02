@@ -1,0 +1,17 @@
+namespace main
+use std::option::Some;
+use std::result::Ok;
+use std::result::Err;
+use std::buf::Buf;
+use std::io::Stdout;
+use std::io::open;
+
+struct Node { left: [Node], right: [Node] }
+fn make(d: Int32) -> [Node] { if d == 0 { return []; } return [Node { left: make(d - 1), right: make(d - 1) }]; }
+fn count(t: [Node]) -> Int32 { let mut n = 0; for x in t { n += 1 + count(x.left) + count(x.right); } return n; }
+fn main() -> Int32 {
+  let mut r = 0
+  let mut n = 0
+  while r < 40 { n += count(make(16)); r += 1 }
+  return n - 40 * 65535;
+}

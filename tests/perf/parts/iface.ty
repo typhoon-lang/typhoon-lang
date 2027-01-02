@@ -1,0 +1,23 @@
+namespace main
+use std::option::Some;
+use std::result::Ok;
+use std::result::Err;
+use std::buf::Buf;
+use std::io::Stdout;
+use std::io::open;
+
+interface Shape { fn area(&self) -> Int32 }
+struct A { k: Int32 }
+struct B { k: Int32 }
+impl Shape for A { fn area(&self) -> Int32 { return self.k; } }
+impl Shape for B { fn area(&self) -> Int32 { return self.k + 1; } }
+fn run(f: (Int32) -> Int32, n: Int32) -> Int32 { let mut i = 0; let mut t = 0; while i < n { t = f(t); i += 1 } return t; }
+fn main() -> Int32 {
+  let xs: [Shape] = [A { k: 1 }, B { k: 1 }]
+  let mut t = 0
+  let mut i = 0
+  while i < 5000000 { for x in xs { t += x.area(); } i += 1 }
+  let add = 1
+  t += run(|x: Int32| x + add, 10000000)
+  return t - 25000000;
+}

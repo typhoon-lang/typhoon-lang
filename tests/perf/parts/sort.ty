@@ -1,0 +1,52 @@
+namespace main
+use std::option::Some;
+use std::result::Ok;
+use std::result::Err;
+use std::buf::Buf;
+use std::io::Stdout;
+use std::io::open;
+
+fn main() -> Int32 {
+  let mut a: [Int64] = []
+  let mut seed = 42 as Int64
+  let mut i = 0
+  while i < 3000000 { seed = (seed * 1103515245 as Int64 + 12345 as Int64) % 2147483648 as Int64; a += seed; i += 1 }
+  let mut stack: [Int32] = [0, 2999999]
+  while i < 3000200 { stack += 0; i += 1 }
+  let mut top = 2
+  while top > 0 {
+    top = top - 2
+    let Some(lo) = stack[top] else { return 1; };
+    let Some(hi) = stack[top + 1] else { return 1; };
+    if lo < hi {
+      let mut l = lo
+      let mut r = hi
+      let Some(pivot) = a[(lo + hi) / 2] else { return 1; };
+      while l <= r {
+        let mut go = true
+        while go { let Some(x) = a[l] else { return 1; }; if x < pivot { l += 1 } else { go = false } }
+        go = true
+        while go { let Some(x) = a[r] else { return 1; }; if x > pivot { r = r - 1 } else { go = false } }
+        if l <= r {
+          let Some(x) = a[l] else { return 1; };
+          let Some(y) = a[r] else { return 1; };
+          a[l] = y
+          a[r] = x
+          l += 1
+          r = r - 1
+        }
+      }
+      
+      stack[top] = lo; stack[top + 1] = r; stack[top + 2] = l; stack[top + 3] = hi
+      top += 4
+    }
+  }
+  i = 1
+  while i < 3000000 {
+    let Some(x) = a[i - 1] else { return 1; };
+    let Some(y) = a[i] else { return 1; };
+    if x > y { return 2; }
+    i += 1
+  }
+  return 0;
+}

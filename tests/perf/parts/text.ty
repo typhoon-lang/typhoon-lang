@@ -1,0 +1,19 @@
+namespace main
+use std::option::Some;
+use std::result::Ok;
+use std::result::Err;
+use std::buf::Buf;
+use std::io::Stdout;
+use std::io::open;
+
+fn main() -> Int32 {
+  let mut total = 0 as Int64
+  let mut i = 0
+  while i < 2000000 {
+    let s = "item {i} of {total}"
+    total = total + s.length()
+    i += 1
+  }
+  if total > 0 as Int64 { return 0; }
+  return 1;
+}

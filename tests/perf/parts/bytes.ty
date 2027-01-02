@@ -1,0 +1,18 @@
+namespace main
+use std::option::Some;
+use std::result::Ok;
+use std::result::Err;
+use std::buf::Buf;
+use std::io::Stdout;
+use std::io::open;
+
+fn main() -> Int32 {
+  let mut b = Buf{}
+  let mut i = 0
+  while i < 20000000 { b.push_byte((97 + i % 26) as Int8); i += 1 }
+  let t = b.toStr()
+  let mut n = 0
+  let mut p = 0 as Int64
+  while p < t.length() { if t.at(p) == 97 as Int8 { n += 1 } p = p + 1 as Int64 }
+  return n - 769231;
+}

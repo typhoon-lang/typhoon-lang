@@ -60,6 +60,10 @@ tasks, and with the tasks of tokio, where a program uses any. CI
 measures too, on the page of each run, but no time fails it: its computers are shared, so
 compare languages within a run, not one run with another.
 
+`python3 tests/perf/parts.py` measures each part of the language by itself (bytes, text, structs,
+arrays, allocation, interfaces, printing, files, the compiler), and with `--where` shows the
+functions that take the time. Start there before changing something to make it faster.
+
 ## Ergonomics
 
 Counts how many first tries of a newcomer work, how many mistakes get a helpful message,

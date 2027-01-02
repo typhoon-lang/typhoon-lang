@@ -13,6 +13,7 @@ machine. Echo figures are requests per second, where higher is better.
 |---|---|---|---|---|
 | Try a read or write at once, and register each socket with epoll or kqueue only once. Was: one io_uring ring for all workers, one call per operation, under a lock | VM, 50 connections | 321,453 | 688,631 | **Kept** |
 | The same | VM, 1 connection | 23,098 | 23,796 | No difference |
+| The same | CI Linux, 50 connections | 100,788 (Go 220,916) | 186,544 (Go 183,415) | Two runs on different computers: compare with Go |
 | The same | Mac, 1 and 50 connections | 55,670 and 164,954 | 56,235 and 168,304 | No difference |
 | Its drawback: one quiet connection beside 8 that send without a pause, median wait | VM | 0.06 ms | 9.87 ms | Had to be fixed, next row |
 | Give way after 16 reads or writes that did not wait | VM | 9.87 ms | 0.06 ms | **Kept**, and as fast with 50 connections |
@@ -77,6 +78,42 @@ wakes another one to watch the network. The last rows of the first table are abo
 
 Go takes 2.8 ns for the sieve. Without `-O`, clang keeps every variable in memory and reads it back.
 Why less code was slower is not known; a guess is that it reads values back too soon after writing them.
+
+## Part by part
+
+Measured with `parts.py`, which also shows where the time goes. Figures are billions of processor cycles
+on the Mac unless the row says otherwise. Less is better.
+
+| Attempt | Where | Before | After | Result |
+|---|---|---|---|---|
+| The compiler stops searching outer scopes once it has found every type variable | 4,000 functions | 0.49 s | 0.40 s | **Kept**. It was quadratic: nearly half the time with 20,000 functions |
+| Change an array inside a struct in place, and do not count a read as a second owner | Append 40,000 elements | 10.4 billion instructions | 0.02 | **Kept**. It copied the whole array for each append |
+| Loops that allocate nothing do not check their memory. Found from what the functions they call do | With the next four | | | **Kept**. The check was 9 to 19% of most parts |
+| Small functions without a loop do not look at the clock, and are put into the loops that call them | | | | **Kept** |
+| `if let Some(x) = xs[i]` and `match` read the element without making an Option | | | | **Kept** |
+| Read a field without loading the whole struct | | | | **Kept** |
+| Append a byte to a `Buf` without a call | bytes | 0.33 | 0.29 (Go 0.31) | **Kept** |
+| All of these: structs | structs | 0.26 | 0.19 (Go 0.05) | |
+| matrix | matrix | 0.51 | 0.39 (Go 0.11) | |
+| sort | sort | 2.27 | 1.95 (Go 0.88) | |
+| closures and interfaces | iface | 0.39 | 0.32 (Go 0.11) | |
+| The same, but without telling that reading an element does not allocate | sort | 6.9 billion instructions | 8.7 | A mistake: one missing name in `NO_ALLOC` and loops keep their check |
+| Write numbers as text without `snprintf` | text | 0.73 | 0.30 (Go 0.27), with the above | **Kept** |
+| Read and write files on disk at once, without io_uring or looking up their kind each time | VM, file | 2,003 ms | 80 ms (Go 74 to 162) | **Kept**. On Linux a read that has to wait for the disk still goes through io_uring |
+| The same, and blocks up to 128 KB from `malloc` instead of the system | Mac, file | 2.1 times Go | 1.1 times Go | **Kept** |
+| Ask whether a recursion should free memory without a call | tree | 0.48 | 0.51 | No difference, kept because one C function less |
+| Try a lock 5 times before sleeping | VM, message | 54 ns | 66 ns | Slower: too short to help, and it costs |
+| 10 times | VM, message | 54 ns | 44 ns | |
+| 40 times, as on the Mac | VM, message | 54 ns | 37 ns (Go 33) | **Kept**. Starting tasks and round trips cost the same |
+| Use a fiber again instead of making one for each task | Windows, start a task | 18 µs (Go 0.58, tokio 0.74) | not measured | **Kept**, CI has to show it |
+
+What is left: structs, matrix, tree and interface calls take 2.4 to 3.5 times as long as Go. In `matrix` all the
+time is in the program's own code, where every value goes through memory without `-O`. In `tree` it is mostly
+making arrays of one element.
+
+Not marking an array as shared when a pattern binds it, which is part of the rows above, gave wrong answers at
+first: `let mut Some(row) = rows[1]` may change `row`, and that changed `rows`. 858 programs passed, and a sample
+found it. All ways from an array that is only read to a variable that changes it are in `language/cases.py` now.
 
 ## Mistakes in measuring
 

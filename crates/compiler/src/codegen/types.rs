@@ -7,15 +7,72 @@ use crate::codegen::typeregistry::{held, TypeRegistry, EnumDef, EnumVariantDef, 
 use crate::codegen::ir_builder::IrBuilder;
 use crate::codegen::{is_no_task_intrinsic, ty_type_name, annotation_ns_for_decl, annotation_ns_for_symbol};
 
-/// What a program does to its arrays all the time. `alwaysinline` works without
+/// What a program does to its arrays and texts all the time. `alwaysinline` works without
 /// optimisation too. Each calls the runtime only if the array is shared or full, or has
-/// no such element. The fields are those of TyArray in ty_mem.h.
+/// no such element. The fields are those of TyArray, Buf and TyRounds in ty_mem.h, and the
+/// first ones of SlabArena in ty_mem.c.
 ///
 /// A value that is used after a branch goes through the stack, and a processor that
 /// learns late where a write goes can run the rounds of a loop one by one, 4 times
 /// slower. So `push` writes the length first of all, before its branch, two conditions are made one (`and` becomes two branches), and `var` is
 /// written only after a copy.
-const ARRAY_FNS: &str = r#"define i8* @array.elem(%struct.TyArray* %arr, i64 %i) ${
+const ARRAY_FNS: &str = r#"define void @array.share(%struct.TyArray* %arr) ${
+  %shared.at = getelementptr inbounds %struct.TyArray, %struct.TyArray* %arr, i32 0, i32 5
+  store atomic i32 1, i32* %shared.at monotonic, align 4
+  ret void
+}
+define i1 @arena.reached(i8* %task, i8* %place, i64 %word) ${
+  %arena = bitcast i8* %task to i64*
+  %page.at = getelementptr i64, i64* %arena, i64 1
+  %page = load i64, i64* %page.at
+  %grown.at = getelementptr i64, i64* %arena, i64 2
+  %grown = load i64, i64* %grown.at
+  %page.ptr = inttoptr i64 %page to i64*
+  %end.at = getelementptr i64, i64* %page.ptr, i64 1
+  %end = load i64, i64* %end.at
+  %in.page = sub i64 %end, %page
+  %used = add i64 %in.page, %grown
+  %words = bitcast i8* %place to i64*
+  %limit.at = getelementptr i64, i64* %words, i64 %word
+  %limit = load i64, i64* %limit.at
+  %full = icmp uge i64 %used, %limit
+  ret i1 %full
+}
+define i1 @rounds.full(i8* %task, i8* %rounds) ${
+  %full = call i1 @arena.reached(i8* %task, i8* %rounds, i64 5)
+  ret i1 %full
+}
+define i1 @call.wanted(i8* %task) ${
+  %wanted = call i1 @arena.reached(i8* %task, i8* %task, i64 3)
+  ret i1 %wanted
+}
+define void @buf.push_byte(i8* %task, %struct.Buf* %buf, i8 %c) ${
+  %words = bitcast %struct.Buf* %buf to i64*
+  %len.at = getelementptr i64, i64* %words, i64 1
+  %len = load i64, i64* %len.at
+  %cap.at = getelementptr i64, i64* %words, i64 2
+  %cap = load i64, i64* %cap.at
+  %needs = add i64 %len, 2
+  %fits = icmp sle i64 %needs, %cap
+  br i1 %fits, label %add, label %slow
+add:
+  %data.at = bitcast %struct.Buf* %buf to i8**
+  %data = load i8*, i8** %data.at
+  %words2 = bitcast %struct.Buf* %buf to i64*
+  %len.at2 = getelementptr i64, i64* %words2, i64 1
+  %at = load i64, i64* %len.at2
+  %place = getelementptr i8, i8* %data, i64 %at
+  store i8 %c, i8* %place
+  %more = add i64 %at, 1
+  store i64 %more, i64* %len.at2
+  %end = getelementptr i8, i8* %data, i64 %more
+  store i8 0, i8* %end
+  ret void
+slow:
+  call void @ty_buf_push_byte(i8* %task, %struct.Buf* %buf, i8 %c)
+  ret void
+}
+define i8* @array.elem(%struct.TyArray* %arr, i64 %i) ${
   %data.at = getelementptr inbounds %struct.TyArray, %struct.TyArray* %arr, i32 0, i32 0
   %data = load i8*, i8** %data.at
   %size.at = getelementptr inbounds %struct.TyArray, %struct.TyArray* %arr, i32 0, i32 3
@@ -171,8 +228,6 @@ impl<'a> IrBuilder<'a> {
             "declare i32  @ty_chan_try_send_copy (i8*, %struct.Chan*, i8*, void (i8*, i8*)*)",
             "declare i32  @ty_chan_try_recv_copy (i8*, %struct.Chan*, i8*, void (i8*, i8*)*)",
             "declare void @ty_rounds_enter      (i8*, i8*)",
-            "declare i32  @ty_rounds_full       (i8*, i8*)",
-            "declare i32  @ty_call_wanted       (i8*)",
             "declare void @ty_call_enter        (i8*, i8*)",
             "declare i32  @ty_call_full         (i8*, i8*)",
             "declare void @ty_call_free_end     (i8*, i8*)",
@@ -187,7 +242,6 @@ impl<'a> IrBuilder<'a> {
             "declare void @ty_chan_drop      (i8*, %struct.Chan*)",
             "declare %struct.TyArray* @ty_array_from_fixed (i8*, i8*, i64, i64, i64, void (i8*, i8*)*)",
             "declare i8*              @ty_array_push       (i8*, %struct.TyArray*)",
-            "declare %struct.TyArray* @ty_array_share      (%struct.TyArray*)",
             "declare %struct.TyArray* @ty_array_copy       (i8*, %struct.TyArray*)",
             "declare %struct.TyArray* @ty_array_slice      (i8*, %struct.TyArray*, i64, i64)",
             "declare %struct.TyArray* @ty_array_own        (i8*, %struct.TyArray*)",
@@ -196,6 +250,7 @@ impl<'a> IrBuilder<'a> {
             "declare i32  @ty_str_eq       (%struct.Str*, %struct.Str*)",
             "declare %struct.Str* @ty_str_join  (i8*, %struct.Str*, %struct.Str*)",
             "declare void @ty_buf_push_str  (i8*, %struct.Buf*, %struct.Str*)",
+            "declare void @ty_buf_push_byte (i8*, %struct.Buf*, i8)",
             "declare void @ty_buf_push_int  (i8*, %struct.Buf*, i64)",
             "declare void @ty_buf_push_bool (i8*, %struct.Buf*, i32)",
             "declare void @ty_buf_push_float(i8*, %struct.Buf*, double, i32)",

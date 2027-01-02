@@ -2,12 +2,11 @@
 //! its start, as a loop does. Another function that can reach itself frees what it
 //! allocated when it returns. Both use the "loop rounds" of ty_mem.c.
 
-use super::emit::NO_ALLOC;
+use super::effects::Effects;
 use super::ir_builder::{Again, IrBuilder};
 use super::typeregistry::IrFunction;
 use crate::ast::*;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 fn is_call_of(expr: &Expression, name: &str) -> bool {
     matches!(&expr.node, ExpressionKind::Call { func, .. }
@@ -170,42 +169,14 @@ impl<'a> IrBuilder<'a> {
     /// Renames each function that can reach itself and allocates to `body.f`. The new
     /// `f` calls it, or `region.f` if it is time to free what the call allocates.
     pub fn free_on_return(&mut self, functions: &mut Vec<IrFunction>) {
-        let calls: HashMap<String, HashSet<String>> = functions.iter().chain(&self.conc_functions)
-            .map(|f| (f.name.clone(), called_in(&f.body))).collect();
-        let mut allocate: HashSet<&str> = HashSet::new();
-        loop {
-            let more: Vec<&str> = calls.iter()
-                .filter(|(f, callees)| !allocate.contains(f.as_str()) && callees.iter().any(|callee| match calls.get(callee) {
-                    Some(_) => allocate.contains(callee.as_str()),
-                    None => !NO_ALLOC.iter().any(|name| format!("@{}(", callee).starts_with(name)),
-                }))
-                .map(|(f, _)| f.as_str()).collect();
-            if more.is_empty() {
-                break;
-            }
-            allocate.extend(more);
-        }
-        let reaches_itself = |f: &str| {
-            let (mut seen, mut next) = (HashSet::new(), vec![f]);
-            while let Some(g) = next.pop() {
-                for callee in calls.get(g).into_iter().flatten() {
-                    if callee == f {
-                        return true;
-                    }
-                    if seen.insert(callee) {
-                        next.push(callee);
-                    }
-                }
-            }
-            false
-        };
+        let effects = Effects::of(functions.iter().chain(&self.conc_functions));
         for i in 0..functions.len() {
             let f = &functions[i];
             let complete = |ty: &str| ty == "void" || self.copy_fn_is_complete(ty);
-            if !allocate.contains(f.name.as_str())
+            if !effects.allocates(std::iter::once(&f.name))
                 || !complete(&f.ret_type)
                 || !f.params.iter().skip(1).all(|(_, ty)| complete(ty))
-                || !reaches_itself(&f.name)
+                || !effects.reaches_itself(&f.name)
             {
                 continue;
             }
@@ -270,16 +241,8 @@ fn choose(region: &IrFunction, plain: &IrFunction) -> String {
         ret => format!("  {value} = tail {}\n  ret {ret} {value}", call_with_params(f)),
     };
     format!(
-        "entry:\n  %wanted = call i32 @ty_call_wanted(i8* %task)\n  %is_wanted = icmp ne i32 %wanted, 0\n  \
+        "entry:\n  %is_wanted = call i1 @call.wanted(i8* %task)\n  \
          br i1 %is_wanted, label %region, label %plain\nregion:\n{}\nplain:\n{}",
         end(region, "%a"), end(plain, "%b")
     )
-}
-
-/// The names of the functions that are called in this code.
-fn called_in(body: &str) -> HashSet<String> {
-    body.lines()
-        .filter_map(|line| line.split_once("call ")?.1.split_once('@')?.1.split_once('('))
-        .map(|(name, _)| name.trim().to_string())
-        .collect()
 }

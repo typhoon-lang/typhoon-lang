@@ -2552,7 +2552,11 @@ impl TypeChecker {
     pub fn generalize(&self, ty: &InferType, exclude: Option<&str>) -> Scheme {
         let ty = self.solver.apply(ty);
         let mut vars = self.free_type_vars(&ty);
+        // Most functions have none, and looking through all names for each would take time.
         for scope in &self.scopes {
+            if vars.is_empty() {
+                break;
+            }
             for (name, scheme) in scope {
                 if exclude.is_some() && exclude == Some(name.as_str()) {
                     continue;

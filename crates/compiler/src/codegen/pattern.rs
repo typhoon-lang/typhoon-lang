@@ -4,17 +4,32 @@ use crate::ast::*;
 use crate::type_inference::InferType;
 use crate::codegen::ir_builder::IrBuilder;
 
+fn some_of(pattern: &Pattern) -> Option<&Pattern> {
+    match &pattern.node {
+        PatternKind::EnumVariant { variant_name, payload, .. } if variant_name.name == "Some" => payload.as_deref(),
+        _ => None,
+    }
+}
+
 impl<'a> IrBuilder<'a> {
     /// Tests `val` against `pattern` and stores the variables of the pattern.
     /// Goes on with the next instruction if it matches, and to `fail` if not.
     pub fn emit_pattern(&mut self, pattern: &Pattern, val: &str, ty: &str, fail: &str) {
+        self.emit_part(pattern, val, ty, fail, true);
+    }
+
+    /// `shared`: also marks the arrays in `val`. Those in an enum or another array need it
+    /// not: nothing changes them there. Names after `let mut` can change them, so those always do.
+    pub fn emit_part(&mut self, pattern: &Pattern, val: &str, ty: &str, fail: &str, shared: bool) {
         let (val, ty) = if ty == "void" { ("0", "i8") } else { (val, ty) };
         match &pattern.node {
             PatternKind::Identifier(id) => {
                 self.mutable_vars.remove(&id.name);
                 let slot = self.tmp();
                 self.emit_alloca(&slot, ty);
-                let val = self.share_if_array(val.to_string(), ty);
+                if shared || self.binds_mutable {
+                    self.share_arrays(val.to_string(), ty);
+                }
                 self.emit(format!("  store {} {}, {}* {}", ty, val, ty, slot));
                 self.locals.insert(id.name.clone(), slot);
                 self.locals_type.insert(id.name.clone(), ty.to_string());
@@ -36,17 +51,17 @@ impl<'a> IrBuilder<'a> {
                 {
                     let held = self.tmp();
                     self.emit(format!("  {} = extractvalue {} {}, {}", held, ty, val, idx));
-                    self.emit_pattern(inner, &held, &inner_ty, fail);
+                    self.emit_part(inner, &held, &inner_ty, fail, false);
                 }
             }
             PatternKind::Or(left, right) => {
                 let matched = self.label("pat_matched");
                 let other = self.label("pat_other");
-                self.emit_pattern(left, val, ty, &other);
+                self.emit_part(left, val, ty, &other, shared);
                 self.emit(format!("  br label %{}", matched));
                 let (left_slots, left_types) = (self.locals.clone(), self.locals_type.clone());
                 self.emit(format!("{}:", other));
-                self.emit_pattern(right, val, ty, fail);
+                self.emit_part(right, val, ty, fail, shared);
                 // Both sides bind the same names: keep them in the slots of the left.
                 let mut names = std::collections::HashMap::new();
                 right.collect_binders(&mut names);
@@ -67,13 +82,59 @@ impl<'a> IrBuilder<'a> {
                     let (idx, inner_ty) = self.struct_field_info(&struct_name.name, &name.name);
                     let held = self.tmp();
                     self.emit(format!("  {held} = extractvalue {ty} {val}, {idx}"));
-                    self.emit_pattern(inner, &held, &inner_ty, fail);
+                    self.emit_part(inner, &held, &inner_ty, fail, shared);
                 }
             }
             PatternKind::Array(items) => self.emit_array_pattern(pattern, items, val, ty, fail),
             // `Rest` is part of an array pattern, and a guard of its arm.
             PatternKind::Wildcard | PatternKind::Rest(_) | PatternKind::Guard { .. } => {}
         }
+    }
+
+    /// `Some(pattern)` against `array[i]`, without an Option in between. False if it is not that.
+    pub fn emit_element_pattern(&mut self, pattern: &Pattern, value: &Expression, fail: &str) -> bool {
+        let Some(inner) = some_of(pattern) else { return false };
+        let Some((array, index, ty)) = self.emit_index_parts(value) else { return false };
+        let (len_ptr, len, fits, found) = (self.tmp(), self.tmp(), self.tmp(), self.tmp());
+        self.emit(format!("  {len_ptr} = getelementptr inbounds %struct.TyArray, %struct.TyArray* {array}, i32 0, i32 1"));
+        self.emit(format!("  {len} = load i64, i64* {len_ptr}"));
+        let (data_ptr, data) = (self.tmp(), self.tmp());
+        self.emit(format!("  {data_ptr} = bitcast %struct.TyArray* {array} to {ty}**"));
+        self.emit(format!("  {data} = load {ty}*, {ty}** {data_ptr}"));
+        self.emit(format!("  {found} = getelementptr {ty}, {ty}* {data}, i64 {index}"));
+        self.emit(format!("  {fits} = icmp ult i64 {index}, {len}"));
+        let held = self.tmp();
+        if matches!(inner.node, PatternKind::Identifier(_)) && !self.holds_array(&ty) {
+            // All before the branch, or it would go through the stack once more.
+            let (nothing, from) = (self.tmp(), self.tmp());
+            self.emit_alloca(&nothing, &ty);
+            self.emit(format!("  {from} = select i1 {fits}, {ty}* {found}, {ty}* {nothing}"));
+            self.emit(format!("  {held} = load {ty}, {ty}* {from}"));
+            self.emit_part(inner, &held, &ty, fail, false);
+            self.emit_continue_if(&fits, fail);
+        } else {
+            self.emit_continue_if(&fits, fail);
+            self.emit(format!("  {held} = load {ty}, {ty}* {found}"));
+            self.emit_part(inner, &held, &ty, fail, false);
+        }
+        true
+    }
+
+    /// Whether these are `Some(name)` and "nothing else" for an element of an array, and the
+    /// arms in that order.
+    pub fn element_arms<'e>(&mut self, value: &Expression, arms: &'e [MatchArm]) -> (bool, Vec<&'e MatchArm>) {
+        let plain = |arm: &MatchArm| arm.node.guard.is_none()
+            && some_of(&arm.node.pattern).is_some_and(|inner| matches!(inner.node, PatternKind::Identifier(_) | PatternKind::Wildcard));
+        let none = |arm: &MatchArm| arm.node.guard.is_none() && match &arm.node.pattern.node {
+            PatternKind::EnumVariant { variant_name, .. } => variant_name.name == "None",
+            _ => false,
+        };
+        let order = match arms {
+            [some, other] if plain(some) && none(other) => vec![some, other],
+            [other, some] if plain(some) && none(other) => vec![some, other],
+            _ => return (false, arms.iter().collect()),
+        };
+        (self.is_array_element(value), order)
     }
 
     fn emit_array_pattern(&mut self, pattern: &Pattern, items: &[Pattern], val: &str, ty: &str, fail: &str) {
@@ -96,7 +157,7 @@ impl<'a> IrBuilder<'a> {
                 let (size, slice, task) = (self.tmp(), self.tmp(), self.emit_task_load());
                 self.emit(format!("  {size} = sub i64 {len}, {count}"));
                 self.emit(format!("  {slice} = call {ty} @ty_array_slice(i8* {task}, {ty} {val}, i64 {i}, i64 {size})"));
-                self.emit_pattern(inner, &slice, ty, fail);
+                self.emit_part(inner, &slice, ty, fail, false);
                 continue;
             }
             let mut at = i.to_string();
@@ -108,7 +169,7 @@ impl<'a> IrBuilder<'a> {
             self.emit(format!("  {raw} = call i8* @array.at({ty} {val}, i64 {at})"));
             self.emit(format!("  {typed} = bitcast i8* {raw} to {elem_ty}*"));
             self.emit(format!("  {held} = load {elem_ty}, {elem_ty}* {typed}"));
-            self.emit_pattern(item, &held, &elem_ty, fail);
+            self.emit_part(item, &held, &elem_ty, fail, false);
         }
     }
 

@@ -26,6 +26,7 @@
 #define ARENA_PAGE_SIZE  (4 * 1024 * 1024) /* 4 MiB per bump page */
 #define SMALL_PAGE_SIZE  512               /* for slab_arena_new_small        */
 #define HEAP_PAGE_MAX    (16 * 1024)       /* it grows to this, from malloc   */
+#define HEAP_BLOCK_MAX   (128 * 1024)      /* larger ones come from the system, which takes longer */
 #define NUM_SIZE_CLASSES 8
 #define LARGE_THRESHOLD  1024              /* bytes; above → oversized         */
 
@@ -120,6 +121,19 @@ typedef struct OversizedHdr {
     size_t               kept; /* see free_rounds; keeps the header a multiple of 8 */
 } OversizedHdr;
 
+/* Zeroed, as all memory of an arena. */
+static OversizedHdr* oversized_new(size_t total) {
+    OversizedHdr* o = (OversizedHdr*)(total <= HEAP_BLOCK_MAX ? calloc(1, total) : vm_reserve(total));
+    if (!o) ty_abort();
+    o->total_size = total;
+    return o;
+}
+
+static void oversized_free(OversizedHdr* o) {
+    if (o->total_size <= HEAP_BLOCK_MAX) free(o);
+    else ty_vm_free(o, o->total_size);
+}
+
 /* ── free-list node ───────────────────────────────────────────────────────────
  */
 
@@ -142,7 +156,9 @@ typedef struct Moving Moving;
 
 typedef struct SlabArena {
     uint32_t      tick_seen;  /* first: compiled code compares it with ty_preempt_tick */
-    BumpPage*     current_page;
+    BumpPage*     current_page; /* this and the next two: see @arena.reached in types.rs */
+    size_t        grown;  /* bytes in oversized blocks and in all pages but the current */
+    size_t        call_limit; /* see ty_call_enter */
     BumpPage*     first_page; /* the caller's, see slab_arena_init, or NULL */
     BumpPage*     spare;      /* an empty page for the next time, or NULL */
     OnFree*       on_free;
@@ -150,14 +166,14 @@ typedef struct SlabArena {
     FreeNode*     free_lists[NUM_SIZE_CLASSES];
     uint64_t      generation;
     size_t        page_size;
-    size_t        grown;  /* bytes in oversized blocks and in all pages but the current */
     Moving*       moving; /* set while a loop frees its rounds */
-    size_t        call_limit;   /* see ty_call_wanted */
     size_t        return_limit; /* see ty_call_full */
     Buf*          out;    /* what this task is printing */
 } SlabArena;
-/* Does not compile unless it is first. _Static_assert is not in MSVC's default C. */
-typedef char tick_seen_is_first[offsetof(SlabArena, tick_seen) == 0 ? 1 : -1];
+/* Does not compile unless they are there. _Static_assert is not in MSVC's default C. */
+typedef char arena_starts_with[offsetof(SlabArena, tick_seen) == 0 && offsetof(SlabArena, current_page) == 8
+    && offsetof(SlabArena, grown) == 16 && offsetof(SlabArena, call_limit) == 24
+    && offsetof(BumpPage, bump_ptr) == 8 && offsetof(TyRounds, limit) == 40 ? 1 : -1];
 
 static void* arena_alloc(SlabArena* arena, size_t size, size_t align);
 
@@ -270,7 +286,7 @@ void slab_arena_free(SlabArena* arena) {
 
     for (OversizedHdr *o = arena->oversized, *next; o; o = next) {
         next = o->next;
-        ty_vm_free(o, o->total_size);
+        oversized_free(o);
     }
 
     if (arena->spare) bump_page_free(arena->spare);
@@ -328,13 +344,10 @@ static void* arena_alloc(SlabArena* arena, size_t size, size_t align) {
     int32_t cls = size_to_class(size);
     if (cls < NUM_SIZE_CLASSES) return class_alloc(arena, cls, align < 8 ? 8 : align);
 
-    size_t total = (sizeof(OversizedHdr) + COOKIE_SIZE + size + 4095) & ~(size_t)4095;
-    OversizedHdr* hdr = (OversizedHdr*)vm_reserve(total);
-    hdr->total_size = total;
-    hdr->kept = 0;
+    OversizedHdr* hdr = oversized_new((sizeof(OversizedHdr) + COOKIE_SIZE + size + 15) & ~(size_t)15);
     hdr->next = arena->oversized;
     arena->oversized = hdr;
-    arena->grown += total;
+    arena->grown += hdr->total_size;
     SlotCookie* cookie = (SlotCookie*)(hdr + 1);
     cookie->generation = arena->generation;
     return user_of(cookie);
@@ -438,9 +451,12 @@ static void push_chars(SlabArena* arena, Buf* b, const char* chars) {
 }
 
 void ty_buf_push_int(SlabArena* arena, Buf* b, int64_t n) {
-    char text[24];
-    snprintf(text, sizeof text, "%lld", (long long)n);
-    push_chars(arena, b, text);
+    char text[24], *at = text + sizeof text;
+    uint64_t left = n < 0 ? 0 - (uint64_t)n : (uint64_t)n;
+    do *--at = (char)('0' + left % 10); while (left /= 10);
+    if (n < 0) *--at = '-';
+    TyStr s = { at, (int32_t)(text + sizeof text - at) };
+    ty_buf_push_str(arena, b, &s);
 }
 
 void ty_buf_push_bool(SlabArena* arena, Buf* b, int32_t value) {
@@ -555,11 +571,6 @@ void* ty_array_get_ptr(TyArray* arr, int64_t idx) {
     return (void*)((uint8_t*)arr->data + (size_t)(idx * arr->elem_size));
 }
 
-TyArray* ty_array_share(TyArray* arr) {
-    if (arr) atomic_store_explicit(&arr->shared, 1, memory_order_relaxed);
-    return arr;
-}
-
 TyArray* ty_array_slice(SlabArena* arena, TyArray* arr, int64_t from, int64_t len) {
     if (!arr || from < 0 || len < 0 || from + len > arr->len) ty_abort();
     char* data = len ? (char*)arr->data + from * arr->elem_size : NULL;
@@ -670,10 +681,6 @@ int ty_rounds_full(SlabArena* arena, TyRounds* r) {
 #else
 #define CALL_STEP (TY_ROUNDS_MIN / 4)
 #endif
-
-int ty_call_wanted(SlabArena* arena) {
-    return arena_used(arena) >= arena->call_limit;
-}
 
 void ty_call_enter(SlabArena* arena, TyCall* c) {
     ty_rounds_enter(arena, &c->rounds);
@@ -841,7 +848,7 @@ static size_t free_end(SlabArena* arena, TyRounds* r) {
             o->next = arena->oversized;
             arena->oversized = o;
             arena->grown += o->total_size;
-        } else ty_vm_free(o, o->total_size);
+        } else oversized_free(o);
     }
     for (BumpPage *pg = m->pages, *next; pg != entry; pg = next) {
         next = pg->next;

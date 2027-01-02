@@ -15,13 +15,20 @@ impl<'a> IrBuilder<'a> {
             self.emit_alloca(&slot, &ty);
             (slot, ty)
         });
-        let match_val = self.emit_expr(expr);
-        let match_ty = self.expr_llvm_type(expr);
+        let (elements, arms) = self.element_arms(expr, arms);
+        let (match_val, match_ty) = match elements {
+            true => (String::new(), String::new()),
+            false => (self.emit_borrowed(expr), self.expr_llvm_type(expr)),
+        };
         let merge_lbl = self.label("match_merge");
-        for arm in arms {
+        for (i, arm) in arms.into_iter().enumerate() {
             let following = self.label("match_next");
             self.in_scope(|s| {
-                s.emit_pattern(&arm.node.pattern, &match_val, &match_ty, &following);
+                if !elements {
+                    s.emit_pattern(&arm.node.pattern, &match_val, &match_ty, &following);
+                } else if i == 0 {
+                    s.emit_element_pattern(&arm.node.pattern, expr, &following);
+                }
                 if let Some(guard) = &arm.node.guard {
                     let holds = s.emit_expr(guard);
                     let guarded = s.label("match_guarded");
@@ -61,13 +68,15 @@ impl<'a> IrBuilder<'a> {
         then: &Block,
         else_branch: Option<&Expression>,
     ) {
-        let match_val = self.emit_expr(matched);
-        let match_ty = self.expr_llvm_type(matched);
         let else_lbl = self.label("iflet_else");
         let merge_lbl = self.label("iflet_merge");
         let ret_ty = self.current_fn_ret_ty.clone();
         self.in_scope(|s| {
-            s.emit_pattern(pattern, &match_val, &match_ty, &else_lbl);
+            if !s.emit_element_pattern(pattern, matched, &else_lbl) {
+                let match_val = s.emit_borrowed(matched);
+                let match_ty = s.expr_llvm_type(matched);
+                s.emit_pattern(pattern, &match_val, &match_ty, &else_lbl);
+            }
             if !s.emit_block_stmts(then, &ret_ty) {
                 s.emit(format!("  br label %{}", merge_lbl));
             }

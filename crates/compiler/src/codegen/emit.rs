@@ -4,14 +4,15 @@
 //! and expression kinds (literals, calls, binary ops, field access, etc.)
 
 use crate::ast::*;
+use crate::codegen::effects::{called_in, rounds_mark, rounds_note, TICK};
 use crate::codegen::ir_builder::IrBuilder;
 use crate::codegen::typeregistry::CHAN_TY;
 use crate::flow::{arms_diverge, expr_diverges};
 use crate::free_names::{chan_escapes, free_names, free_names_in};
 
 /// Runtime functions that never allocate.
-pub const NO_ALLOC: [&str; 10] = [
-    "@ty_safepoint(", "@array.get_ptr(", "@array.at(", "@array.slot(", "@ty_str_eq(", "@ty_str_len(", "@ty_str_byte(", "@ty_rounds_", "@ty_call_", "@llvm.",
+pub const NO_ALLOC: [&str; 12] = [
+    "@ty_safepoint(", "@array.elem(", "@array.get_ptr(", "@array.at(", "@array.slot(", "@ty_str_eq(", "@ty_str_len(", "@ty_str_byte(", "@ty_rounds_", "@ty_call_", "@call.wanted(", "@llvm.",
 ];
 
 /// What a loop needs to free the memory of its rounds.
@@ -19,8 +20,9 @@ pub struct Rounds {
     place: String,
     /// What it can change or replace: (function that walks it, type, address).
     kept: Vec<(String, String, String)>,
-    /// The lines that do it, in case the loop turns out to allocate nothing.
+    /// The lines that do it, in case the loop turns out to allocate nothing: see effects.rs.
     lines: Vec<std::ops::Range<usize>>,
+    id: usize,
 }
 
 // ── Statement emission ────────────────────────────────────────────────────────
@@ -142,14 +144,18 @@ impl<'a> IrBuilder<'a> {
                     return false;
                 }
                 // Destructuring let with optional else block
-                let init_ty = self.expr_llvm_type(initializer);
-                let ty = type_annotation.as_ref().map_or(init_ty, |t| self.lower_type(t));
-                let val = self.emit_as(initializer, &ty);
                 let else_lbl = self.label("letelse_fail");
                 let merge_lbl = self.label("letelse_ok");
                 // The names of the pattern are not known in the `else` block.
                 let before = (self.locals.clone(), self.locals_type.clone());
-                self.emit_pattern(pattern, &val, &ty, &else_lbl);
+                let outer = std::mem::replace(&mut self.binds_mutable, *mutable);
+                if !self.emit_element_pattern(pattern, initializer, &else_lbl) {
+                    let init_ty = self.expr_llvm_type(initializer);
+                    let ty = type_annotation.as_ref().map_or(init_ty, |t| self.lower_type(t));
+                    let val = self.emit_as(initializer, &ty);
+                    self.emit_pattern(pattern, &val, &ty, &else_lbl);
+                }
+                self.binds_mutable = outer;
                 self.emit(format!("  br label %{}", merge_lbl));
                 self.emit(format!("{}:", else_lbl));
                 if let Some(block) = else_block {
@@ -280,7 +286,7 @@ impl<'a> IrBuilder<'a> {
         self.emit(format!("  {} = bitcast [6 x i64]* {} to i8*", place, words));
         let task = self.emit_task_load();
         self.emit(format!("  call void @ty_rounds_enter(i8* {}, i8* {})", task, place));
-        Some(Rounds { place, kept, lines: vec![from..self.lines.len()] })
+        Some(Rounds { place, kept, lines: vec![from..self.lines.len()], id: from })
     }
 
     /// Between two rounds: frees what they allocated, except what is kept.
@@ -288,11 +294,10 @@ impl<'a> IrBuilder<'a> {
         let Some(rounds) = rounds else { return };
         let from = self.lines.len();
         let (free, go_on) = (self.label("rounds_free"), self.label("rounds_go_on"));
-        let (full, is_full) = (self.tmp(), self.tmp());
+        let is_full = self.tmp();
         let task = self.emit_task_load();
         let args = format!("(i8* {}, i8* {})", task, rounds.place);
-        self.emit(format!("  {} = call i32 @ty_rounds_full{}", full, args));
-        self.emit(format!("  {} = icmp ne i32 {}, 0", is_full, full));
+        self.emit(format!("  {} = call i1 @rounds.full{}", is_full, args));
         self.emit(format!("  br i1 {}, label %{}, label %{}", is_full, free, go_on));
         self.emit(format!("{}:", free));
         self.emit(format!("  call void @ty_rounds_free_begin{}", args));
@@ -307,19 +312,15 @@ impl<'a> IrBuilder<'a> {
         rounds.lines.push(from..self.lines.len());
     }
 
-    /// After a loop: takes all of it out again if no round can allocate.
+    /// After a loop: notes what is needed to take all of it out again if no round can allocate.
     pub fn rounds_leave(&mut self, rounds: Option<Rounds>) {
         let Some(rounds) = rounds else { return };
-        let body = &self.lines[rounds.lines.last().unwrap().end..];
-        // `array.slot` only copies what `ty_array_share`, a call too, has marked.
-        let allocates = body.iter().any(|line| {
-            line.contains("call ") && !NO_ALLOC.iter().any(|name| line.contains(name))
-        });
-        if !allocates {
-            for lines in rounds.lines.into_iter().rev() {
-                self.lines.drain(lines);
-            }
+        let body = self.lines[rounds.lines.last().unwrap().end..].iter();
+        let callees = called_in(body.map(String::as_str));
+        for lines in rounds.lines {
+            self.lines[lines].iter_mut().for_each(|line| line.push_str(&rounds_mark(rounds.id)));
         }
+        self.emit(rounds_note(rounds.id, &callees));
     }
 
     /// At the start of each round and each function. Calls the scheduler only when its
@@ -327,6 +328,7 @@ impl<'a> IrBuilder<'a> {
     /// The call's block reads the clock again: to pass it on would write it to the stack
     /// each time.
     pub fn emit_safepoint(&mut self) {
+        let from = self.lines.len();
         let (slot, now, last, moved) = (self.tmp(), self.tmp(), self.tmp(), self.tmp());
         let (call, go_on) = (self.label("tick"), self.label("tick_go_on"));
         self.emit(format!("  {} = bitcast i8* %task to i32*", slot));
@@ -342,6 +344,9 @@ impl<'a> IrBuilder<'a> {
         self.emit("  call void @ty_safepoint()".to_string());
         self.emit(format!("  br label %{}", go_on));
         self.emit(format!("{}:", go_on));
+        if self.loop_labels.is_empty() {
+            self.lines[from..].iter_mut().for_each(|line| line.push_str(TICK));
+        }
     }
 
     fn is_steady(&self, body: &Block, name: &str) -> bool {
@@ -438,7 +443,7 @@ impl<'a> IrBuilder<'a> {
                         elem_val, elem_ty, elem_ty, elem_ptr
                     ));
                     // The type checker made sure that it matches.
-                    self.emit_pattern(pattern, &elem_val, &elem_ty, &next_lbl);
+                    self.emit_part(pattern, &elem_val, &elem_ty, &next_lbl, false);
                 }
 
                 if !self.emit_block_stmts(body, ret_ty) {

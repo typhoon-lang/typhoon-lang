@@ -9,6 +9,8 @@ REJECT = "rejected"
 TRAP = 0x80000003 if os.name == "nt" else -4 if platform.machine() in ("x86_64", "AMD64") else -5
 
 
+ARRAY_IN = 'struct H { xs: [Int32], n: Int32 } struct O { h: H } enum E { A(H), B } fn at(xs: [Int32], i: Int32) -> Int32 { let Some(x) = xs[i] else { return 0 - 1; }; return x; } fn hs(n: Int32) -> H { return H { xs: [n, 2], n: 0 }; }'
+
 def c(body, want=0, declarations=""):
     return body, REJECT if want == "reject" else want, declarations
 
@@ -428,4 +430,58 @@ CASES |= {
     'struct in text': c('let p = Two { x: 1, y: 2 }; let s = "{p}"; return 0;','reject'),
     'Option in text': c('let s = "{some(1)}"; return 0;','reject'),
     'unknown name in text': c('let s = "{nope}"; return 0;','reject'),
+    # an array in something else: a copy of the whole keeps its own elements
+    'copy of a struct keeps its array': c('let mut s = hs(1); let t = s; s.xs[0] = 7; return at(t.xs, 0) * 10 + at(s.xs, 0) - 17;',0,ARRAY_IN),
+    'copied struct changes its array': c('let s = hs(1); let mut t = s; t.xs[0] = 7; t.xs += 3; return at(s.xs, 0) * 10 + s.xs.len() - 12;',0,ARRAY_IN),
+    'struct in a struct keeps its array': c('let mut s = hs(1); let o = O { h: s }; s.xs[0] = 7; let mut p = o; p.h.xs[0] = 9; return at(o.h.xs, 0) * 100 + at(s.xs, 0) * 10 + at(p.h.xs, 0) - 179;',0,ARRAY_IN),
+    'struct in an array keeps its array': c('let mut s = hs(1); let all = [s]; s.xs[0] = 7; let Some(t) = all[0] else { return 1; }; return at(t.xs, 0) - 1;',0,ARRAY_IN),
+    'struct in an enum keeps its array': c('let mut s = hs(1); let e = E::A(s); s.xs[0] = 7; match e { E::A(t) => { return at(t.xs, 0) - 1; } E::B => { return 1; } } return 2;',0,ARRAY_IN),
+    'struct in a tuple keeps its array': c('let mut s = hs(1); let (t, n) = (s, 1); s.xs[0] = 7; return at(t.xs, 0) - n;',0,ARRAY_IN),
+    'array taken out of a struct': c('let mut s = hs(1); let xs = s.xs; s.xs[0] = 7; s.xs += 3; return at(xs, 0) * 10 + xs.len() - 12;',0,ARRAY_IN),
+    'array put into a struct': c('let mut xs = [1, 2]; let s = H { xs: xs, n: 0 }; xs[0] = 7; return at(s.xs, 0) - 1;',0,ARRAY_IN),
+    'element of a struct bound by a pattern': c('let mut all = [hs(1), hs(2)]; let Some(s) = all[0] else { return 1; }; all[0] = hs(7); let Some(t) = all[0] else { return 1; }; return at(s.xs, 0) * 10 + at(t.xs, 0) - 17;',0,ARRAY_IN),
+    'row bound by a pattern': c('let mut g = [[1], [2]]; let Some(row) = g[0] else { return 1; }; g[0] += 5; g[0] = [7]; return at(row, 0) * 10 + row.len() - 11;',0,ARRAY_IN),
+    'bound row changed in a copy': c('let g = [[1], [2]]; let Some(row) = g[0] else { return 1; }; let mut r = row; r[0] = 7; let Some(now) = g[0] else { return 1; }; return at(now, 0) - 1;',0,ARRAY_IN),
+    'let mut with a pattern, a row': c('let g = [[1], [2]]; let mut Some(row) = g[0] else { return 1; }; row[0] = 7; row += 3; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 100 + now.len() * 10 + at(row, 0) - 117;',0,ARRAY_IN),
+    'let mut with a pattern, a struct': c('let all = [hs(1)]; let mut Some(s) = all[0] else { return 1; }; s.xs[0] = 7; let Some(now) = all[0] else { return 1; }; return at(now.xs, 0) * 10 + at(s.xs, 0) - 17;',0,ARRAY_IN),
+    'let mut with a pattern, in an enum': c('let e = E::A(hs(1)); let mut E::A(s) = e else { return 1; }; s.xs[0] = 7; let E::A(now) = e else { return 1; }; return at(now.xs, 0) * 10 + at(s.xs, 0) - 17;',0,ARRAY_IN),
+    'let mut with a pattern, in an array': c('let g = [[1], [2]]; let mut [a, b] = g else { return 1; }; b[0] = 7; let Some(now) = g[1] else { return 1; }; return at(now, 0) * 10 + at(b, 0) - 27;',0,ARRAY_IN),
+    'let mut with a pattern, the rest of an array': c('let g = [[1], [2], [3]]; let mut [a, ..rest] = g else { return 1; }; rest[0] += 9; a[0] = 8; let Some(x) = g[0] else { return 1; }; let Some(y) = g[1] else { return 1; }; return at(x, 0) * 10 + y.len() - 11;',0,ARRAY_IN),
+    'let mut with a pattern, a tuple': c('let t = (hs(1), [5]); let mut (s, xs) = t; s.xs[0] = 7; xs[0] = 8; let (u, ys) = t; return at(u.xs, 0) * 10 + at(ys, 0) - 15;',0,ARRAY_IN),
+    # the same for an array that is read or bound, on each way to a variable that changes it
+    'row returned by a function': c('let g = [[1], [2]]; let mut z = pick(g); z[0] = 7; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN + ' fn pick(g: [[Int32]]) -> [Int32] { let Some(r) = g[0] else { return []; }; return r; }'),
+    'row returned from a match': c('let g = [[1], [2]]; let mut z = pick(g); z[0] = 7; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN + ' fn pick(g: [[Int32]]) -> [Int32] { match g[0] { Some(r) => { return r; } None => { return []; } } return []; }'),
+    'row returned from if let': c('let g = [[1], [2]]; let mut z = pick(g); z[0] = 7; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN + ' fn pick(g: [[Int32]]) -> [Int32] { if let Some(r) = g[0] { return r; } return []; }'),
+    'row returned from for': c('let g = [[1], [2]]; let mut z = pick(g); z[0] = 7; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN + ' fn pick(g: [[Int32]]) -> [Int32] { for r in g { return r; } return []; }'),
+    'row as the last value of a function': c('let g = [[1], [2]]; let mut z = pick(g); z[0] = 7; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN + ' fn pick(g: [[Int32]]) -> [Int32] { let Some(r) = g[0] else { return []; }; r }'),
+    'field returned by a function': c('let s = hs(1); let mut z = pick(s); z[0] = 7; return at(s.xs, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN + ' fn pick(s: H) -> [Int32] { return s.xs; }'),
+    'field returned by a method': c('let s = hs(1); let mut z = s.pick(); z[0] = 7; return at(s.xs, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN + ' impl H { fn pick(&self) -> [Int32] { return self.xs; } }'),
+    'struct returned by a function': c('let s = hs(1); let mut t = pick(s); t.xs[0] = 7; let z = t.xs; return at(s.xs, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN + ' fn pick(s: H) -> H { return s; }'),
+    'struct returned by a method': c('let s = hs(1); let mut t = s.pick(); t.xs[0] = 7; let z = t.xs; return at(s.xs, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN + ' impl H { fn pick(&self) -> H { return self; } }'),
+    'array returned by a function': c('let xs = [1]; let mut z = pick(xs); z[0] = 7; return at(xs, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN + ' fn pick(xs: [Int32]) -> [Int32] { return xs; }'),
+    'array returned by a closure': c('let xs = [1]; let f = |n: Int32| -> [Int32] { return xs; }; let mut z = f(1); z[0] = 7; return at(xs, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN),
+    'row put into a variable': c('let g = [[1], [2]]; let Some(r) = g[0] else { return 1; }; let mut z = [0]; z = r; z[0] = 7; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN),
+    'row put into a struct': c('let g = [[1], [2]]; let Some(r) = g[0] else { return 1; }; let mut t = H { xs: r, n: 0 }; t.xs[0] = 7; let z = t.xs; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN),
+    'row put into a field': c('let g = [[1], [2]]; let Some(r) = g[0] else { return 1; }; let mut t = hs(4); t.xs = r; t.xs[0] = 7; let z = t.xs; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN),
+    'row put into an array and out': c('let g = [[1], [2]]; let Some(r) = g[0] else { return 1; }; let k = [r]; let mut Some(z) = k[0] else { return 1; }; z[0] = 7; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN),
+    'row put into an Option and out': c('let g = [[1], [2]]; let Some(r) = g[0] else { return 1; }; let o = Some(r); let mut Some(z) = o else { return 1; }; z[0] = 7; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN),
+    'row in a tuple and out': c('let g = [[1], [2]]; let Some(r) = g[0] else { return 1; }; let mut (z, n) = (r, 1); z[0] = 7; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN),
+    'row as an element that grows': c('let g = [[1], [2]]; let Some(r) = g[0] else { return 1; }; let mut k = [r]; k[0] += 5; let Some(z) = k[0] else { return 1; }; let Some(now) = g[0] else { return 1; }; return now.len() * 10 + z.len() - 12;',0,ARRAY_IN),
+    'elements that two arrays share': c('let g = [[1], [2]]; let mut k = g; k[0] += 5; let Some(z) = k[0] else { return 1; }; let Some(now) = g[0] else { return 1; }; return now.len() * 10 + z.len() - 12;',0,ARRAY_IN),
+    'struct elements that two arrays share': c('let all = [hs(1)]; let mut k = all; let mut Some(t) = k[0] else { return 1; }; t.xs[0] = 7; k[0] = t; let Some(x) = all[0] else { return 1; }; let Some(y) = k[0] else { return 1; }; return at(x.xs, 0) * 10 + at(y.xs, 0) - 17;',0,ARRAY_IN),
+    'field of a bound struct': c('let all = [hs(1)]; let Some(s) = all[0] else { return 1; }; let mut z = s.xs; z[0] = 7; let Some(t) = all[0] else { return 1; }; return at(t.xs, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN),
+    'row that a closure holds and returns': c('let g = [[1], [2]]; let Some(r) = g[0] else { return 1; }; let f = |n: Int32| -> [Int32] { return r; }; let mut z = f(1); z[0] = 7; let Some(now) = g[0] else { return 1; }; return at(now, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN),
+    'argument that the function returns in a struct': c('let xs = [1]; let mut t = wrap(xs); t.xs[0] = 7; return at(xs, 0) * 10 + at(t.xs, 0) - 17;',0,ARRAY_IN + ' fn wrap(xs: [Int32]) -> H { return H { xs: xs, n: 0 }; }'),
+    'argument that the function returns in an Option': c('let xs = [1]; let mut Some(z) = wrap(xs) else { return 1; }; z[0] = 7; return at(xs, 0) * 10 + at(z, 0) - 17;',0,ARRAY_IN + ' fn wrap(xs: [Int32]) -> Option<[Int32]> { return Some(xs); }'),
+    'array passed while it changes': c('let mut xs = [1]; let n = two(xs, grow(xs)); xs[0] = 7; return n * 10 + xs.len() - 121;',0,ARRAY_IN + ' fn grow(xs: [Int32]) -> Int32 { let mut k = xs; k += 1; k[0] = 9; return k.len(); } fn two(xs: [Int32], n: Int32) -> Int32 { return at(xs, 0) * 10 + n; }'),
+    'for over structs that a copy changes': c('let all = [hs(1), hs(2)]; let mut t = 0; for s in all { let mut k = s; k.xs[0] = 50; t += at(s.xs, 0) + at(k.xs, 0); } return t - 103;',0,ARRAY_IN),
+    'function changes its copy of a struct': c('let s = hs(1); let n = set(s); return n * 10 + at(s.xs, 0) - 71;',0,ARRAY_IN + ' fn set(s: H) -> Int32 { let mut c = s; c.xs[0] = 7; return at(c.xs, 0); }'),
+    'method changes its copy of a struct': c('let s = hs(1); let n = s.set(); return n * 10 + at(s.xs, 0) - 71;',0,ARRAY_IN + ' impl H { fn set(&self) -> Int32 { let mut c = self; c.xs[0] = 7; return at(c.xs, 0); } }'),
+    'struct that a closure holds': c('let mut s = hs(1); let f = |n: Int32| -> Int32 { return at(s.xs, 0) + n; }; s.xs[0] = 7; return f(1) - 2;',0,ARRAY_IN),
+    'struct whose array another task changes': c('let done = chan<Int32>(); let s = hs(1); conc { let mut t = s; t.xs[0] = 7; done.send(at(t.xs, 0)); } let Some(n) = done.recv() else { return 1; }; return n * 10 + at(s.xs, 0) - 71;',0,ARRAY_IN),
+    'struct in a struct gets another': c('let mut o = O { h: hs(1) }; let h = o.h; o.h.xs[1] += 5; o.h = hs(4); return at(h.xs, 1) * 10 + at(o.h.xs, 0) - 24;',0,ARRAY_IN),
+    # These copied the whole array each time, and did not end within the minute they get.
+    'append to an array in a struct': c('let mut s = hs(0); let mut i = 0; while i < 1000000 { s.xs += i; i += 1; } return s.xs.len() - 1000002;',0,ARRAY_IN),
+    'write to an array in a struct that is read': c('let mut s = hs(0); let mut i = 0; while i < 1000000 { s.xs += i; i += 1; } i = 0; while i < 1000000 { s.xs[i] = at(s.xs, i) + 1; i += 1; } return at(s.xs, 2) - 1;',0,ARRAY_IN),
+    'append to an array in a struct in a struct': c('let mut o = O { h: hs(0) }; let mut i = 0; while i < 1000000 { o.h.xs += i; o.h.xs[0] += 1; i += 1; } return at(o.h.xs, 0) - 1000000;',0,ARRAY_IN),
 }

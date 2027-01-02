@@ -5,6 +5,7 @@
 
 use crate::ast::*;
 use crate::codegen::copy::copy_arg;
+use crate::codegen::effects::LOOP;
 use crate::codegen::ir_builder::IrBuilder;
 use crate::codegen::typeregistry::{held, IrFunction, TypeRegistry, CHAN_TY};
 use crate::codegen::{
@@ -34,6 +35,16 @@ fn may_assign(expr: &Expression) -> bool {
         ExpressionKind::Call { func, args } => may_assign(func) || args.iter().any(may_assign),
         ExpressionKind::StructInit { fields, .. } => fields.iter().any(|(_, e)| may_assign(e)),
         _ => true,
+    }
+}
+
+fn same_place(a: &Expression, b: &Expression) -> bool {
+    match (&a.node, &b.node) {
+        (ExpressionKind::Identifier(a), ExpressionKind::Identifier(b)) => a.name == b.name,
+        (ExpressionKind::FieldAccess { base: a, field: f }, ExpressionKind::FieldAccess { base: b, field: g }) => {
+            f.name == g.name && same_place(a, b)
+        }
+        _ => false,
     }
 }
 
@@ -120,7 +131,7 @@ impl<'a> IrBuilder<'a> {
                         .unwrap_or_else(|| "i32".to_string());
                     let tmp = self.tmp();
                     self.emit(format!("  {} = load {}, {}* {}", tmp, ty, ty, slot));
-                    return self.share_if_array(tmp, &ty);
+                    return self.share_arrays(tmp, &ty);
                 }
                 if self.enum_variants.contains_key(&id.name) {
                     return self.emit_adt_constructor(&id.name, expr, &[]);
@@ -192,6 +203,10 @@ impl<'a> IrBuilder<'a> {
                 cur
             }
             ExpressionKind::FieldAccess { base, field } => {
+                if self.is_place(expr) {
+                    let (val, ty) = self.load_place(expr);
+                    return self.share_arrays(val, &ty);
+                }
                 let base_val = self.emit_expr(base);
                 let base_ty = self.expr_llvm_type(base);
                 let struct_name = base_ty.trim_start_matches("%struct.").to_string();
@@ -201,7 +216,7 @@ impl<'a> IrBuilder<'a> {
                     "  {} = extractvalue {} {}, {}",
                     tmp, base_ty, base_val, idx
                 ));
-                self.share_if_array(tmp, &field_ty)
+                self.share_arrays(tmp, &field_ty)
             }
             ExpressionKind::IndexAccess { base, index } => self.emit_index(expr, base, index),
             ExpressionKind::Call { func, args } => self.emit_call(expr, func, args),
@@ -750,6 +765,23 @@ impl<'a> IrBuilder<'a> {
         phi
     }
 
+    pub fn is_array_element(&mut self, expr: &Expression) -> bool {
+        matches!(&expr.node, ExpressionKind::IndexAccess { base, .. } if self.expr_llvm_type(base) == "%struct.TyArray*")
+    }
+
+    /// The array, the index and the type of the element of `array[index]`.
+    pub fn emit_index_parts(&mut self, expr: &Expression) -> Option<(String, String, String)> {
+        let ExpressionKind::IndexAccess { base, index } = &expr.node else { return None };
+        if !self.is_array_element(expr) {
+            return None;
+        }
+        let (_, elem_ty) = self.option_type_for_index(expr)?;
+        let array = self.emit_borrowed_before(base, std::slice::from_ref(index));
+        let (index, wide) = (self.emit_as(index, "i32"), self.tmp());
+        self.emit(format!("  {wide} = sext i32 {index} to i64"));
+        Some((array, wide, elem_ty))
+    }
+
     /// `base[index]` without an Option: the program ends if there is no such element.
     fn emit_element(&mut self, call: &Expression, base: &Expression, index: &Expression) -> String {
         let array = self.emit_borrowed(base);
@@ -1250,9 +1282,9 @@ impl<'a> IrBuilder<'a> {
                 Some("0".to_string())
             }
             // `xs = xs + z` can reuse the memory of `xs`.
-            (Operator::Assign, ExpressionKind::Identifier(target)) => match &right.node {
+            (Operator::Assign, _) if self.is_place(left) => match &right.node {
                 ExpressionKind::BinaryOp { op: Operator::Add, left: source, right: val }
-                    if matches!(&source.node, ExpressionKind::Identifier(id) if id.name == target.name)
+                    if same_place(left, source)
                         && self.expr_llvm_type(left) == ARRAY
                         && !may_assign(val) =>
                 {
@@ -1284,24 +1316,58 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
-    /// Marks an array that is about to get a second name.
-    pub fn share_if_array(&mut self, val: String, ty: &str) -> String {
+    /// Marks the arrays in a value that is about to get a second name. Those in other
+    /// arrays and in enums cannot be changed there: see emit_part.
+    pub fn share_arrays(&mut self, val: String, ty: &str) -> String {
         if ty == "%struct.TyArray*" {
             self.emit(format!(
-                "  call %struct.TyArray* @ty_array_share(%struct.TyArray* {})",
+                "  call void @array.share(%struct.TyArray* {})",
                 val
             ));
+            return val;
+        }
+        let fields = ty.strip_prefix("%struct.").and_then(|name| self.reg.struct_fields.get(name)).cloned();
+        for (i, (_, field_ty)) in fields.unwrap_or_default().iter().enumerate() {
+            if self.holds_array(field_ty) {
+                let field = self.tmp();
+                self.emit(format!("  {field} = extractvalue {ty} {val}, {i}"));
+                self.share_arrays(field, field_ty);
+            }
         }
         val
     }
 
+    pub fn holds_array(&self, ty: &str) -> bool {
+        let fields = ty.strip_prefix("%struct.").and_then(|name| self.reg.struct_fields.get(name));
+        ty == "%struct.TyArray*" || fields.is_some_and(|fields| fields.iter().any(|(_, ty)| self.holds_array(ty)))
+    }
+
+    /// Whether `expr` is a variable, or a field in one: a place in this function's memory.
+    fn is_place(&mut self, expr: &Expression) -> bool {
+        match &expr.node {
+            ExpressionKind::Identifier(id) => self.locals.contains_key(&id.name),
+            ExpressionKind::FieldAccess { base, .. } => {
+                self.is_place(base) && {
+                    let ty = self.expr_llvm_type(base);
+                    ty.strip_prefix("%struct.").is_some_and(|name| self.reg.struct_fields.contains_key(name))
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Only the value that is asked for: clang really loads all that we write.
+    fn load_place(&mut self, expr: &Expression) -> (String, String) {
+        let (slot, ty) = self.resolve_lvalue(expr);
+        let tmp = self.tmp();
+        self.emit(format!("  {} = load {}, {}* {}", tmp, ty, ty, slot));
+        (tmp, ty)
+    }
+
     /// Like emit_expr, for a use that does not keep the value.
-    fn emit_borrowed(&mut self, expr: &Expression) -> String {
-        if matches!(&expr.node, ExpressionKind::Identifier(id) if self.locals.contains_key(&id.name)) {
-            let (slot, ty) = self.resolve_lvalue(expr);
-            let tmp = self.tmp();
-            self.emit(format!("  {} = load {}, {}* {}", tmp, ty, ty, slot));
-            return tmp;
+    pub fn emit_borrowed(&mut self, expr: &Expression) -> String {
+        if self.is_place(expr) {
+            return self.load_place(expr).0;
         }
         self.emit_expr(expr)
     }
@@ -1377,6 +1443,11 @@ impl<'a> IrBuilder<'a> {
         len32
     }
 
+    /// For a call that is worth the room to be written out: see effects.rs.
+    fn loop_mark(&self) -> &'static str {
+        if self.loop_labels.is_empty() { "" } else { LOOP }
+    }
+
     fn emit_user_method_call(
         &mut self,
         call_expr: &Expression,
@@ -1408,7 +1479,7 @@ impl<'a> IrBuilder<'a> {
         };
         let param_offset = if is_extern { 1 } else { 2 };
         for (i, a) in args.iter().enumerate() {
-            let v = self.emit_expr(a);
+            let v = self.emit_borrowed_before(a, &args[i + 1..]);
             let actual_ty = self.expr_llvm_type(a);
             let t = param_types
                 .get(i + param_offset)
@@ -1444,9 +1515,10 @@ impl<'a> IrBuilder<'a> {
                 }
             }
             self.emit(format!(
-                "  call void @{}({})",
+                "  call void @{}({}){}",
                 runtime_name,
-                arg_pairs.join(", ")
+                arg_pairs.join(", "),
+                self.loop_mark()
             ));
             return "0".to_string();
         }
@@ -1460,11 +1532,12 @@ impl<'a> IrBuilder<'a> {
             ret_ty.clone()
         };
         self.emit(format!(
-            "  {} = call {} @{}({})",
+            "  {} = call {} @{}({}){}",
             tmp,
             effective_ret,
             runtime_name,
-            arg_pairs.join(", ")
+            arg_pairs.join(", "),
+            self.loop_mark()
         ));
         tmp
     }
@@ -1573,21 +1646,23 @@ impl<'a> IrBuilder<'a> {
         }
         if ret_ty == "void" {
             self.emit(format!(
-                "  {}call void @{}({})",
+                "  {}call void @{}({}){}",
                 tail,
                 runtime_name,
-                arg_pairs.join(", ")
+                arg_pairs.join(", "),
+                self.loop_mark()
             ));
             return "0".to_string();
         }
         let tmp = self.tmp();
         self.emit(format!(
-            "  {} = {}call {} @{}({})",
+            "  {} = {}call {} @{}({}){}",
             tmp,
             tail,
             ret_ty,
             runtime_name,
-            arg_pairs.join(", ")
+            arg_pairs.join(", "),
+            self.loop_mark()
         ));
         tmp
     }

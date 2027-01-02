@@ -40,7 +40,6 @@ typedef struct TyCall {
     size_t outer;
 } TyCall;
 
-int  ty_call_wanted(SlabArena* arena); /* should the next call free what it allocates? */
 void ty_call_enter(SlabArena* arena, TyCall* c);
 int  ty_call_full(SlabArena* arena, TyCall* c); /* on return: worth freeing now? */
 void ty_call_free_end(SlabArena* arena, TyCall* c); /* after ty_rounds_free_begin */
@@ -134,7 +133,6 @@ void*    ty_array_get_ptr(TyArray* arr, int64_t idx);
 void*    ty_array_at(TyArray* arr, int64_t idx); /* aborts when out of range */
 void*    ty_array_push(SlabArena* arena, TyArray* arr); /* the place for the new element */
 void     ty_array_extend(SlabArena* arena, TyArray* arr, TyArray* other);
-TyArray* ty_array_share(TyArray* arr);
 TyArray* ty_array_copy(SlabArena* arena, TyArray* arr);
 TyArray* ty_array_slice(SlabArena* arena, TyArray* arr, int64_t from, int64_t len); /* a copy */
 TyArray* ty_array_own(SlabArena* arena, TyArray* arr); /* arr, or a copy if shared */

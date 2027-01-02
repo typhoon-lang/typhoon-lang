@@ -4,6 +4,7 @@
 //! and low-level line emission.
 
 use crate::ast::*;
+use crate::codegen::effects::{drop_idle_rounds, put_small_into_loops, Effects};
 use crate::codegen::typeregistry::{held, CHAN_TY};
 use crate::codegen::{IrFunction, IrModule, TypeRegistry, is_main, build_fn_annotations, annotation_ns_for_symbol, link_symbol_name};
 use crate::free_names::free_names;
@@ -45,6 +46,8 @@ pub struct IrBuilder<'a> {
     pub locals: HashMap<String, String>,
     pub locals_type: HashMap<String, String>,
     pub mutable_vars: HashSet<String>,
+    /// While the pattern of a `let mut` is written.
+    pub binds_mutable: bool,
     /// Slots of the channels to release when their block ends, outermost first.
     pub scoped_chans: Vec<String>,
 
@@ -89,6 +92,7 @@ impl<'a> IrBuilder<'a> {
             locals: HashMap::new(),
             locals_type: HashMap::new(),
             mutable_vars: HashSet::new(),
+            binds_mutable: false,
             reg: TypeRegistry::new(),
             adt_structs: HashMap::new(),
             types: None,
@@ -740,6 +744,9 @@ impl<'a> IrBuilder<'a> {
 
     b.free_on_return(&mut all_functions);
     all_functions.extend(b.conc_functions.drain(..));
+    let effects = Effects::of(all_functions.iter());
+    drop_idle_rounds(&mut all_functions, &effects);
+    put_small_into_loops(&mut all_functions, &effects);
     IrModule {
         functions: all_functions,
         preamble: b.reg.preamble(),

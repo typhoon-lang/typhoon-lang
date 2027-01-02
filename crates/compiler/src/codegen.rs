@@ -7,6 +7,7 @@ mod typeregistry;
 mod ir_builder;
 mod conc;
 mod copy;
+mod effects;
 mod recursion;
 mod types;
 mod emit_stmt;
@@ -97,6 +98,8 @@ pub fn runtime_intrinsic_name(name: &str) -> Option<String> {
         "__ty_buf_into_str" => Some("ty_buf_into_str".to_string()),
         "spawn" => Some("ty_spawn".to_string()),
         "yield" => Some("ty_yield".to_string()),
+        // See ARRAY_FNS in types.rs.
+        "ty_buf_push_byte" => Some("buf.push_byte".to_string()),
         _ => None,
     }
 }
@@ -343,11 +346,28 @@ mod tests {
         let lines: Vec<_> = body.lines().collect();
         let calls: Vec<_> = (0..lines.len()).filter(|&i| lines[i].contains("@ty_safepoint(")).collect();
         assert_eq!(calls.len(), 1, "{body}");
-        let block = lines[..calls[0]].iter().rposition(|l| l.ends_with(':')).unwrap();
+        let block = lines[..calls[0]].iter().rposition(|l| !l.starts_with(' ')).unwrap();
         assert!(lines[block].starts_with("tick_"), "{body}");
         let block = lines[block..calls[0]].join("\n");
         assert!(block.contains("bitcast i8* %task to i32*"), "{body}");
         assert!(block.contains("@ty_preempt_tick"), "kept on the stack for a rare call: {body}");
+    }
+
+    /// Something in every loop and every recursion has to, or other tasks wait for it forever.
+    #[test]
+    fn only_small_functions_that_end_soon_do_not_look_at_the_clock() {
+        let looks = |f: &str| {
+            let text = compile(&format!("fn g(n: Int32) -> Int32 {{ return n; }} {f} fn main() -> Int32 {{ let mut i = 0; while i < 9 {{ i += f(i) + 1; }} return 0; }}"));
+            let body = |name: &str| text.split("\ndefine ").find(|b| b.contains(name)).unwrap().to_string();
+            assert!(body("@__ty_main_body(").contains("@ty_safepoint("));
+            body("@f(i8* %task").contains("@ty_safepoint(")
+        };
+        assert!(!looks("fn f(n: Int32) -> Int32 { return g(n) + 1; }"));
+        assert!(looks("fn f(n: Int32) -> Int32 { if n < 2 { return n; } return f(n - 1); }"), "recursion");
+        assert!(looks("fn h(n: Int32) -> Int32 { if n < 2 { return n; } return f(n - 1); } fn f(n: Int32) -> Int32 { return h(n); }"), "recursion of two");
+        assert!(looks("fn f(n: Int32) -> Int32 { let mut k = 0; while k < n { k += 1; } return k; }"), "a loop");
+        let long = "k += g(k) * 3; ".repeat(40);
+        assert!(looks(&format!("fn f(n: Int32) -> Int32 {{ let mut k = n; {long} return k; }}")), "much code");
     }
 
     #[test]
@@ -423,7 +443,8 @@ mod tests {
         let freed = |body: &str| text(body).matches("call void @ty_rounds_free_end(").count();
         assert_eq!(freed("while i < 9 { i += 1; xs[0] = i * n; }"), 0);
         assert_eq!(freed("for x in xs { i += x; }"), 0);
-        assert_eq!(freed("while i < 9 { i += f(i); }"), 1);
+        assert_eq!(freed("while i < 9 { i += f(i); }"), 0);
+        assert_eq!(freed("while i < 9 { i += f(i); let ys = [i]; }"), 1);
         assert_eq!(freed("while i < 9 { while n < i { i += 1; } s = \"a\"; i += 1; }"), 1);
         assert_eq!(freed("while i < 9 { let ys = xs; xs[0] = i; i += 1; }"), 1, "a copy in each round");
         let kept = text("while i < 9 { s = \"a\"; i += 1; }");

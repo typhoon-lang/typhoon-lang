@@ -12,7 +12,7 @@ env:
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 # One machine per system runs everything. What does not depend on the system
-# (formal models, fuzzing, ergonomics, benchmarks) runs on Linux only.
+# (formal models, fuzzing, ergonomics) runs on Linux only.
 # Once the build works, a failed step does not stop the ones after it.
 jobs:
   test:
@@ -70,8 +70,8 @@ jobs:
           cargo test -p typhoon-runtime --no-run
           if [ "$RUNNER_OS" = Linux ]; then
             cargo build -p typhoon-fuzz
-            cargo build --release -p typhoon-cli
           fi
+          cargo build --release -p typhoon-cli
           echo built=1 >> "$GITHUB_ENV"
 
       - name: Runtime tests
@@ -120,6 +120,14 @@ jobs:
           netsh int ipv4 set dynamicport tcp start=32768 num=32768
           script/stress.sh ${{ github.run_number }}
 
+      # No time fails it: these computers are shared. Compare languages within a run.
+      - name: Benchmarks
+        if: env.built && !cancelled()
+        timeout-minutes: 10
+        env:
+          TY_BIN: ${{ github.workspace }}/target/release/tyc${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: python tests/perf/run.py
+
       # ---- Linux only ----
 
       - name: Formal models
@@ -156,11 +164,3 @@ jobs:
       - name: Ergonomics
         if: env.built && !cancelled() && runner.os == 'Linux'
         run: python tests/ergonomics/run.py
-
-      - name: Benchmarks
-        if: env.built && !cancelled() && runner.os == 'Linux'
-        shell: bash
-        env:
-          TY_BIN: ${{ github.workspace }}/target/release/tyc
-        run: |
-          { echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) processors, Linux $(uname -r)"; echo; python tests/perf/run.py; } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -4,12 +4,15 @@
 Every workload is the same program in each language, and each checks its own
 answer. Typhoon has no clock, so programs are timed from outside, and the time of
 an empty program is subtracted. Rounds alternate between languages, so that a busy
-moment on the computer does not hit only one of them. The table goes to stdout.
+moment on the computer does not hit only one of them. The table goes to stdout,
+and in CI also to the page of the run.
 
 --quick runs everything once, to check that it works. Its times mean nothing.
 """
 
 import os
+import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -85,6 +88,24 @@ def echo_once(server: str, load: str, connections: int, seconds: float) -> list[
         proc.wait()
 
 
+def computer() -> str:
+    if sys.platform == "darwin":
+        name = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+    elif sys.platform == "linux":
+        found = re.search(r"^model name\s*: (.*)", Path("/proc/cpuinfo").read_text(), re.M)  # ARM has none
+        name = found[1] if found else platform.machine()
+    else:
+        name = platform.processor()
+    return f"{name}, {os.cpu_count()} processors, {platform.platform()}"
+
+
+def show(line: str) -> None:
+    print(line, flush=True)
+    if page := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(page, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+
 def human(ns: float) -> str:
     return f"{ns / 1000:.2f} µs" if ns >= 1000 else f"{ns:.1f} ns"
 
@@ -116,9 +137,10 @@ def main() -> None:
             for lang, name in times:
                 times[lang, name].append(run_once(exe(name, lang)))
 
-        print("| Per step | " + " | ".join(langs) + " |\n|---|" + "---|" * len(langs))
+        show(computer() + "\n")
+        show("| Per step | " + " | ".join(langs) + " |\n|---|" + "---|" * len(langs))
         mid = {job: statistics.median(t) for job, t in times.items()}
-        print("| an empty program | " + " | ".join(f"{mid[lang, 'startup'] * 1000:.1f} ms" for lang in langs) + " |")
+        show("| an empty program | " + " | ".join(f"{mid[lang, 'startup'] * 1000:.1f} ms" for lang in langs) + " |")
         for name, (step, count) in WORK.items():
             cells = []
             for lang in langs:
@@ -127,11 +149,11 @@ def main() -> None:
                     continue
                 per = [max(t - mid[lang, "startup"], 0) / count * 1e9 for t in times[lang, name]]
                 cells.append(f"{human(statistics.median(per))} ({human(min(per))} to {human(max(per))})")
-            print(f"| {step} | " + " | ".join(cells) + " |")
+            show(f"| {step} | " + " | ".join(cells) + " |")
 
         if "Go" not in langs:
             return
-        print("\n| Echo server, 64 bytes | " + " | ".join(langs) + " |\n|---|" + "---|" * len(langs))
+        show("\n| Echo server, 64 bytes | " + " | ".join(langs) + " |\n|---|" + "---|" * len(langs))
         for connections in (1, 50):
             runs = {lang: [] for lang in langs}
             for _ in range(echo_rounds):
@@ -140,7 +162,7 @@ def main() -> None:
             for i, what in enumerate(("requests/s", "half are faster than", "99% are faster than")):
                 got = [statistics.median(r[i] for r in runs[lang]) for lang in langs]
                 cells = [f"{x:,.0f}" if i == 0 else f"{x:.0f} µs" for x in got]
-                print(f"| {connections} connection{'s' * (connections > 1)}: {what} | " + " | ".join(cells) + " |")
+                show(f"| {connections} connection{'s' * (connections > 1)}: {what} | " + " | ".join(cells) + " |")
 
 
 if __name__ == "__main__":

@@ -43,7 +43,7 @@ Build first: `cargo build && cargo build -p typhoon-stdlib && cargo build --rele
   race windows, and looks for memory errors or data races. Windows has only the stalls.
 
 CI (`.github/workflows/test.yml`) uses one machine each for Linux, macOS and Windows. Formal
-models, fuzzing, ergonomics and benchmarks do not depend on the system: Linux only.
+models, fuzzing and ergonomics do not depend on the system: Linux only.
 
 ## Fuzzing
 

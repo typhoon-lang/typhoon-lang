@@ -70,7 +70,7 @@ def run(folder, number, prologue, body, want, declarations="", stdin=b"", check=
         if peak:
             code, mb = peak_mb(program)
             return (f"{mb} MB of memory" if code == want and mb > MAX_MB else code), ""
-        ran = subprocess.run([program], input=stdin, capture_output=True, timeout=10)
+        ran = subprocess.run([program], input=stdin, capture_output=True, timeout=60) # Windows in CI opens 9,000 files in some 10 s
         output = ran.stdout.decode(errors="replace")
         if ran.returncode == want and check and not check(output):
             return "wrong output", output

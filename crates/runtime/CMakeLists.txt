@@ -84,6 +84,7 @@ if(BUILD_TESTS)
     test/test_phase4_macos_coroutine_loopback.c
     test/test_sched_races.c
     test/test_shared_waits.c
+    test/test_busy_connections.c
     test/test_stack_overflow.c
   )
 

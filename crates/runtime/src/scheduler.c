@@ -43,6 +43,7 @@
 #define MAX_WORKERS       64
 #define SIGPROF_HZ        100 /* preemption ticks per second         */
 #define PREEMPT_BUDGET    2   /* safepoint ticks before forced yield  */
+#define IO_BUDGET         16  /* reads and writes before forced yield */
 #define SEARCH_ROUNDS     10 /* looks of the searcher before it sleeps; 60 slow Linux down */
 
 /* ── hard abort ──────────────────────────────────────────────────────────── */
@@ -820,6 +821,15 @@ void ty_safepoint(void) {
     if (w->ticks_used >= PREEMPT_BUDGET) ty_yield();
 }
 
+/* Before each read or write of a socket. One that always has data would otherwise keep
+ * its worker until the timer says so, and the other connections wait that long. */
+void ty_io_turn(void) {
+    Worker* w = current_worker();
+    if (++w->io_done <= IO_BUDGET) return;
+    poll_io();
+    ty_yield();
+}
+
 /* ── worker run / loop ───────────────────────────────────────────────────── */
 
 TY_NO_ASAN
@@ -827,7 +837,7 @@ static void worker_resume_coro(Worker* w, TyCoro* co) {
     idle_leave(w);
     w->current = co;
     coro_state_store(co, CORO_RUNNING, "resume");
-    w->ticks_used = 0;
+    w->ticks_used = w->io_done = 0;
     w->tick_seen = atomic_load_explicit(&ty_preempt_tick, memory_order_relaxed);
 
     ctx_switch(&w->sched_ctx, &co->ctx, 0);
@@ -857,7 +867,7 @@ static void worker_resume_coro(Worker* w, TyCoro* co) {
     if (op) {
         w->pending_op = NULL;
         void* coro = op->coro;
-        int rc = ty_io_backend->submit(ty_io_backend, op);
+        int rc = ty_io_submit(op);
         if (rc < 0) ty_io_wake_coro(coro, rc); /* nobody else will */
     }
 }

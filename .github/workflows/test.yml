@@ -77,7 +77,7 @@ jobs:
       - name: Runtime tests
         if: env.built && !cancelled()
         timeout-minutes: 10
-        run: cargo test -p typhoon-runtime -- --nocapture --test-threads=1
+        run: cargo test -p typhoon-runtime -- --test-threads=1
 
       - name: Compiler tests
         if: env.built && !cancelled()

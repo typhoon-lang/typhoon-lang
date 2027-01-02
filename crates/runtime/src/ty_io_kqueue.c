@@ -35,6 +35,19 @@ static int kq_submit(TyIoBackend* base, TyIoOp* op) {
     return kevent64(((KqBackend*)base)->kq, &ev, 1, NULL, 0, 0, NULL) < 0 ? -errno : 0;
 }
 
+/* EV_CLEAR: once per change, until fd is closed. */
+static int kq_watch(TyIoBackend* base, int fd, TyIoWatch* watch) {
+    struct kevent64_s ev[2];
+    memset(ev, 0, sizeof(ev));
+    for (int i = 0; i < 2; i++) {
+        ev[i].ident = (uint64_t)fd;
+        ev[i].filter = i ? EVFILT_WRITE : EVFILT_READ;
+        ev[i].flags = EV_ADD | EV_CLEAR;
+        ev[i].udata = (uint64_t)(uintptr_t)watch | 1; /* not a TyIoOp */
+    }
+    return kevent64(((KqBackend*)base)->kq, ev, 2, NULL, 0, 0, NULL) < 0 ? -errno : 0;
+}
+
 static void kq_interrupt(TyIoBackend* base) {
     struct kevent64_s ev;
     memset(&ev, 0, sizeof(ev));
@@ -53,6 +66,11 @@ static int kq_poll(TyIoBackend* base, TySchedWakeFn wake, int block) {
     for (int i = 0; i < n; i++) {
         if (events[i].filter == EVFILT_USER) {
             if (!block) kq_interrupt(base); /* meant for the thread that blocks */
+            continue;
+        }
+        if (events[i].udata & 1) {
+            int write = events[i].filter == EVFILT_WRITE;
+            ty_io_ready((TyIoWatch*)(uintptr_t)(events[i].udata - 1), !write, write, wake);
             continue;
         }
         TyIoOp* op = (TyIoOp*)(uintptr_t)events[i].udata;
@@ -76,7 +94,7 @@ static int kq_poll(TyIoBackend* base, TySchedWakeFn wake, int block) {
 TyIoBackend* ty_io_backend_new(void) {
     KqBackend* b = (KqBackend*)calloc(1, sizeof(KqBackend));
     if (!b) return NULL;
-    b->base = (TyIoBackend){ kq_submit, kq_poll, kq_interrupt };
+    b->base = (TyIoBackend){ kq_submit, kq_poll, kq_interrupt, kq_watch };
     b->kq = kqueue();
     struct kevent64_s ev;
     memset(&ev, 0, sizeof(ev));

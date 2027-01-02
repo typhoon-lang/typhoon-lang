@@ -24,6 +24,7 @@ typedef struct TySocket {
     ty_fd_t sock;
     int closed;
     _Atomic(int) half_count; /* halves of a split() that are still open */
+    _Atomic(int) watched;    /* see TyIoWatch */
 } TySocket;
 typedef struct TyReadSocket  { TyHandle handle; TySocket* sock; int closed; } TyReadSocket;
 typedef struct TyWriteSocket { TyHandle handle; TySocket* sock; int closed; } TyWriteSocket;

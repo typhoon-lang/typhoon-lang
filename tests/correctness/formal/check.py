@@ -26,6 +26,7 @@ MODELS = {
     "Deque": ("Thieves = {t1, t2}\nItems = 4\nCap = 2", ["NoFence"], None),
     "Accept": ("Tasks = {t1, t2, t3}\nClients = 3", ["OneSlot", "CloseForgets", "FreeAtClose"], "Served"),
     "Socket": ("Chunks = 3", ["CloseWithHalf"], "Ends"),
+    "Watch": ("Chunks = 3\nStrays = 2", ["NoLook", "ClearLate"], "Ends"),
 }
 
 

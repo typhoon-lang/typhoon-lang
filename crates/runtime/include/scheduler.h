@@ -57,6 +57,7 @@ typedef struct Worker {
 	uint32_t sched_tick; /* picks made by this worker, see sched_next_coro */
 	uint32_t tick_seen, ticks_used; /* of ty_preempt_tick, by the current task */
 	int polling; /* blocked in the I/O backend */
+	int io_done; /* by the current task without waiting, see ty_io_turn() */
 	int searching; /* looks for work on behalf of all, see "idle workers" in scheduler.c */
 	TyIoOp* pending_op; /* see ty_io_park */
 } Worker;
@@ -133,6 +134,7 @@ void* ty_current_coro_raw(void);
 /* Submit `op` and block the current task until ty_io_wake_coro() is called for
  * it, from any thread. Returns its `result`. For ty_io_run(). */
 int64_t ty_io_park(TyIoOp* op);
+void ty_io_turn(void);
 void ty_io_wake_coro(void* coro, int64_t result);
 
 /* ── channels ────────────────────────────────────────────────────────────── */

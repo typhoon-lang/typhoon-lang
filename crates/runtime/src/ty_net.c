@@ -226,7 +226,7 @@ static void io_done(int64_t n, TyResult_i32_i32* out) {
 
 void __ty_rt__Socket__read(void* task, TySocket* self, char* buf, int32_t cap, TyResult_i32_i32* out) {
     (void)task;
-    TyIoOp op = { .type = TY_IO_OP_READ, .fd = self->sock, .buf = buf, .len = (size_t)cap };
+    TyIoOp op = { .type = TY_IO_OP_READ, .fd = self->sock, .buf = buf, .len = (size_t)cap, .watched = &self->watched };
     io_done(ty_io_run(&op), out);
 }
 
@@ -236,7 +236,8 @@ void __ty_rt__Socket__write(void* task, TySocket* self, char* buf, int32_t len, 
     (void)task;
     int32_t sent = 0;
     while (sent < len) {
-        TyIoOp op = { .type = TY_IO_OP_WRITE, .fd = self->sock, .buf = buf + sent, .len = (size_t)(len - sent) };
+        TyIoOp op = { .type = TY_IO_OP_WRITE, .fd = self->sock, .buf = buf + sent, .len = (size_t)(len - sent),
+            .watched = &self->watched };
         int64_t n = ty_io_run(&op);
         if (n <= 0) {
             io_done(n < 0 ? n : -1, out);
@@ -248,7 +249,7 @@ void __ty_rt__Socket__write(void* task, TySocket* self, char* buf, int32_t len, 
 }
 
 void __ty_rt__Socket__read_buf(void* task, TySocket* self, int64_t max, TyResult_Buf_i32* out) {
-    TyIoOp op = { .type = TY_IO_OP_READ, .fd = self->sock };
+    TyIoOp op = { .type = TY_IO_OP_READ, .fd = self->sock, .watched = &self->watched };
     ty_io_read_buf(task, op, max, out);
 }
 

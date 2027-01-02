@@ -6,6 +6,7 @@
 
 #pragma once
 #include "platform.h"
+#include "atomic.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -24,7 +25,17 @@ typedef struct TyIoOp {
   size_t len;
   void* coro;          /* filled in by ty_io_run() */
   struct TyFile* file; /* NULL: `fd` is a socket */
+  _Atomic(int)* watched; /* to read or write a socket: whether the backend watches it */
+  _Atomic(uintptr_t)* slot; /* see TyIoWatch; NULL: the backend does the operation */
 } TyIoOp;
+
+/* POSIX: a socket is watched from its first wait until it is closed. Each slot, one for
+ * the reader and one for the writer, is TY_IO_READY if something has happened since the
+ * task last tried, or the TyIoOp of the task that waits, or 0. */
+#define TY_IO_READY 1
+typedef struct TyIoWatch {
+  _Atomic(uintptr_t) reader, writer;
+} TyIoWatch;
 
 typedef void (*TySchedWakeFn)(void* coro, int64_t result);
 
@@ -36,6 +47,9 @@ typedef struct TyIoBackend {
   int (*poll)(struct TyIoBackend* backend, TySchedWakeFn wake, int block);
   /* End the blocking poll(), or the next one if none is in progress. */
   void (*interrupt)(struct TyIoBackend* backend);
+  /* POSIX: from now on call ty_io_ready() each time something changes for `fd`.
+   * Returns 0 or -errno. */
+  int (*watch)(struct TyIoBackend* backend, int fd, TyIoWatch* watch);
 } TyIoBackend;
 
 /* Of this platform; NULL if the system is out of memory or descriptors. */
@@ -50,6 +64,11 @@ int64_t ty_io_run(TyIoOp* op);
 /* POSIX: do it now that the system says `fd` is ready. -EAGAIN: it is not. */
 int64_t ty_io_try(const TyIoOp* op);
 int ty_io_poll(void);
+/* Call once the context of op->coro is saved. Returns 0, or -errno if it will not complete. */
+int ty_io_submit(TyIoOp* op);
+/* For backends. It may come too often, and for a socket that had the same number before:
+ * who waits just tries again. */
+void ty_io_ready(TyIoWatch* watch, int read, int write, TySchedWakeFn wake);
 
 /* `op` reaches the thread that completes it through the kernel: tell TSan. */
 #ifdef TY_TSAN

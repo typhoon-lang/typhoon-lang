@@ -1,12 +1,16 @@
 /* ty_io_backend.c — see ty_io_backend.h */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* preadv2 */
+#endif
 #include "ty_io_backend.h"
 #include "scheduler.h"
+#include "ty_io.h" /* TyFile */
 #ifndef _WIN32
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
@@ -105,6 +109,24 @@ static int slot_wait(TyIoOp* op) {
 }
 #endif
 
+#ifndef _WIN32
+/* -EAGAIN: it has to come from the disk, so wait for it without keeping a worker. Writing
+ * only fills the system's memory. On macOS reads may keep a worker for a moment: kqueue
+ * never says that the end of a file is ready.
+ * shortcut: a disk that is too slow for what is written does too; give writes a thread if
+ * that is ever noticed. */
+static int64_t file_try(const TyIoOp* op) {
+#if defined(__linux__) && defined(RWF_NOWAIT)
+    if (op->type == TY_IO_OP_READ) {
+        struct iovec to = { op->buf, op->len };
+        ssize_t n = preadv2((int)op->fd, &to, 1, -1, RWF_NOWAIT);
+        return n < 0 ? -EAGAIN : n; /* not every file system can: io_uring does it then */
+    }
+#endif
+    return ty_io_try(op);
+}
+#endif
+
 static void* call_thread(void* arg) {
     TyIoOp* op = (TyIoOp*)arg;
     int64_t result = op->call(op->buf);
@@ -131,12 +153,12 @@ int64_t ty_io_run(TyIoOp* op) {
         ty_stderr_write("typhoon: I/O outside a task\n");
         TY_TRAP();
     }
-#ifdef __APPLE__
-    /* Always ready, but kqueue never says so at the end of the file. */
-    struct stat st;
-    if (op->file && fstat((int)op->fd, &st) == 0 && S_ISREG(st.st_mode)) return ty_io_try(op);
-#endif
 #ifndef _WIN32
+    if (op->file && op->file->regular) {
+        ty_io_turn();
+        int64_t n = file_try(op);
+        if (n != -EAGAIN) return n;
+    }
     if (op->watched) return socket_run(op);
     if (op->type == TY_IO_OP_ACCEPT) {
         /* Take a connection that is already waiting without parking, so that a burst

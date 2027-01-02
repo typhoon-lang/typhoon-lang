@@ -12,6 +12,8 @@
 #include "ty_io_backend.h"
 #ifdef _WIN32
 #  include <io.h>
+#else
+#  include <sys/stat.h>
 #endif
 
 /* ── files ───────────────────────────────────────────────────────────────── */
@@ -79,6 +81,10 @@ void __ty_rt__fs__open(void* task, TyStr* path, TyMode mode, TyResult_File_i32* 
         return;
     }
     f->fd = fd;
+#ifndef _WIN32
+    struct stat st;
+    f->regular = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+#endif
     ty_handle_own((SlabArena*)task, release_file, f);
     out->tag = out->err = 0;
     out->ok = f;

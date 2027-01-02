@@ -315,7 +315,7 @@ static void coro_trampoline(uint32_t hi, uint32_t lo) {
  *   [guard page | stack | TyCoro | first part of its arena]
  *
  * The TyCoro is inside a page that the stack and the arena also use, so a small
- * task touches one page. On Windows a fiber brings its own stack.
+ * task touches one page. On Windows a fiber brings its own stack, and stays with the slot.
  * A worker keeps a few slots to itself, and passes them on in batches: one worker
  * often starts the tasks that others end. What is too many for that goes back to its
  * block and the system, and a block with no tasks left is unmapped. */
@@ -424,6 +424,7 @@ static void slot_free(TyCoro* co) {
         slot_poison(base, SLOT_SIZE);
         return;
     }
+    ty_ctx_free(&co->ctx);
     size_t guard = SLOT_CORO_OFFSET ? GUARD_PAGE_SIZE : 0;
     ty_vm_discard(base + guard, SLOT_SIZE - guard);
     slot_poison(base, SLOT_SIZE);
@@ -492,7 +493,8 @@ static void coro_free(TyCoro* co) {
 #endif
     slab_arena_free(co->arena);
     ctx_san_destroy(&co->ctx);
-    ty_ctx_free(&co->ctx);
+    /* Stopped halfway, or perhaps in chan_park(): the next task cannot start there. */
+    if (co->fn || atomic_load_explicit(&sched_shutdown_flag, memory_order_acquire)) ty_ctx_free(&co->ctx);
     slot_free(co); /* from here on another thread may start a task in this slot */
     /* Here, not in coro_exit(): until now the task was still there. */
     int after = atomic_fetch_sub_explicit(&active_coros, 1, memory_order_seq_cst) - 1;
@@ -918,6 +920,7 @@ static void run_on_sched_stack(Worker* w, void (*loop)(uint32_t, uint32_t)) {
     ctx_switch(&w->host_ctx, &w->sched_ctx, 0);
     ty_crash_stack_free(crash_stack);
     ctx_san_destroy(&w->sched_ctx);
+    ty_ctx_free(&w->sched_ctx);
     ty_vm_free(stack, size);
 }
 
@@ -1052,7 +1055,9 @@ static void coro_exit(void) {
     coro_state_store(co, CORO_DONE, "exit");
     co->fn = NULL; /* tells worker_resume_coro() */
     ctx_switch(&co->ctx, &w->sched_ctx, 1);
-    TY_TRAP(); /* unreachable */
+#ifndef TY_WINDOWS /* there the fiber has been given to the next task */
+    TY_TRAP();
+#endif
 }
 
 /* ══════════════════════════════════════════════════════════════════════════

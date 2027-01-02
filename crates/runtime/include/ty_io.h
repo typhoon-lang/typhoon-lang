@@ -38,6 +38,7 @@ typedef struct TyFile {
 #ifdef _WIN32
     int64_t pos; /* a file opened for overlapped use has no position of its own */
 #endif
+    int     regular; /* POSIX: a file on a disk, not a pipe or a terminal */
 } TyFile;
 
 typedef enum {

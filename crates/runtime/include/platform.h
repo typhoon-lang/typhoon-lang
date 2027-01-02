@@ -156,28 +156,31 @@ static inline void ty_cpu_relax(void) {
 }
 
 #ifdef __APPLE__
-/* A pthread mutex goes to the kernel as soon as two threads want it. */
 #include <os/lock.h>
 typedef os_unfair_lock TyMutex;
 #define TY_MUTEX_INIT OS_UNFAIR_LOCK_INIT
 static inline void ty_mutex_init(TyMutex* m) { *m = OS_UNFAIR_LOCK_INIT; }
-static inline void ty_mutex_lock(TyMutex* m) {
-	for (int i = 0; i < 40; i++) {
-		if (os_unfair_lock_trylock(m)) return;
-		for (int k = i < 5 ? 1 << i : 32; k > 0; k--) ty_cpu_relax();
-	}
-	os_unfair_lock_lock(m);
-}
+static inline int ty__mutex_try(TyMutex* m) { return os_unfair_lock_trylock(m); }
+static inline void ty__mutex_wait(TyMutex* m) { os_unfair_lock_lock(m); }
 static inline void ty_mutex_unlock(TyMutex* m) { os_unfair_lock_unlock(m); }
 static inline void ty_mutex_destroy(TyMutex* m) { (void)m; }
 #else
 typedef pthread_mutex_t TyMutex;
 #define TY_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
 static inline void ty_mutex_init(TyMutex* m) { pthread_mutex_init(m, NULL); }
-static inline void ty_mutex_lock(TyMutex* m) { pthread_mutex_lock(m); }
+static inline int ty__mutex_try(TyMutex* m) { return pthread_mutex_trylock(m) == 0; }
+static inline void ty__mutex_wait(TyMutex* m) { pthread_mutex_lock(m); }
 static inline void ty_mutex_unlock(TyMutex* m) { pthread_mutex_unlock(m); }
 static inline void ty_mutex_destroy(TyMutex* m) { pthread_mutex_destroy(m); }
 #endif
+/* These locks are held for some 50 ns, and to sleep and be woken takes 100 times that. */
+static inline void ty_mutex_lock(TyMutex* m) {
+	for (int i = 0; i < 40; i++) {
+		if (ty__mutex_try(m)) return;
+		for (int k = i < 5 ? 1 << i : 32; k > 0; k--) ty_cpu_relax();
+	}
+	ty__mutex_wait(m);
+}
 
 /* The only kind of mutex to use with a TyCond. */
 typedef pthread_mutex_t TyCondMutex;
@@ -442,7 +445,8 @@ static inline void ty_cond_mutex_lock(TyCondMutex* m) { ty_mutex_lock(m); }
 static inline void ty_cond_mutex_unlock(TyCondMutex* m) { ty_mutex_unlock(m); }
 
 /* ── coroutine context (Windows Fibers) ──────────────────────────────────── */
-/* A fiber has its own stack and saves its registers itself. The thread a worker
+/* `fiber` is NULL or what an earlier task in the same place has left.
+ * A fiber has its own stack and saves its registers itself. The thread a worker
  * starts on must become one too, before it can switch: ty_ctx_init_sched(). */
 typedef struct {
 	LPVOID fiber;
@@ -453,9 +457,8 @@ typedef struct {
 
 static VOID CALLBACK ty__fiber_entry(LPVOID param) {
 	TyCtx* ctx = (TyCtx*)param;
-	ctx->tramp_fn(ctx->hi, ctx->lo);
-	/* should not reach here — coro_exit() switches away */
-	__debugbreak();
+	/* Each time it returns a task has ended, and the fiber was started again for the next. */
+	for (;;) ctx->tramp_fn(ctx->hi, ctx->lo);
 }
 
 static inline void ty_ctx_init(TyCtx* ctx, void* stack, size_t stack_size,
@@ -465,11 +468,15 @@ static inline void ty_ctx_init(TyCtx* ctx, void* stack, size_t stack_size,
 	ctx->tramp_fn = tramp;
 	ctx->hi = hi;
 	ctx->lo = lo;
-	ctx->fiber = CreateFiberEx(stack_size, stack_size, 0,
-		ty__fiber_entry, ctx);
+	if (!ctx->fiber) /* making one takes some 15 us */
+		ctx->fiber = CreateFiberEx(stack_size, stack_size, 0,
+			ty__fiber_entry, ctx);
 }
 
-static inline void ty_ctx_free(TyCtx* ctx) { DeleteFiber(ctx->fiber); }
+static inline void ty_ctx_free(TyCtx* ctx) {
+	if (ctx->fiber) DeleteFiber(ctx->fiber);
+	ctx->fiber = NULL;
+}
 
 static inline void ty_ctx_swap(TyCtx* from, TyCtx* to) {
 	(void)from; /* SwitchToFiber() knows who calls it */

@@ -51,6 +51,8 @@ jobs:
 
       - name: Install Rust
         uses: moonrepo/setup-rust@v1
+        with:
+          cache: false # it keeps what CMake found, also after the compiler has moved
 
       - name: Set up Python
         uses: actions/setup-python@v6

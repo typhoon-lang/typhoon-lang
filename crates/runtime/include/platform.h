@@ -134,6 +134,9 @@ static inline int ty_fd_close(ty_fd_t fd) { return close(fd); }
 /* ── thread-local ────────────────────────────────────────────────────────── */
 #define TY_THREAD_LOCAL __thread
 #define TY_NOINLINE __attribute__((noinline))
+/* What one worker writes all the time must not share a cache line with what others use:
+ * 128 bytes on Apple chips, and Intel fetches two lines of 64 at once. */
+#define TY_OWN_LINE __attribute__((aligned(128)))
 
 /* ── threads ─────────────────────────────────────────────────────────────── */
 typedef pthread_t TyThread;
@@ -141,6 +144,7 @@ static inline int ty_thread_create(TyThread* t, void*(*fn)(void*), void* arg) {
 	return pthread_create(t, NULL, fn, arg) == 0 ? 1 : 0;
 }
 static inline void ty_thread_join(TyThread t) { pthread_join(t, NULL); }
+static inline void ty_thread_detach(TyThread t) { pthread_detach(t); }
 
 /* ── mutex ───────────────────────────────────────────────────────────────── */
 static inline void ty_cpu_relax(void) {
@@ -394,6 +398,7 @@ static inline int ty_fd_close(ty_fd_t fd) {
 /* ── thread-local ────────────────────────────────────────────────────────── */
 #define TY_THREAD_LOCAL __declspec(thread)
 #define TY_NOINLINE __declspec(noinline)
+#define TY_OWN_LINE __declspec(align(128))
 
 /* ── threads ─────────────────────────────────────────────────────────────── */
 typedef HANDLE TyThread;
@@ -415,6 +420,7 @@ static inline void ty_thread_join(TyThread t) {
 	WaitForSingleObject(t, INFINITE);
 	CloseHandle(t);
 }
+static inline void ty_thread_detach(TyThread t) { CloseHandle(t); }
 
 /* ── mutex ───────────────────────────────────────────────────────────────── */
 static inline void ty_cpu_relax(void) { YieldProcessor(); }

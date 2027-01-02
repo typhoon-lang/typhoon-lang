@@ -105,7 +105,21 @@ static int slot_wait(TyIoOp* op) {
 }
 #endif
 
+static void* call_thread(void* arg) {
+    TyIoOp* op = (TyIoOp*)arg;
+    int64_t result = op->call(op->buf);
+    ty_io_wake_coro(op->coro, result); /* do not touch op after this */
+    return NULL;
+}
+
 int ty_io_submit(TyIoOp* op) {
+    if (op->type == TY_IO_OP_CALL) {
+        /* shortcut: as many threads as calls, use a few for all if programs make thousands */
+        TyThread t;
+        if (ty_thread_create(&t, call_thread, op)) ty_thread_detach(t);
+        else call_thread(op);
+        return 0;
+    }
 #ifndef _WIN32
     if (op->slot) return slot_wait(op);
 #endif

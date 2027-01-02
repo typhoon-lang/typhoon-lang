@@ -228,11 +228,11 @@ typedef struct GlobalQueue {
 } GlobalQueue;
 
 static Worker workers[MAX_WORKERS];
-static GlobalQueue global_queue;
-static int num_workers = 0;
+static TY_OWN_LINE GlobalQueue global_queue;
+static TY_OWN_LINE int num_workers = 0;
 static _Atomic(int) sched_shutdown_flag;
-static _Atomic(int) active_coros;
-_Atomic(uint32_t) ty_preempt_tick; /* counts timer ticks; compiled code looks at it too */
+static TY_OWN_LINE _Atomic(int) active_coros;
+TY_OWN_LINE _Atomic(uint32_t) ty_preempt_tick; /* counts timer ticks; compiled code looks at it too */
 
 struct Select {
     TyCoro* coro;
@@ -549,15 +549,15 @@ static TyCoro* global_queue_pop(void) {
  * some microseconds, and then takes it. Other workers leave it to the searcher, also
  * in their last look. A worker that runs out of work becomes the searcher itself if
  * there is none. tests/correctness/formal/Idle.tla has all of this. */
-static _Atomic(int) io_waits; /* tasks that wait for I/O */
+static TY_OWN_LINE _Atomic(int) io_waits; /* tasks that wait for I/O */
 
-static struct {
+static struct TY_OWN_LINE {
     TyCondMutex lock;
     TyCond cond;
     Worker* poller;
     int sleepers, tokens;    /* waiting on cond; of those, told to wake up */
     int interrupted;         /* the poller has been told to wake up */
-    _Atomic(int) count;      /* idle workers, asleep or about to be */
+    TY_OWN_LINE _Atomic(int) count; /* idle workers, asleep or about to be */
     _Atomic(int) seq;
     _Atomic(int) searching;
     _Atomic(int) unpolled;   /* there is no poller */
@@ -1093,17 +1093,17 @@ static void msg_free(struct TyChan* ch, const void* elem) {
 
 static size_t chan_next(struct TyChan* ch, size_t i) { return i + 1 == ch->room ? 0 : i + 1; }
 
-/* For a full buffer, with ch->lock held.
- * shortcut: it never shrinks, free it when empty if channels live long after a burst. */
-static void chan_grow(struct TyChan* ch) {
-    size_t room = ch->room ? ch->room * 2 : 16;
-    if (room > ch->cap) room = ch->cap;
+#define CHAN_KEEP 1024 /* room for so many is not given back */
+
+/* Move what waits to a buffer with other room, with ch->lock held. */
+static void chan_resize(struct TyChan* ch, size_t room) {
     char* buf = (char*)malloc(room * ch->elem_size);
     if (!buf) sched_abort("chan: no memory for the values that wait in it");
-    size_t first = (ch->room - ch->head) * ch->elem_size; /* up to the end, then from the start */
+    size_t first = ch->room - ch->head; /* up to the end, then from the start */
+    if (first > ch->len) first = ch->len;
     if (ch->len > 0) {
-        memcpy(buf, ch->buf + ch->head * ch->elem_size, first);
-        memcpy(buf + first, ch->buf, ch->head * ch->elem_size);
+        memcpy(buf, ch->buf + ch->head * ch->elem_size, first * ch->elem_size);
+        memcpy(buf + first * ch->elem_size, ch->buf, (ch->len - first) * ch->elem_size);
     }
     free(ch->buf);
     ch->buf = buf;
@@ -1221,7 +1221,10 @@ static int chan_put(struct TyChan* ch, const void* elem, TyCoro** wake) {
         return 1;
     }
     if (ch->len == ch->cap) return 0;
-    if (ch->len == ch->room) chan_grow(ch);
+    if (ch->len == ch->room) {
+        size_t room = ch->room ? ch->room * 2 : 16;
+        chan_resize(ch, room < ch->cap ? room : ch->cap);
+    }
     memcpy(ch->buf + ch->tail * ch->elem_size, elem, ch->elem_size);
     ch->tail = chan_next(ch, ch->tail);
     ch->len++;
@@ -1255,6 +1258,8 @@ static int chan_take(struct TyChan* ch, void* out, TyCoro** wake) {
             ch->tail = chan_next(ch, ch->tail);
             ch->len++;
         }
+    } else if (ch->room > CHAN_KEEP && ch->len <= ch->room / 4) {
+        chan_resize(ch, ch->room / 2); /* not to len: the next message would need more again */
     }
     return 1;
 }

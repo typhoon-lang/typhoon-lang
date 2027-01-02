@@ -83,6 +83,8 @@ mod c_tests {
     c_test!(test_chan_select, "C_TEST_PATH_TEST_CHAN_SELECT");
     c_test!(test_shared_waits, "C_TEST_PATH_TEST_SHARED_WAITS");
     c_test!(test_busy_connections, "C_TEST_PATH_TEST_BUSY_CONNECTIONS");
+    #[cfg(unix)]
+    c_test!(test_unix_slow_lookup, "C_TEST_PATH_TEST_UNIX_SLOW_LOOKUP");
 
     c_test!(test_coro_stress, "C_TEST_PATH_TEST_CORO_STRESS");
     c_test!(

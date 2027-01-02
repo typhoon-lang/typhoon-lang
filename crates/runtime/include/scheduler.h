@@ -47,7 +47,7 @@ typedef struct WSDeque {
 	_Atomic(DequeArray*) array;
 } WSDeque;
 
-typedef struct Worker {
+typedef struct TY_OWN_LINE Worker {
 	TyThread thread;
 	int id;
 	WSDeque deque;

@@ -85,12 +85,13 @@ if(BUILD_TESTS)
     test/test_sched_races.c
     test/test_shared_waits.c
     test/test_busy_connections.c
+    test/test_unix_slow_lookup.c
     test/test_stack_overflow.c
   )
 
   foreach(test_src ${C_TEST_SOURCES})
     # Platform-specific test guards
-    if(WIN32 AND (test_src MATCHES "linux" OR test_src MATCHES "macos"))
+    if(WIN32 AND test_src MATCHES "linux|macos|unix")
         continue()
     endif()
     if(APPLE AND test_src MATCHES "linux")

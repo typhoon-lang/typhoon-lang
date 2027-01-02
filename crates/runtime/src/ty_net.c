@@ -100,36 +100,49 @@ static int32_t try_listen(ty_fd_t s, const struct addrinfo* a) {
     return bind(s, a->ai_addr, (socklen_t)a->ai_addrlen) == 0 && listen(s, 128) == 0 ? 0 : net_error();
 }
 
-/* A socket for which `start` succeeded, or TY_FD_INVALID and *err.
- * shortcut: looking up a name blocks the worker, use a thread for it if that matters. */
+typedef struct {
+    const char *host, *port;
+    struct addrinfo hints, *all;
+} Lookup;
+
+static int64_t look_up(void* arg) {
+    Lookup* l = (Lookup*)arg;
+    return getaddrinfo(l->host[0] ? l->host : NULL, l->port, &l->hints, &l->all);
+}
+
+/* A socket for which `start` succeeded, or TY_FD_INVALID and *err. */
 static ty_fd_t net_open(const TyStr* addr, int passive, int32_t (*start)(ty_fd_t, const struct addrinfo*),
     int32_t* err) {
     char host[HOST_CAP];
-    const char* port;
+    Lookup l = { .host = host };
     *err = -2;
-    if (!split_host_port(addr, host, &port)) return TY_FD_INVALID;
+    if (!split_host_port(addr, host, &l.port)) return TY_FD_INVALID;
 
-    struct addrinfo hints, *all = NULL;
-    memset(&hints, 0, sizeof(hints));
     /* Listen for IPv4 unless an address says otherwise: some systems have no
      * IPv6 listener that also takes IPv4. */
     int any = host[0] == '\0' || strcmp(host, "0.0.0.0") == 0;
-    hints.ai_family = passive && any ? AF_INET : AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    hints.ai_flags = passive ? AI_PASSIVE : 0;
-    *err = (int32_t)getaddrinfo(host[0] ? host : NULL, port, &hints, &all);
+    l.hints.ai_family = passive && any ? AF_INET : AF_UNSPEC;
+    l.hints.ai_socktype = SOCK_STREAM;
+    l.hints.ai_protocol = IPPROTO_TCP;
+    int flags = passive ? AI_PASSIVE : 0;
+    l.hints.ai_flags = flags | (host[0] ? AI_NUMERICHOST : 0);
+    *err = (int32_t)look_up(&l);
+    if (*err != 0 && host[0]) { /* not an address but a name: asking for it can take seconds */
+        l.hints.ai_flags = flags;
+        TyIoOp op = { .type = TY_IO_OP_CALL, .buf = &l, .call = look_up };
+        *err = (int32_t)ty_io_run(&op);
+    }
     if (*err != 0) return TY_FD_INVALID;
 
     ty_fd_t s = TY_FD_INVALID;
-    for (struct addrinfo* a = all; a && s == TY_FD_INVALID; a = a->ai_next) {
+    for (struct addrinfo* a = l.all; a && s == TY_FD_INVALID; a = a->ai_next) {
         s = net_socket(a);
         *err = s == TY_FD_INVALID ? net_error() : start(s, a);
         if (*err == 0) break;
         ty_fd_close(s);
         s = TY_FD_INVALID;
     }
-    freeaddrinfo(all);
+    freeaddrinfo(l.all);
     return s;
 }
 

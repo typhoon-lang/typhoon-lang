@@ -15,13 +15,14 @@
 extern "C" {
 #endif
 
-enum { TY_IO_OP_READ = 1, TY_IO_OP_WRITE, TY_IO_OP_ACCEPT, TY_IO_OP_CONNECT };
+enum { TY_IO_OP_READ = 1, TY_IO_OP_WRITE, TY_IO_OP_ACCEPT, TY_IO_OP_CONNECT, TY_IO_OP_CALL };
 
 /* Lives on the stack of the task that waits for it, so it is valid until then. */
 typedef struct TyIoOp {
   int type;
   ty_fd_t fd;
   void* buf; /* CONNECT: the address */
+  int64_t (*call)(void* buf); /* CALL: something that blocks, done on a thread of its own */
   size_t len;
   void* coro;          /* filled in by ty_io_run() */
   struct TyFile* file; /* NULL: `fd` is a socket */
@@ -59,7 +60,7 @@ void ty_io_backend_destroy(TyIoBackend* backend);
 extern TyIoBackend* ty_io_backend;
 
 /* Runs `op` and waits for it; other tasks run meanwhile. Returns the bytes
- * transferred, the accepted socket or 0 for CONNECT, or -errno. */
+ * transferred, the accepted socket, 0 for CONNECT or what a CALL returned, or -errno. */
 int64_t ty_io_run(TyIoOp* op);
 /* POSIX: do it now that the system says `fd` is ready. -EAGAIN: it is not. */
 int64_t ty_io_try(const TyIoOp* op);
